@@ -14,7 +14,6 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-import jarvis.runtime_llm as runtime_llm
 from jarvis.api.middleware.auth import verify_admin_key
 from jarvis.config import Settings, get_settings
 from jarvis.core.exceptions import LLMConnectionError
@@ -26,22 +25,11 @@ from jarvis.security.session_token import (
 )
 
 
-@pytest.fixture()
-def isolated_home(fresh_data_dir, monkeypatch):
-    """`~/.jarvis` and the working directory point at a temp dir, so the
-    runtime LLM config written by POST /project/ai/keys never touches the real
-    one and nothing in the developer's home or a local .env can leak in."""
-    monkeypatch.setenv("USERPROFILE", str(fresh_data_dir))
-    monkeypatch.setenv("HOME", str(fresh_data_dir))
-    monkeypatch.chdir(fresh_data_dir)
-    runtime_file = fresh_data_dir / ".jarvis" / "llm_runtime.json"
-    monkeypatch.setattr(runtime_llm, "_CONFIG_PATH", runtime_file)
-    get_settings.cache_clear()
-    yield runtime_file
-    get_settings.cache_clear()
+# `isolated_home` (a temp `~/.jarvis`, cwd and runtime LLM config path) lives
+# in conftest.py: the redaction suites boot the app against it too.
 
 
-@pytest.fixture()
+@pytest.fixture
 def fake_router(monkeypatch):
     """Stands in for the Router at the HTTP boundary: every request the
     backend would send is answered from here, so nothing leaves the machine
@@ -158,8 +146,11 @@ class TestAIKeysAdminGate:
         assert saved["freellm_api_key"] == OWNER_BODY["freellm_api_key"]
 
     def test_key_change_is_audited_without_the_key(
-        self, client, with_admin_key, fresh_data_dir, admin_key
+        self, client, with_admin_key, fresh_data_dir, isolated_home, admin_key
     ):
+        # `isolated_home`: without it this test wrote llm_runtime.json into the
+        # session home every test shares, so the key it saved was the key every
+        # later test booted with.
         client.post("/project/ai/keys", json=OWNER_BODY, headers={"X-API-Key": admin_key})
 
         audit_lines = (fresh_data_dir / "audit.log").read_text(encoding="utf-8").splitlines()

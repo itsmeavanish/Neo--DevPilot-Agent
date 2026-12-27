@@ -109,7 +109,7 @@ cd freellmapi
 ENCRYPTION_KEY="$(openssl rand -hex 32)"
 # The unified API key your clients authenticate with — required, no committed default
 FREELLM_STATIC_API_KEY="freellmapi-$(openssl rand -hex 24)"
-# Admin key: reveals / rotates the unified API key on the dashboard
+# Admin key: unlocks the dashboard and the admin API (every /api route except /api/ping)
 FREELLM_ADMIN_KEY="$(openssl rand -hex 24)"
 printf "ENCRYPTION_KEY=%s\nFREELLM_STATIC_API_KEY=%s\nFREELLM_ADMIN_KEY=%s\nPORT=3001\n" \
   "$ENCRYPTION_KEY" "$FREELLM_STATIC_API_KEY" "$FREELLM_ADMIN_KEY" > .env
@@ -119,7 +119,7 @@ docker compose up -d
 
 Open http://localhost:3001, add your provider keys on the **Keys** page and reorder the **Fallback Chain** to taste. Your unified API key is `FREELLM_STATIC_API_KEY` — the value you just generated. That unified key is what you point your OpenAI SDK at.
 
-Reading and rotating the unified API key is admin-only. The **Keys** page shows it only after you enter the **Admin key** (`FREELLM_ADMIN_KEY`) once ("Unlock"; "Lock" forgets it again). Without an Admin key configured on the server those routes answer `503`, a generated key is never written to the logs, and there is no unauthenticated endpoint that hands it out.
+The dashboard and the admin API are admin-only. Everything under `/api` — provider keys, the fallback chain, the model catalog as the dashboard shows it, analytics, key health, and the unified API key itself — requires the **Admin key** (`FREELLM_ADMIN_KEY`) as a bearer token; the dashboard asks for it on whichever page you open ("Unlock"; "Lock" on the **Keys** page forgets it again). Without an Admin key configured on the server every admin route answers `503` and the dashboard says so, a generated key is never written to the logs, and there is no unauthenticated endpoint that hands it out. The Admin key must differ from the unified key — a Router whose `FREELLM_ADMIN_KEY` equals `FREELLM_STATIC_API_KEY` refuses it (503) and says so at startup. `/api/ping` stays public — it is the liveness probe and says nothing but "ok". `/v1/*` is the OpenAI-compatible proxy surface and does not change: `/v1/chat/completions` takes the unified key, `/v1/models` is open as before, and neither takes the Admin key.
 
 ### Local development
 
@@ -142,7 +142,7 @@ npm run dev
 database-stored development key when `DEV_MODE=true` and `NODE_ENV` is not
 `production`; do not use that fallback with real provider keys.
 
-Open http://localhost:5173 (the Vite dev UI), add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and enter the **Admin key** (`FREELLM_ADMIN_KEY`) on the **Keys** page once to unlock the unified API key. That unified key is what you point your OpenAI SDK at.
+Open http://localhost:5173 (the Vite dev UI), enter the **Admin key** (`FREELLM_ADMIN_KEY`) on any page to unlock the dashboard, add your provider keys on the **Keys** page and reorder the **Fallback Chain** to taste. That unified key is what you point your OpenAI SDK at.
 
 For a production build without Docker:
 
@@ -197,8 +197,9 @@ print("Routed via:", resp.headers.get("x-routed-via"))
 **curl**
 
 ```bash
+# FREELLM_KEY is the key shown on the Keys page
 curl http://localhost:3001/v1/chat/completions \
-  -H "Authorization: Bearer freellmapi-your-unified-key" \
+  -H "Authorization: Bearer $FREELLM_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "auto",

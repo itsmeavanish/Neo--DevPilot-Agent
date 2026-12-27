@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
+import { ADMIN_KEY, adminHeaders } from '../helpers/routerHarness.js';
 
 async function req(app: Express, method: string, path: string, body?: any, headers: Record<string, string> = {}) {
   const server = app.listen(0);
@@ -32,6 +33,7 @@ describe('Full Integration Flow', () => {
 
   beforeAll(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY; // the /api steps are owner-only
     initDb(':memory:');
     app = createApp();
     // Clean
@@ -40,8 +42,12 @@ describe('Full Integration Flow', () => {
     db.prepare('DELETE FROM requests').run();
   });
 
+  afterAll(() => {
+    delete process.env.FREELLM_ADMIN_KEY;
+  });
+
   it('Step 1: Verify models are seeded', async () => {
-    const { status, body } = await req(app, 'GET', '/api/models');
+    const { status, body } = await req(app, 'GET', '/api/models', undefined, adminHeaders());
     expect(status).toBe(200);
     // Tightened from >= 14 — current catalog post-V9 is 60+ rows; if a future
     // migration accidentally drops a chunk we want to know.
@@ -55,7 +61,7 @@ describe('Full Integration Flow', () => {
   });
 
   it('Step 2: Verify fallback chain is populated', async () => {
-    const { status, body } = await req(app, 'GET', '/api/fallback');
+    const { status, body } = await req(app, 'GET', '/api/fallback', undefined, adminHeaders());
     expect(status).toBe(200);
     expect(body.length).toBeGreaterThanOrEqual(50);
     expect(body[0]).toHaveProperty('priority');
@@ -76,7 +82,7 @@ describe('Full Integration Flow', () => {
       platform: 'groq',
       key: 'gsk_integration_test_key',
       label: 'Integration Test',
-    });
+    }, adminHeaders());
     expect(status).toBe(201);
     expect(body.platform).toBe('groq');
     expect(body.maskedKey).toContain('...');
@@ -112,22 +118,22 @@ describe('Full Integration Flow', () => {
   });
 
   it('Step 6: Error was logged in analytics', async () => {
-    const { status, body } = await req(app, 'GET', '/api/analytics/summary?range=24h');
+    const { status, body } = await req(app, 'GET', '/api/analytics/summary?range=24h', undefined, adminHeaders());
     expect(status).toBe(200);
     // May or may not have logged depending on retry behavior
     expect(body.totalRequests).toBeGreaterThanOrEqual(0);
   });
 
   it('Step 7: Sort fallback by speed', async () => {
-    const { status } = await req(app, 'POST', '/api/fallback/sort/speed');
+    const { status } = await req(app, 'POST', '/api/fallback/sort/speed', undefined, adminHeaders());
     expect(status).toBe(200);
 
-    const { body } = await req(app, 'GET', '/api/fallback');
+    const { body } = await req(app, 'GET', '/api/fallback', undefined, adminHeaders());
     expect(body[0].speedRank).toBe(1);
   });
 
   it('Step 8: Health endpoint works', async () => {
-    const { status, body } = await req(app, 'GET', '/api/health');
+    const { status, body } = await req(app, 'GET', '/api/health', undefined, adminHeaders());
     expect(status).toBe(200);
     expect(body).toHaveProperty('platforms');
     expect(body).toHaveProperty('keys');
@@ -137,12 +143,12 @@ describe('Full Integration Flow', () => {
     // Add a fresh key to ensure we have one to delete
     await req(app, 'POST', '/api/keys', {
       platform: 'groq', key: 'gsk_delete_test', label: 'delete-test',
-    });
-    const { body: keys } = await req(app, 'GET', '/api/keys');
+    }, adminHeaders());
+    const { body: keys } = await req(app, 'GET', '/api/keys', undefined, adminHeaders());
     const target = keys.find((k: any) => k.label === 'delete-test');
     expect(target).toBeDefined();
 
-    const { status } = await req(app, 'DELETE', `/api/keys/${target.id}`);
+    const { status } = await req(app, 'DELETE', `/api/keys/${target.id}`, undefined, adminHeaders());
     expect(status).toBe(200);
   });
 

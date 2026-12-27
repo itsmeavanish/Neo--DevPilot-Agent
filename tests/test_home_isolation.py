@@ -47,3 +47,33 @@ class TestHomeIsolated:
         # has no file at all, so nothing of theirs can leak into the suite.
         assert not _CONFIG_PATH.exists()
         assert get_runtime_llm() == {}
+
+
+class TestSessionHomeIsShared:
+    """The session temp home is one directory for every test. A test that
+    changes the runtime LLM config must do so in a home of its own
+    (`isolated_home`): the file left in the shared one is what every later
+    test reads — and what the app boots with. One test in test_lockdown.py
+    once did without, and decided the key for the rest of the session."""
+
+    def test_saving_the_llm_key_leaves_the_shared_home_alone(self, with_admin_key, admin_key, isolated_home):
+        import json
+
+        from fastapi.testclient import TestClient
+
+        from jarvis.main import app
+
+        shared = _test_home() / ".jarvis" / "llm_runtime.json"
+        before = shared.read_bytes() if shared.exists() else None
+
+        response = TestClient(app).post(
+            "/project/ai/keys",
+            json={"freellm_api_key": "fake-owner-key", "freellm_api_url": "https://router.example/v1"},
+            headers={"X-API-Key": admin_key},
+        )
+
+        assert response.status_code == 200
+        saved = json.loads(isolated_home.read_text(encoding="utf-8"))
+        assert saved["freellm_api_key"] == "fake-owner-key"  # it went to the home of this test
+        after = shared.read_bytes() if shared.exists() else None
+        assert after == before  # and nowhere else

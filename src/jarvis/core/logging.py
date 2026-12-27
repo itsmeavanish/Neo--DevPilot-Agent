@@ -28,7 +28,9 @@ class JSONFormatter(logging.Formatter):
 
         # Add exception info if present
         if record.exc_info:
-            log_data["exception"] = self.formatException(record.exc_info)
+            # exc_text is where a formatter caches the rendered traceback —
+            # the redacting filter sets it, redacted, before any handler runs.
+            log_data["exception"] = record.exc_text or self.formatException(record.exc_info)
 
         return json.dumps(log_data, default=str)
 
@@ -81,6 +83,22 @@ class ContextLogger(logging.LoggerAdapter):
         return msg, kwargs
 
 
+#: Loggers that are not jarvis's own but print request data: uvicorn's access
+#: log echoes the request line — a WebSocket path with its ``?api_key=``.
+_EXTERNAL_LOGGERS = ("uvicorn", "uvicorn.access", "uvicorn.error")
+
+
+def _redact_records(logger: logging.Logger) -> None:
+    """Every record this logger emits is redacted before any handler sees it.
+
+    No call site wraps its own text, so a line added tomorrow is covered too.
+    The import stays in here: jarvis.security imports this module.
+    """
+    from jarvis.security.redact import install_redaction
+
+    install_redaction(logger)
+
+
 def get_logger(
     name: str,
     level: int = logging.INFO,
@@ -110,6 +128,7 @@ def get_logger(
         # Prevent propagation to root logger
         logger.propagate = False
 
+    _redact_records(logger)
     return ContextLogger(logger, context or {})
 
 
@@ -139,6 +158,10 @@ def setup_logging(
 
     root_logger.addHandler(handler)
     root_logger.propagate = False
+
+    _redact_records(root_logger)
+    for name in _EXTERNAL_LOGGERS:
+        _redact_records(logging.getLogger(name))
 
 
 __all__ = ["get_logger", "setup_logging", "ContextLogger"]

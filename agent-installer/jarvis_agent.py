@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import secrets
@@ -401,6 +402,50 @@ def _decode_output(b: bytes) -> str:
     return b.decode("utf-8", errors="replace")
 
 
+# ── URL sanitising for the console ──────────────────────────────────────────
+# The agent's own WebSocket URL no longer carries the Admin key (#24 sends it
+# as a header) — but command output and library errors echo whatever URL they
+# like, so a URL is only ever printed through _redact_urls. Mirrors
+# jarvis.security.redact.redact_url — this file cannot import from src/ — and
+# tests/test_phase1_reliability.py runs one URL set through both: keep the
+# pattern and the suffix list identical on both sides.
+_URL = re.compile(r"(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>\\]+")
+_CREDENTIAL_PARAM_SUFFIXES = (
+    "key", "token", "secret", "password", "passwd",
+    "signature", "credential", "authorization", "sig", "auth", "phone_id",
+)
+
+
+def _is_credential_param(name):
+    return name.strip().lower().replace("-", "_").endswith(_CREDENTIAL_PARAM_SUFFIXES)
+
+
+def _redact_url(url):
+    """One URL with its credentials masked: the password in user:pass@host and
+    the values of credential-bearing query parameters. Everything else stays."""
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[REDACTED]"
+    netloc, query = parts.netloc, parts.query
+    if "@" in netloc:
+        userinfo, _, host = netloc.rpartition("@")
+        user, colon, _password = userinfo.partition(":")
+        netloc = (user + colon if colon else "") + "[REDACTED]@" + host
+    pairs = []
+    for pair in query.split("&") if query else []:
+        name, equals, _value = pair.partition("=")
+        pairs.append(name + equals + "[REDACTED]" if equals and _is_credential_param(name) else pair)
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, "&".join(pairs), parts.fragment))
+    return url if rebuilt == url else rebuilt
+
+
+def _redact_urls(text):
+    """`text` with the credentials of every URL in it masked."""
+    return _URL.sub(lambda m: _redact_url(m.group(0)), str(text))
+
+
 # One predicate drives the whole spawn/kill invariant, so the two halves can
 # never disagree about which platform they are on.
 _ON_WINDOWS = platform.system() == "Windows"
@@ -619,7 +664,7 @@ class JarvisAgent:
         if key:
             msg = str(msg).replace(key, "<api-key>")
         ts = datetime.now().strftime("%H:%M:%S")
-        print(f"[{ts}] [{level}] {msg}")
+        print(f"[{ts}] [{level}] {_redact_urls(msg)}")
     async def connect(self):
         self.denied = None
         if self._transport_refused:

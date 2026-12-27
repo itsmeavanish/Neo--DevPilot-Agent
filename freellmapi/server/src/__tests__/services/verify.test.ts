@@ -29,7 +29,7 @@ const groqByPriority = (db: { prepare: (sql: string) => { all: () => Array<{ mod
 const catalog = async (router: Awaited<ReturnType<typeof startRouter>>) => {
   const openai = await request(router.app, 'GET', '/v1/models');
   expect(openai.status).toBe(200);
-  const dashboard = await request(router.app, 'GET', '/api/models');
+  const dashboard = await request(router.app, 'GET', '/api/models', undefined, router.admin);
   expect(dashboard.status).toBe(200);
   return { openai: openai.body.data, dashboard: dashboard.body };
 };

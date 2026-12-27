@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
+import { ADMIN_KEY, adminHeaders } from '../helpers/routerHarness.js';
 
 const realFetch = global.fetch;
 
@@ -50,8 +51,13 @@ describe('OpenAI multimodal array content', () => {
 
   beforeAll(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY; // adding a key is owner-only
     initDb(':memory:');
     app = createApp();
+  });
+
+  afterAll(() => {
+    delete process.env.FREELLM_ADMIN_KEY;
   });
 
   beforeEach(async () => {
@@ -63,7 +69,7 @@ describe('OpenAI multimodal array content', () => {
       platform: 'groq',
       key: 'gsk_array_content_test',
       label: 'array-content',
-    });
+    }, adminHeaders());
     expect(addKey.status).toBe(201);
     refuseUpstream();
   });

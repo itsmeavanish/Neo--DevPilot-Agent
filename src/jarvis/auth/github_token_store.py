@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from jarvis.security.redact import register_secret, unregister_secret
+
 _TOKEN_FILE = Path.home() / ".jarvis" / "github_token"
 _USERNAME_FILE = Path.home() / ".jarvis" / "github_username"
 
@@ -26,7 +28,7 @@ def _ensure_loaded() -> None:
     except OSError:
         pass
     if _token:
-        pass
+        register_secret(_token)
 
 
 def get_stored_github_token() -> Optional[str]:
@@ -46,10 +48,13 @@ def save_github_token(token: str, username: str) -> None:
     _USERNAME_FILE.write_text(username, encoding="utf-8")
     _token = token.strip()
     _username = username
+    # A known value while it is stored: never shown in a log line, audit row or SSE frame.
+    register_secret(_token)
 
 
 def clear_github_token() -> None:
     global _token, _username
+    unregister_secret(_token)
     _token = None
     _username = None
     for p in (_TOKEN_FILE, _USERNAME_FILE):

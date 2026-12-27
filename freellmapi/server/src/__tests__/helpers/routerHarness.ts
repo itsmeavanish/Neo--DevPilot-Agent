@@ -97,6 +97,8 @@ export interface RouterHarness {
   app: Express;
   /** Bearer headers that pass the proxy's auth check. */
   auth: { Authorization: string };
+  /** Bearer headers that pass the Admin key gate (every /api route except ping). */
+  admin: { Authorization: string };
   db: Database;
   /** Every chat attempt the upstreams saw, in order. */
   tried: Attempt[];
@@ -120,9 +122,19 @@ const LOOPBACK = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\//;
 export const modelsOf = (tried: Attempt[], platform?: string): string[] =>
   tried.filter(a => !platform || a.platform === platform).map(a => a.model);
 
+/**
+ * The Admin key the harness configures on every Router it starts. An obvious
+ * fake — never a real credential. Tests that talk to the admin API (/api/*,
+ * owner-only) send it with `adminHeaders()` or `router.admin`.
+ */
+export const ADMIN_KEY = 'router-admin-key-for-tests';
+export const adminHeaders = () => ({ Authorization: `Bearer ${ADMIN_KEY}` });
+
 export async function startRouter(upstreams: Upstream[]): Promise<RouterHarness> {
   vi.resetModules();
   process.env.ENCRYPTION_KEY = '0'.repeat(64);
+  // Adding a key is an owner action, so the harness must be able to act as one.
+  process.env.FREELLM_ADMIN_KEY = ADMIN_KEY;
   const db = await import('../../db/index.js');
   const { createApp } = await import('../../app.js');
   db.initDb(':memory:');
@@ -150,13 +162,16 @@ export async function startRouter(upstreams: Upstream[]): Promise<RouterHarness>
   for (const upstream of upstreams) {
     const added = await request(app, 'POST', '/api/keys', {
       platform: upstream.platform, key: upstream.key, label: `${upstream.platform}-test`,
-    });
+    }, adminHeaders());
     expect(added.status).toBe(201);
   }
 
   return {
     app,
-    auth: { Authorization: `Bearer ${db.getUnifiedApiKey()}` },
+    // Read at use, not at start: an owner regenerating the key
+    // (POST /api/settings/api-key/regenerate) changes what the proxy accepts.
+    get auth() { return { Authorization: `Bearer ${db.getUnifiedApiKey()}` }; },
+    admin: adminHeaders(),
     db: db.getDb(),
     tried,
     replan: (plan) => { planFor = (platform, _attempt, model) => plan(platform, model); },

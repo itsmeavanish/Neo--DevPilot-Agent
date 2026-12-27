@@ -17,6 +17,7 @@ from typing import Any
 
 from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
+from jarvis.security.redact import register_secret
 from jarvis.storage.columns import (
     ABSENT_TOKEN_HASH,
     as_hostname,
@@ -92,6 +93,7 @@ class DeviceCredentialRepository:
         """
         did = _required_device_id(device_id)
         token = secrets.token_hex(32)
+        register_secret(token)  # a known value: never shown in a log, audit row or frame
         now = encode_timestamp(utcnow())
         name = as_hostname(hostname)
         with self._db.transaction() as conn:

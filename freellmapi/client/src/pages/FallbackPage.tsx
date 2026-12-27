@@ -18,9 +18,10 @@ import {
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { apiFetch } from '@/lib/api'
+import { findLock } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { PageHeader } from '@/components/page-header'
+import { AdminPage } from '@/components/admin-page'
 
 interface FallbackEntry {
   modelDbId: number
@@ -202,15 +203,19 @@ export default function FallbackPage() {
   const queryClient = useQueryClient()
   const [localEntries, setLocalEntries] = useState<FallbackEntry[] | null>(null)
 
-  const { data: entries = [], isLoading } = useQuery<FallbackEntry[]>({
+  const entriesQuery = useQuery<FallbackEntry[]>({
     queryKey: ['fallback'],
     queryFn: () => apiFetch('/api/fallback'),
   })
+  const { data: entries = [], isLoading } = entriesQuery
 
-  const { data: tokenUsage } = useQuery<TokenUsageData>({
+  const tokenUsageQuery = useQuery<TokenUsageData>({
     queryKey: ['fallback', 'token-usage'],
     queryFn: () => apiFetch('/api/fallback/token-usage'),
   })
+  const tokenUsage = tokenUsageQuery.data
+
+  const lock = findLock(entriesQuery, tokenUsageQuery)
 
   const saveMutation = useMutation({
     mutationFn: (data: { modelDbId: number; priority: number; enabled: boolean }[]) =>
@@ -274,25 +279,24 @@ export default function FallbackPage() {
   const hasChanges = localEntries !== null
 
   return (
-    <div>
-      <PageHeader
-        title="Fallback chain"
-        description="Drag to reorder. Requests try models top-to-bottom until one succeeds."
-        actions={
-          <>
-            <Button variant="outline" size="sm" onClick={() => sortMutation.mutate('intelligence')} disabled={sortMutation.isPending}>
-              Sort by intelligence
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => sortMutation.mutate('speed')} disabled={sortMutation.isPending}>
-              Sort by speed
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => sortMutation.mutate('budget')} disabled={sortMutation.isPending}>
-              Sort by budget
-            </Button>
-          </>
-        }
-      />
-
+    <AdminPage
+      title="Fallback chain"
+      description="Drag to reorder. Requests try models top-to-bottom until one succeeds."
+      lock={lock}
+      actions={
+        <>
+          <Button variant="outline" size="sm" onClick={() => sortMutation.mutate('intelligence')} disabled={sortMutation.isPending}>
+            Sort by intelligence
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => sortMutation.mutate('speed')} disabled={sortMutation.isPending}>
+            Sort by speed
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => sortMutation.mutate('budget')} disabled={sortMutation.isPending}>
+            Sort by budget
+          </Button>
+        </>
+      }
+    >
       <div className="space-y-6">
         {tokenUsage && tokenUsage.totalBudget > 0 && (
           <TokenUsageBar data={tokenUsage} />
@@ -349,6 +353,6 @@ export default function FallbackPage() {
           </>
         )}
       </div>
-    </div>
+    </AdminPage>
   )
 }

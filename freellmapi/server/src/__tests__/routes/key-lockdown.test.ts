@@ -43,6 +43,8 @@ describe('Key-serving routes need the Admin key (#18 lockdown)', () => {
     const db = getDb();
     db.prepare('DELETE FROM api_keys').run();
     db.prepare('DELETE FROM requests').run();
+    // The gate logs every refusal with peer and path; keep it out of the test log.
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
 
   afterEach(() => {
@@ -178,10 +180,13 @@ describe('Key-serving routes need the Admin key (#18 lockdown)', () => {
   });
 
   it('chat completions are unaffected by the Admin key gate', async () => {
+    // Seeding a provider key is an owner action (#47); the proxy call below is not.
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY;
     const added = await request(app, 'POST', '/api/keys', {
       platform: 'groq', key: 'gsk_lockdown_test', label: 'lockdown',
-    });
+    }, adminHeaders());
     expect(added.status).toBe(201);
+    delete process.env.FREELLM_ADMIN_KEY;
 
     // Fake upstream: the request must clear proxy auth and reach routing
     // with no Admin key configured and no admin header sent.
@@ -239,8 +244,14 @@ describe('requireAdmin decision', () => {
     };
   }
 
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {}); // the gate logs every refusal
+  });
+
   afterEach(() => {
     delete process.env.FREELLM_ADMIN_KEY;
+    delete process.env.FREELLM_STATIC_API_KEY;
+    vi.restoreAllMocks();
   });
 
   it('passes only when the bearer matches the configured Admin key', () => {
@@ -251,6 +262,14 @@ describe('requireAdmin decision', () => {
     expect(decide()).toMatchObject({ status: 401, passed: false });
     expect(decide('Bearer wrong')).toMatchObject({ status: 401, passed: false });
     expect(decide('Bearer   ')).toMatchObject({ status: 401, passed: false });
+  });
+
+  it('needs the Bearer scheme: the key alone, under another scheme, or with extra words is no token', () => {
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY;
+
+    expect(decide(ADMIN_KEY)).toMatchObject({ status: 401, passed: false });
+    expect(decide(`Basic ${ADMIN_KEY}`)).toMatchObject({ status: 401, passed: false });
+    expect(decide(`Bearer ${ADMIN_KEY} extra`)).toMatchObject({ status: 401, passed: false });
   });
 
   it('trims both the configured key and the presented one', () => {
@@ -270,5 +289,12 @@ describe('requireAdmin decision', () => {
 
     process.env.FREELLM_ADMIN_KEY = '   ';
     expect(decide(`Bearer   `)).toMatchObject({ status: 503, type: 'admin_not_configured' });
+  });
+
+  it('is locked (503) when the Admin key is the FreeLLM key', () => {
+    process.env.FREELLM_STATIC_API_KEY = ADMIN_KEY;
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY;
+
+    expect(decide(`Bearer ${ADMIN_KEY}`)).toMatchObject({ status: 503, type: 'admin_not_configured', passed: false });
   });
 });

@@ -31,6 +31,13 @@ async def lifespan(app: FastAPI):
     logger.info(f"Starting JARVIS v{__version__}")
     logger.info(f"Debug mode: {settings.debug}")
 
+    # The configured keys are known values: wherever one appears in a log
+    # line, an audit row or an SSE frame, it is shown as [REDACTED]. The
+    # runtime override file is applied by get_settings(), so this covers it.
+    from jarvis.security.redact import register_secret
+    for configured in (settings.api_key, settings.freellm_api_key):
+        register_secret(configured)
+
     # Persistent store: apply pending migrations (and the one-time legacy
     # import) now. Idempotent, and early — a broken migration should fail the
     # deploy here, not the first laptop that connects.

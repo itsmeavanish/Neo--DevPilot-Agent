@@ -15,14 +15,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional
 
+from jarvis.api.sse import sse_frame
 from jarvis.core.logging import get_logger
 
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.external_agents")
-
-
-def _sse(data: dict) -> str:
-    return f"data: {json.dumps(data, default=str, ensure_ascii=False)}\n\n"
 
 
 class ClaudeCodeRequest(BaseModel):
@@ -69,12 +66,12 @@ async def claude_code_stream(request: ClaudeCodeRequest):
         code = request.pairing_code
 
         if not code:
-            yield _sse({"type": "error", "content": "No pairing code provided. Connect to your laptop first."})
+            yield sse_frame({"type": "error", "content": "No pairing code provided. Connect to your laptop first."})
             yield "data: [DONE]\n\n"
             return
 
         if not request.message.strip():
-            yield _sse({"type": "error", "content": "Empty message. Please type a question or instruction."})
+            yield sse_frame({"type": "error", "content": "Empty message. Please type a question or instruction."})
             yield "data: [DONE]\n\n"
             return
 
@@ -84,18 +81,18 @@ async def claude_code_stream(request: ClaudeCodeRequest):
 
             registry = get_agent_registry()
 
-            yield _sse({"type": "thinking", "content": "Connecting to Claude Code on your laptop..."})
+            yield sse_frame({"type": "thinking", "content": "Connecting to Claude Code on your laptop..."})
 
             # Step 1: Check if Claude Code CLI is available
             check_result = await registry.send_command_to_agent(code, "claude --version", timeout=15)
             if not check_result.get("success") and check_result.get("exit_code", 1) != 0:
                 stderr = check_result.get("stderr", "")
                 if "not found" in stderr.lower() or "not recognized" in stderr.lower():
-                    yield _sse({"type": "error", "content": "Claude Code CLI is not installed on your laptop. Install it with: npm install -g @anthropic-ai/claude-code"})
+                    yield sse_frame({"type": "error", "content": "Claude Code CLI is not installed on your laptop. Install it with: npm install -g @anthropic-ai/claude-code"})
                     yield "data: [DONE]\n\n"
                     return
 
-            yield _sse({"type": "thinking", "content": "Claude Code is ready. Preparing your request..."})
+            yield sse_frame({"type": "thinking", "content": "Claude Code is ready. Preparing your request..."})
 
             # Step 2: Detect OS
             os_check = await registry.send_command_to_agent(code, "uname 2>nul || echo Windows", timeout=5)
@@ -129,7 +126,7 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                     wait_timeout=10,
                 )
                 if not write_result.get("success", False):
-                    yield _sse({"type": "error", "content": f"Failed to prepare script: {write_result.get('error', 'unknown')}"})
+                    yield sse_frame({"type": "error", "content": f"Failed to prepare script: {write_result.get('error', 'unknown')}"})
                     yield "data: [DONE]\n\n"
                     return
 
@@ -145,13 +142,13 @@ async def claude_code_stream(request: ClaudeCodeRequest):
 
                 write_result = await registry.send_command_to_agent(code, write_cmd, timeout=10)
                 if write_result.get("exit_code", 0) != 0:
-                    yield _sse({"type": "error", "content": "Failed to prepare prompt on laptop. Please try again."})
+                    yield sse_frame({"type": "error", "content": "Failed to prepare prompt on laptop. Please try again."})
                     yield "data: [DONE]\n\n"
                     return
 
                 claude_cmd = f'cd "{workspace}" && claude -p "$(cat {tmp_file})" --output-format stream-json --verbose{continue_flag}'
 
-            yield _sse({"type": "tool_call", "tool": "claude_code", "args": {"workspace": workspace, "prompt_preview": request.message[:100]}})
+            yield sse_frame({"type": "tool_call", "tool": "claude_code", "args": {"workspace": workspace, "prompt_preview": request.message[:100]}})
 
             # Stream Claude Code output line-by-line in real-time
             full_text = ""
@@ -172,7 +169,7 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                         # notice, which silently degrades Claude into no-tools mode.
                         low = line.lower()
                         if "not been trusted" in low or "has not been trusted" in low:
-                            yield _sse({
+                            yield sse_frame({
                                 "type": "error",
                                 "content": (
                                     "Claude Code can't use tools here: this workspace hasn't been trusted. "
@@ -192,11 +189,11 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                     if evt_type == "system":
                         if evt_subtype == "init":
                             model = evt.get("model", "claude")
-                            yield _sse({"type": "thinking", "content": f"Claude Code ({model}) initialized in {evt.get('cwd', workspace)}"})
+                            yield sse_frame({"type": "thinking", "content": f"Claude Code ({model}) initialized in {evt.get('cwd', workspace)}"})
                         elif evt_subtype == "thinking_tokens":
                             tokens = evt.get("estimated_tokens", 0)
                             if tokens > 20:
-                                yield _sse({"type": "thinking", "content": f"Thinking... ({tokens} tokens)"})
+                                yield sse_frame({"type": "thinking", "content": f"Thinking... ({tokens} tokens)"})
 
                     elif evt_type == "assistant":
                         msg = evt.get("message", {})
@@ -205,24 +202,24 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                             if block_type == "thinking":
                                 thinking_text = block.get("thinking", "")
                                 if thinking_text:
-                                    yield _sse({"type": "thinking", "content": thinking_text[:500]})
+                                    yield sse_frame({"type": "thinking", "content": thinking_text[:500]})
                             elif block_type == "text":
                                 text = block.get("text", "")
                                 if text and text != last_text:
                                     last_text = text
                                     full_text = text
-                                    yield _sse({"type": "token", "content": text})
+                                    yield sse_frame({"type": "token", "content": text})
                             elif block_type == "tool_use":
                                 tool_name = block.get("name", "unknown")
                                 tool_input = block.get("input", {})
-                                yield _sse({"type": "tool_call", "tool": tool_name, "args": tool_input})
+                                yield sse_frame({"type": "tool_call", "tool": tool_name, "args": tool_input})
                             elif block_type == "tool_result":
                                 content = block.get("content", "")
                                 if isinstance(content, list):
                                     content = "\n".join(
                                         c.get("text", "") for c in content if isinstance(c, dict)
                                     )
-                                yield _sse({"type": "tool_result", "tool": block.get("name", "tool"), "result": {"output": str(content)[:2000], "status": "success"}})
+                                yield sse_frame({"type": "tool_result", "tool": block.get("name", "tool"), "result": {"output": str(content)[:2000], "status": "success"}})
 
                     elif evt_type == "result":
                         result_text = evt.get("result", "")
@@ -230,14 +227,14 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                         num_turns = evt.get("num_turns", 1)
                         if result_text and result_text != full_text:
                             full_text = result_text
-                            yield _sse({"type": "token", "content": result_text})
+                            yield sse_frame({"type": "token", "content": result_text})
                         info_parts = []
                         if duration:
                             info_parts.append(f"{duration/1000:.1f}s")
                         if num_turns and num_turns > 1:
                             info_parts.append(f"{num_turns} turns")
                         if info_parts:
-                            yield _sse({"type": "thinking", "content": f"Completed in {' | '.join(info_parts)}"})
+                            yield sse_frame({"type": "thinking", "content": f"Completed in {' | '.join(info_parts)}"})
 
                 elif item["type"] == "end":
                     exit_code = item.get("exit_code", -1)
@@ -257,20 +254,20 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                 asyncio.create_task(_cleanup_temp(registry, code, cleanup_cmd))
 
             if stream_error:
-                yield _sse({"type": "error", "content": stream_error})
+                yield sse_frame({"type": "error", "content": stream_error})
                 yield "data: [DONE]\n\n"
                 return
 
             if not full_text:
                 full_text = "Claude Code completed with no output."
-                yield _sse({"type": "token", "content": full_text})
+                yield sse_frame({"type": "token", "content": full_text})
 
-            yield _sse({"type": "done", "content": full_text})
+            yield sse_frame({"type": "done", "content": full_text})
             yield "data: [DONE]\n\n"
 
         except Exception as e:
             logger.exception("Claude Code stream error")
-            yield _sse({"type": "error", "content": f"Unexpected error: {str(e)}"})
+            yield sse_frame({"type": "error", "content": f"Unexpected error: {str(e)}"})
             yield "data: [DONE]\n\n"
         finally:
             if pairing_tokens:

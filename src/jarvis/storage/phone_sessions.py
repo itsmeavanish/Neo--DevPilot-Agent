@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from jarvis.core.identifiers import normalize_device_id
+from jarvis.security.redact import register_secret
 from jarvis.storage.columns import (
     ABSENT_TOKEN_HASH,
     as_utc,
@@ -153,6 +154,9 @@ class PhoneSessionRepository:
                     encode_timestamp(session.last_seen_at),
                 ),
             )
+        # Known from here on: the token is never shown in a log line, an audit
+        # row or an SSE frame, whatever its shape.
+        register_secret(token)
         return IssuedPhoneSession(session=session, token=token)
 
     def lookup(self, token: str, *, now: datetime | None = None) -> PhoneSession | None:

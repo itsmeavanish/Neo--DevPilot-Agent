@@ -10,11 +10,14 @@ Docker Compose is the recommended way to run FreeLLMAPI for personal use. The co
 
 ## Quick Start
 
-Create a `.env` file with a 32-byte encryption key:
+Create a `.env` file with a 32-byte encryption key, the unified API key your clients authenticate with, and the Admin key that unlocks the dashboard:
 
 ```bash
 ENCRYPTION_KEY="$(openssl rand -hex 32)"
-printf "ENCRYPTION_KEY=%s\nPORT=3001\n" "$ENCRYPTION_KEY" > .env
+FREELLM_STATIC_API_KEY="freellmapi-$(openssl rand -hex 24)"   # required — no committed default
+FREELLM_ADMIN_KEY="$(openssl rand -hex 24)"                   # unlocks the dashboard and the admin API
+printf "ENCRYPTION_KEY=%s\nFREELLM_STATIC_API_KEY=%s\nFREELLM_ADMIN_KEY=%s\nPORT=3001\n" \
+  "$ENCRYPTION_KEY" "$FREELLM_STATIC_API_KEY" "$FREELLM_ADMIN_KEY" > .env
 ```
 
 Start the app:
@@ -23,13 +26,14 @@ Start the app:
 docker compose up -d
 ```
 
-Open http://localhost:3001, add provider keys on the **Keys** page, then use the generated `freellmapi-...` key with any OpenAI-compatible client.
+Open http://localhost:3001, unlock the dashboard with the Admin key, add provider keys on the **Keys** page, then use `FREELLM_STATIC_API_KEY` with any OpenAI-compatible client. Every route under `/api` (except the `/api/ping` liveness probe) requires the Admin key; without one configured the dashboard is locked and those routes answer `503`.
 
 ## Example API Call
 
 ```bash
+# FREELLM_KEY is the key shown on the Keys page
 curl http://localhost:3001/v1/chat/completions \
-  -H "Authorization: Bearer freellmapi-your-unified-key" \
+  -H "Authorization: Bearer $FREELLM_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "auto",
@@ -75,6 +79,8 @@ docker compose up -d --build
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `ENCRYPTION_KEY` | Yes | None | 64-character hex key used to encrypt provider API keys at rest. Generate it once and keep it stable. |
+| `FREELLM_STATIC_API_KEY` | Yes | None | The unified `freellmapi-…` key your clients authenticate with. |
+| `FREELLM_ADMIN_KEY` | For the dashboard | None | Unlocks the dashboard and the admin API (`/api/*` except `/api/ping`). Unset = locked (`503`). |
 | `PORT` | No | `3001` | Host port exposed by Docker Compose. The container listens on port 3001. |
 
 The `freellmapi-data` volume stores SQLite data at `/app/server/data`. Keep the same volume and `ENCRYPTION_KEY` when upgrading, otherwise existing encrypted provider keys cannot be decrypted.

@@ -1,0 +1,10 @@
+# Baseline for the "secret-scan" CI job (gitleaks dir . --config .gitleaks.toml).
+#
+# TODO(rotate): the FreeLLM Router key in render.yaml predates the security
+# pass and is already in this repository's history. Rotate it on the Router's
+# admin dashboard, update render.yaml, then DELETE the entry below.
+#
+# It is the ONE finding the scan accepts. Do not add anything else here. A new
+# finding is either a real secret (rotate it and remove it) or a false
+# positive (reword it so it no longer looks like a secret).
+render.yaml:freellmapi-key:26

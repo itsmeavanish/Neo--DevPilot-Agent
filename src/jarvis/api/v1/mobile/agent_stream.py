@@ -9,7 +9,6 @@ pipeline (understand → plan → implement) for better results.
 """
 
 import asyncio
-import json
 from typing import AsyncIterator
 
 from fastapi import APIRouter, HTTPException
@@ -17,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from .models import AgentStreamRequest
+from jarvis.api.sse import sse_frame
 from jarvis.core.logging import get_logger
 from jarvis.core.exceptions import (
     LLMConnectionError,
@@ -40,10 +40,6 @@ STEP_OVERHEAD_S = 20
 
 def _agent_timeout_budget(max_steps: int, step_timeout: int) -> int:
     return max(MIN_AGENT_TIMEOUT, min(MAX_AGENT_TIMEOUT, 60 + max_steps * (step_timeout + STEP_OVERHEAD_S)))
-
-
-def _sse(data: dict) -> str:
-    return f"data: {json.dumps(data, default=str, ensure_ascii=False)}\n\n"
 
 
 @router.post("/project/ai/agent-stream")
@@ -88,7 +84,7 @@ async def agent_stream(request: AgentStreamRequest):
             )
             async with asyncio.timeout(budget):
                 sid = get_or_create_session(request.session_id)
-                yield _sse({"type": "session", "session_id": sid})
+                yield sse_frame({"type": "session", "session_id": sid})
 
                 history = get_session_history(sid, limit=20) if request.session_id else []
 
@@ -101,7 +97,7 @@ async def agent_stream(request: AgentStreamRequest):
                     model=request.model or route.model,
                 )
                 if not llm:
-                    yield _sse({"type": "error", "content": "No AI provider available. Configure FreeLLM or Ollama in Settings."})
+                    yield sse_frame({"type": "error", "content": "No AI provider available. Configure FreeLLM or Ollama in Settings."})
                     yield "data: [DONE]\n\n"
                     return
 
@@ -137,16 +133,16 @@ async def agent_stream(request: AgentStreamRequest):
                             context["folder_context"] = format_context_for_prompt(ws_ctx)
                         elif ws_ctx and ws_ctx.get("error"):
                             logger.warning(f"Workspace context gathering failed: {ws_ctx.get('error')}")
-                            yield _sse({"type": "thinking", "content": f"Note: Could not load full workspace context - {ws_ctx.get('error')}"})
+                            yield sse_frame({"type": "thinking", "content": f"Note: Could not load full workspace context - {ws_ctx.get('error')}"})
                     except Exception as ctx_error:
                         logger.warning(f"Failed to gather workspace context: {ctx_error}")
-                        yield _sse({"type": "thinking", "content": "Note: Could not load full workspace context"})
+                        yield sse_frame({"type": "thinking", "content": "Note: Could not load full workspace context"})
 
                 use_pipeline = should_use_pipeline(request.message)
 
                 if use_pipeline:
                     # Multi-model pipeline: understand → plan → implement
-                    yield _sse({"type": "pipeline_start", "content": "Using multi-model pipeline: Understand → Plan → Implement"})
+                    yield sse_frame({"type": "pipeline_start", "content": "Using multi-model pipeline: Understand → Plan → Implement"})
 
                     pipeline = PipelineOrchestrator(
                         llm_client=llm,
@@ -166,25 +162,25 @@ async def agent_stream(request: AgentStreamRequest):
                             pipeline_step += 1
 
                         if step.type == "phase_start":
-                            yield _sse({"type": "phase_start", "phase": step.phase, "content": step.content})
+                            yield sse_frame({"type": "phase_start", "phase": step.phase, "content": step.content})
                         elif step.type == "phase_result":
-                            yield _sse({"type": "phase_result", "phase": step.phase, "content": step.content, "model": step.model_used})
+                            yield sse_frame({"type": "phase_result", "phase": step.phase, "content": step.content, "model": step.model_used})
                         elif step.type == "thinking":
-                            yield _sse({"type": "thinking", "content": step.content, "phase": step.phase, "step": pipeline_step})
+                            yield sse_frame({"type": "thinking", "content": step.content, "phase": step.phase, "step": pipeline_step})
                         elif step.type == "tool_call":
-                            yield _sse({"type": "tool_call", "tool": step.tool_name, "args": step.tool_args, "phase": step.phase, "step": pipeline_step})
+                            yield sse_frame({"type": "tool_call", "tool": step.tool_name, "args": step.tool_args, "phase": step.phase, "step": pipeline_step})
                         elif step.type == "tool_result":
                             result_preview = step.tool_result
                             if isinstance(result_preview, dict):
                                 output = result_preview.get("output", "")
                                 if isinstance(output, str) and len(output) > 2000:
                                     result_preview = {**result_preview, "output": output[:2000] + "... (truncated)"}
-                            yield _sse({"type": "tool_result", "tool": step.tool_name, "result": result_preview, "duration_ms": step.duration_ms, "phase": step.phase, "step": pipeline_step})
+                            yield sse_frame({"type": "tool_result", "tool": step.tool_name, "result": result_preview, "duration_ms": step.duration_ms, "phase": step.phase, "step": pipeline_step})
                         elif step.type == "final_answer":
                             final_answer = step.content
-                            yield _sse({"type": "token", "content": step.content})
+                            yield sse_frame({"type": "token", "content": step.content})
                         elif step.type == "error":
-                            yield _sse({"type": "error", "content": step.content, "phase": step.phase})
+                            yield sse_frame({"type": "error", "content": step.content, "phase": step.phase})
 
                 else:
                     # Simple agent loop for straightforward queries
@@ -197,9 +193,9 @@ async def agent_stream(request: AgentStreamRequest):
                     final_answer = ""
                     async for step in agent.run(request.message, history=history, context=context):
                         if step.type == "thinking":
-                            yield _sse({"type": "thinking", "content": step.content, "step": step.step_number})
+                            yield sse_frame({"type": "thinking", "content": step.content, "step": step.step_number})
                         elif step.type == "tool_call":
-                            yield _sse({
+                            yield sse_frame({
                                 "type": "tool_call",
                                 "tool": step.tool_name,
                                 "args": step.tool_args,
@@ -211,7 +207,7 @@ async def agent_stream(request: AgentStreamRequest):
                                 output = result_preview.get("output", "")
                                 if isinstance(output, str) and len(output) > 2000:
                                     result_preview = {**result_preview, "output": output[:2000] + "... (truncated)"}
-                            yield _sse({
+                            yield sse_frame({
                                 "type": "tool_result",
                                 "tool": step.tool_name,
                                 "result": result_preview,
@@ -220,9 +216,9 @@ async def agent_stream(request: AgentStreamRequest):
                             })
                         elif step.type == "final_answer":
                             final_answer = step.content
-                            yield _sse({"type": "token", "content": step.content})
+                            yield sse_frame({"type": "token", "content": step.content})
                         elif step.type == "error":
-                            yield _sse({"type": "error", "content": step.content})
+                            yield sse_frame({"type": "error", "content": step.content})
 
                 if final_answer:
                     add_messages(sid, [
@@ -230,40 +226,40 @@ async def agent_stream(request: AgentStreamRequest):
                         {"role": "assistant", "content": final_answer},
                     ])
 
-                yield _sse({"type": "done", "content": final_answer, "usage": total_usage})
+                yield sse_frame({"type": "done", "content": final_answer, "usage": total_usage})
                 yield "data: [DONE]\n\n"
 
         except asyncio.TimeoutError:
             logger.error("Agent loop timed out (derived budget exceeded)")
-            yield _sse({"type": "error", "content": "Request timed out. Please try a simpler task or fewer steps."})
+            yield sse_frame({"type": "error", "content": "Request timed out. Please try a simpler task or fewer steps."})
             yield "data: [DONE]\n\n"
         except LLMConnectionError as e:
             logger.error(f"LLM connection error: {e}")
-            yield _sse({"type": "error", "content": f"Cannot connect to AI provider: {e.message}"})
+            yield sse_frame({"type": "error", "content": f"Cannot connect to AI provider: {e.message}"})
             yield "data: [DONE]\n\n"
         except LLMError as e:
             logger.error(f"LLM error: {e}")
-            yield _sse({"type": "error", "content": f"AI provider error: {e.message}"})
+            yield sse_frame({"type": "error", "content": f"AI provider error: {e.message}"})
             yield "data: [DONE]\n\n"
         except ToolTimeoutError as e:
             logger.error(f"Tool timeout: {e}")
-            yield _sse({"type": "error", "content": f"Tool '{e.tool_name}' timed out after {e.timeout}s"})
+            yield sse_frame({"type": "error", "content": f"Tool '{e.tool_name}' timed out after {e.timeout}s"})
             yield "data: [DONE]\n\n"
         except ToolExecutionError as e:
             logger.error(f"Tool execution error: {e}")
-            yield _sse({"type": "error", "content": f"Tool error: {e.message}"})
+            yield sse_frame({"type": "error", "content": f"Tool error: {e.message}"})
             yield "data: [DONE]\n\n"
         except AgentError as e:
             logger.error(f"Agent error: {e}")
-            yield _sse({"type": "error", "content": f"Agent error: {e.message}"})
+            yield sse_frame({"type": "error", "content": f"Agent error: {e.message}"})
             yield "data: [DONE]\n\n"
         except ValidationError as e:
             logger.error(f"Validation error: {e}")
-            yield _sse({"type": "error", "content": f"Invalid request: {str(e)}"})
+            yield sse_frame({"type": "error", "content": f"Invalid request: {str(e)}"})
             yield "data: [DONE]\n\n"
         except Exception as e:
             logger.exception("Unexpected agent stream error")
-            yield _sse({"type": "error", "content": f"Unexpected error: {str(e)}"})
+            yield sse_frame({"type": "error", "content": f"Unexpected error: {str(e)}"})
             yield "data: [DONE]\n\n"
         finally:
             if pairing_tokens:

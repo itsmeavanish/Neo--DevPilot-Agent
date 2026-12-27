@@ -30,6 +30,7 @@ from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
 from jarvis.devices import protocol
 from jarvis.security import hmac_auth
+from jarvis.security.redact import register_secret, unregister_secret
 
 logger = get_logger("jarvis.devices.agent_registry")
 
@@ -38,6 +39,16 @@ logger = get_logger("jarvis.devices.agent_registry")
 #: a laptop with a wrong clock, answering every ping with skewed frames, gets
 #: one notice per interval rather than one per frame.
 CLOCK_SKEW_NOTICE_EVERY_SECONDS = 30.0
+
+
+def _forget_secrets(agent: "RegisteredAgent") -> None:
+    """An agent's session token and HMAC secret live as long as its connection.
+
+    They were registered as known values when it connected; dropping them keeps
+    the registry from growing with every reconnect.
+    """
+    for secret in (agent.session_token, agent.hmac_secret):
+        unregister_secret(secret)
 
 
 def normalize_agent_device_id(device_id: str) -> str:
@@ -235,11 +246,16 @@ class AgentRegistry:
             agent_version=agent_version,
             capabilities=frozenset(capabilities),
         )
+        # Known values from here on: neither may appear in a log line, an
+        # audit row or an SSE frame, whatever its shape.
+        for secret in (agent.session_token, agent.hmac_secret):
+            register_secret(secret)
 
         async with self._lock_for(did):
             old_agent = self.agents.get(did)
             if old_agent is not None:
                 logger.info(f"Agent {did} re-registered: superseding its previous connection")
+                _forget_secrets(old_agent)  # its per-connection secrets die with it
                 _settle_waiters(
                     old_agent,
                     protocol.AGENT_REPLACED,
@@ -275,6 +291,7 @@ class AgentRegistry:
                 f"Agent {did} disconnected before answering this request.",
             )
             del self.agents[did]
+            _forget_secrets(agent)
             logger.info(f"Agent unregistered: {did}")
             return True
         return False

@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
+import { ADMIN_KEY, adminHeaders } from '../helpers/routerHarness.js';
 
 async function request(app: Express, method: string, path: string, body?: any, headers: Record<string, string> = {}) {
   const server = app.listen(0);
@@ -32,8 +33,13 @@ describe('Virtual "auto" model', () => {
 
   beforeAll(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY; // adding a key is owner-only
     initDb(':memory:');
     app = createApp();
+  });
+
+  afterAll(() => {
+    delete process.env.FREELLM_ADMIN_KEY;
   });
 
   beforeEach(async () => {
@@ -45,7 +51,7 @@ describe('Virtual "auto" model', () => {
       platform: 'groq',
       key: 'gsk_auto_model_test',
       label: 'auto-model',
-    });
+    }, adminHeaders());
     expect(addKey.status).toBe(201);
   });
 

@@ -67,3 +67,72 @@ jobs:
         run: npm run build -w server
       - name: Run Router test suite
         run: npm test -w server
+
+  # Scans the checked-out tree for secrets. The official gitleaks-action needs
+  # a GITLEAKS_LICENSE for some repositories, so the binary is installed
+  # directly: the job needs no secrets at all. Rules: .gitleaks.toml. The one
+  # finding it accepts (the Router key in render.yaml, pending rotation) is
+  # pinned in .gitleaksignore — see the TODO(rotate) there.
+  secret-scan:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL "$base/$archive" -o "$archive"
+          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o checksums.txt
+          grep " $archive\$" checksums.txt | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      - name: Prove the scanner catches a planted key
+        # A misconfigured scanner that silently scans nothing "passes" every
+        # time, and gitleaks exits 1 both for "leak found" and for a config it
+        # cannot parse — so the exit code alone proves nothing. Plant throwaway
+        # keys (random, generated here, never committed), require exit 1 AND a
+        # report holding exactly the two findings, each from the custom rule.
+        run: |
+          canary="$(mktemp -d)"
+          printf 'ROUTER_KEY=freellmapi-%s\n' "$(openssl rand -hex 24)" > "$canary/canary.env"
+          # Shaped like render.yaml's env block: the form the default rules
+          # miss, which is why .gitleaks.toml carries a rule of its own.
+          printf 'envVars:\n  - key: JARVIS_FREELLM_API_KEY\n    value: "freellmapi-%s"\n' \
+            "$(openssl rand -hex 24)" > "$canary/canary.yaml"
+          # A fresh path every run: gitleaks writes no report when it cannot
+          # even parse its config, and a stale one must not stand in for it.
+          report="$RUNNER_TEMP/canary-$$.json"
+          rm -f "$report"
+          status=0
+          gitleaks dir "$canary" --config .gitleaks.toml --redact --no-banner \
+            --report-format json --report-path "$report" || status=$?
+          echo "gitleaks exit code: $status (1 = leaks found; anything else = the scanner itself failed)"
+          test "$status" -eq 1
+          test -s "$report" || { echo "::error::gitleaks wrote no report: the scanner itself failed"; exit 1; }
+          python3 - "$report" <<'PY'
+          import json, sys
+          findings = json.load(open(sys.argv[1]))
+          got = sorted((f["File"].rsplit("/", 1)[-1], f["RuleID"]) for f in findings)
+          want = [("canary.env", "freellmapi-key"), ("canary.yaml", "freellmapi-key")]
+          sys.exit(f"canary findings {got}, expected exactly {want}" if got != want else 0)
+          PY
+          echo "Scanner caught both planted keys with the custom rule."
+      - name: The baseline is exactly one fingerprint
+        # The one accepted finding is the Router key pending rotation. Nothing
+        # else may be ignored, and the entry may not outlive its TODO.
+        run: |
+          entries="$(grep -v -E '^[[:space:]]*(#|$)' .gitleaksignore)"
+          test "$(printf '%s\n' "$entries" | wc -l)" -eq 1 || {
+            echo "::error::.gitleaksignore must list exactly one fingerprint"; exit 1; }
+          grep -q 'TODO(rotate)' .gitleaksignore
+          echo "Baseline: $entries"
+      - name: Scan the tree
+        # --redact: a hit is reported by file, rule and line, never by value.
+        # A config gitleaks cannot parse also exits 1: a broken scanner fails
+        # the job rather than passing it.
+        run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --verbose

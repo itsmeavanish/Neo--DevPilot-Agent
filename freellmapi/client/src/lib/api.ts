@@ -20,19 +20,30 @@ export function isAdminRoute(path: string): boolean {
 }
 
 /**
- * True when an admin route refused because no valid Admin key is present:
- * none configured on the server (503 admin_not_configured) or the stored one
- * is missing/wrong (401). Retrying cannot fix either — unlock instead.
+ * Why the Router refused an admin route. Either way retrying cannot fix it —
+ * unlock (or configure the Router) instead.
+ *
+ * `not_configured` — no Admin key is set on this Router (503), so no key can
+ * work until the operator sets one; `message` is the server's own words.
+ * `key_refused` — a key is configured and the one sent, if any, was not it (401).
  */
+export type Lock =
+  | { reason: 'not_configured'; message: string }
+  | { reason: 'key_refused' };
+
+/** The lock behind an error, or undefined when it is not one. */
+export function toLock(error: unknown): Lock | undefined {
+  if (!(error instanceof ApiError)) return undefined;
+  if (error.type === 'admin_not_configured') return { reason: 'not_configured', message: error.message };
+  return error.status === 401 ? { reason: 'key_refused' } : undefined;
+}
+
 export function isLockedError(error: unknown): boolean {
-  return (
-    error instanceof ApiError &&
-    (error.type === 'admin_not_configured' || error.status === 401)
-  );
+  return toLock(error) !== undefined;
 }
 
 /** The Admin key this browser holds, or '' while locked. */
-function getAdminKey(): string {
+export function getAdminKey(): string {
   return localStorage.getItem(ADMIN_KEY_STORAGE) ?? '';
 }
 
