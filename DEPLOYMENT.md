@@ -1,18 +1,24 @@
 # Deployment Guide
 
-## Option 1: ngrok (Simplest)
+The production backend is a Render web service:
+`https://neo-api-oths.onrender.com`. The Phone app and the Laptop Agent are
+deployed separately from it and both default to that address (see
+`SETUP_GUIDE.txt`).
+
+## Local development
 
 ```bash
-# Terminal 1: Start server
+pip install -e .
 python run.py
-
-# Terminal 2: Expose publicly
-ngrok http 8000
 ```
 
-Copy the ngrok URL and update `Frontend/lib/config.ts`.
+The server listens on `http://localhost:8000` (`python run.py --dev` for
+auto-reload). That is fine for working against the API from this machine. A
+real phone cannot reach `localhost`: to test with a phone, deploy the backend
+as below, or serve it on your LAN and use that address both as the Server URL
+in the app and as the `install.bat` argument for the agent.
 
-## Option 2: Render (Free Cloud)
+## Render (production)
 
 1. Push to GitHub
 2. Go to [render.com](https://render.com)
@@ -20,13 +26,18 @@ Copy the ngrok URL and update `Frontend/lib/config.ts`.
 4. Settings:
    - Environment: Docker
    - Dockerfile: `Dockerfile.cloud`
+
+   (`render.yaml` at the repo root holds the same settings.)
 5. Add env vars:
    ```
    JARVIS_API_KEY=your-key
    OPENAI_API_KEY=sk-...
    ```
 
-## Option 3: Fly.io
+Deploys are triggered manually. See "Deploying to Render via GitHub Actions"
+below.
+
+## Fly.io
 
 ```bash
 fly auth login
@@ -34,9 +45,10 @@ fly launch
 fly deploy
 ```
 
-## GitHub Actions Automated Deployment
+## GitHub Actions Deployment
 
-You can automate deployments using GitHub Actions.
+Deploys to production are dispatched by hand. Merging to `main` never
+deploys anything on its own.
 
 ### Deploying to Render via GitHub Actions
 
@@ -45,19 +57,12 @@ You can automate deployments using GitHub Actions.
 3. Create a new repository secret:
    - Name: `RENDER_DEPLOY_HOOK_URL`
    - Secret: (Paste the Deploy Hook URL from Render)
-4. The workflow in `.github/workflows/deploy-render.yml` will automatically trigger a deployment whenever you push to the `main` branch.
+4. Run the workflow in `.github/workflows/deploy-render.yml` from the Actions tab
+   (or `gh workflow run deploy-render.yml -f confirm=deploy`) on a revision that has
+   passed the test suite. It runs the tests first and only triggers the deploy when
+   they pass.
 
-### Deploying to Fly.io via GitHub Actions
-
-1. Generate a Fly API token by running:
-   ```bash
-   fly tokens create deploy -x 999999h
-   ```
-2. Go to your GitHub repository → **Settings** → **Secrets and variables** → **Actions**.
-3. Create a new repository secret:
-   - Name: `FLY_API_TOKEN`
-   - Secret: (Paste the token generated in step 1)
-4. The workflow in `.github/workflows/deploy-fly.yml` will automatically deploy your app using `flyctl` whenever you push to the `main` branch.
+Fly.io deploys are run by hand with the `fly` commands above.
 
 ## Custom Domain via GitHub Student Developer Pack
 

@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../lib/theme';
-import configManager from '../lib/config';
+import configManager, { DEFAULT_BACKEND_URL } from '../lib/config';
 import { checkPairingCode, getPairedLaptopStatus, LaptopStatus } from '../lib/api';
 
 function PairingScreen({ onPaired }: { onPaired: () => void }) {
@@ -87,7 +87,7 @@ function PairingScreen({ onPaired }: { onPaired: () => void }) {
           Enter the pairing code shown on your laptop&apos;s JARVIS Agent window.
         </Text>
         <Text style={styles.hint}>
-          On a real phone: in Settings, set Server URL to your PC&apos;s ngrok HTTPS URL (not localhost). The phone must use the same tunnel as this app.
+          The app connects to the hosted server by default. Self-hosting? Tap the gear icon to set Server URL to an address this phone can reach (not localhost).
         </Text>
 
         <TextInput
@@ -140,11 +140,11 @@ function PairingScreen({ onPaired }: { onPaired: () => void }) {
               </TouchableOpacity>
             </View>
             <Text style={styles.modalDescription}>
-              Enter your backend server URL (e.g. ngrok HTTPS URL or public server domain).
+              Enter your backend server URL (a public address this phone can reach).
             </Text>
             <TextInput
               style={styles.modalInput}
-              placeholder="https://your-server.ngrok-free.dev"
+              placeholder={DEFAULT_BACKEND_URL}
               placeholderTextColor={Colors.muted}
               value={serverUrlInput}
               onChangeText={setServerUrlInput}

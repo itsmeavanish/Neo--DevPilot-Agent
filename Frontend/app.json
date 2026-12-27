@@ -38,7 +38,6 @@
       "expo-font"
     ],
     "extra": {
-      "serverUrl": "https://precommercial-nubbly-theda.ngrok-free.dev",
       "router": {
         "origin": false
       },
