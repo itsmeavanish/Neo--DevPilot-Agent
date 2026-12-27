@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import AsyncIterator, Optional
 
 from jarvis.core.logging import get_logger
-from jarvis.core.exceptions import LLMConnectionError
+from jarvis.core.exceptions import LLMConnectionError, LLMResponseError
 
 logger = get_logger("jarvis.llm.ai_service")
 
@@ -70,9 +70,12 @@ async def generate_chat_stream(
 ) -> AsyncIterator[str]:
     """
     Streaming version of generate_chat. Yields text chunks as they arrive.
+
+    Raises `LLMResponseError` when the answer cannot be produced — no API key,
+    an unreachable server, or a stream the server ended with an error — and
+    yields nothing about it. Every chunk it yields is text a model wrote.
     """
     from jarvis.config import get_settings
-    from jarvis.llm.providers.freellm import FreeLLMClient
 
     full_prompt = prompt
     if code_context:
@@ -85,26 +88,14 @@ async def generate_chat_stream(
 
     settings = get_settings()
     if not getattr(settings, "freellm_api_key", None):
-        yield "FreeLLM API key not configured. Go to Settings to configure it."
-        return
+        raise LLMResponseError("FreeLLM API key not configured. Go to Settings to configure it.")
 
-    client = FreeLLMClient(
-        api_key=settings.freellm_api_key,
-        base_url=getattr(settings, "freellm_api_url", "http://localhost:3001/v1"),
-    )
-    if not await client.is_available():
-        yield "FreeLLM API unavailable. Check your API key and server URL."
-        return
+    client = await get_streaming_llm_client(preferred_provider=preferred_provider, model=model_override)
+    if client is None:
+        raise LLMResponseError("FreeLLM API unavailable. Check your API key and server URL.")
 
-    kwargs = {}
-    if model_override:
-        kwargs["model"] = model_override
-
-    try:
-        async for chunk in client.chat_stream(messages=chat_messages, system=system, **kwargs):
-            yield chunk
-    except Exception as e:
-        yield f"\n\nFreeLLM streaming error: {e}"
+    async for chunk in client.chat_stream(messages=chat_messages, system=system):
+        yield chunk
 
 
 async def get_streaming_llm_client(
