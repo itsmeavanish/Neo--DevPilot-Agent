@@ -20,6 +20,27 @@ A migration may carry two kinds of Python step besides its SQL:
 The bookkeeping table is created by the runner itself (idempotently, before the
 first migration is read), because no migration could record its own creation.
 Numbered migrations therefore start at 1.
+
+History and rollback
+--------------------
+A migration's (version, name) pair is its identity. The history records both,
+and a version recorded under another name is refused: it means a shipped
+migration was edited after databases were written with it.
+
+An **older build on a newer database** — a rollback — is allowed to boot when
+
+- every migration the build knows is recorded under the name it knows, and
+- every migration it does *not* know is newer than the newest one it knows.
+
+The older build never touches those newer records, so moving forward again
+finds its work done. It refuses instead when the database is ahead *and*
+behind at once (neither a rollback nor an upgrade), or when an unknown
+migration sits below a known one (two builds numbered their migrations
+differently). The runner cannot see what a newer migration *did*: a rollback
+is only safe across migrations that add. One that renamed or dropped something
+this build uses fails when it is used, not here — so keep migrations that a
+rollback may cross additive, and do destructive changes in a later migration
+than the one that stops using the old shape.
 """
 
 from __future__ import annotations
@@ -211,7 +232,7 @@ def run_migrations(
     """
     conn.execute(_CREATE_HISTORY)
     _check_migration_list(migrations)
-    applied = _applied_versions(conn)
+    applied = _applied_migrations(conn)
     _check_history(applied, migrations)
     ran: list[Migration] = []
     for migration in migrations:
@@ -234,15 +255,26 @@ def _check_migration_list(migrations: tuple[Migration, ...]) -> None:
         )
 
 
-def _check_history(applied: set[int], migrations: tuple[Migration, ...]) -> None:
-    unknown = sorted(applied - {m.version for m in migrations})
-    if unknown:
+def _check_history(applied: dict[int, str], migrations: tuple[Migration, ...]) -> None:
+    known = {m.version: m.name for m in migrations}
+
+    renamed = [
+        f"{version} (recorded as {applied[version]!r}, called {known[version]!r} here)"
+        for version in sorted(applied)
+        if version in known and applied[version] != known[version]
+    ]
+    if renamed:
         raise MigrationError(
-            f"Database schema is newer than this build: recorded migration(s) "
-            f"{unknown} have no migration here, so this build does not know the "
-            "shape of the data it would be reading. Deploy a build that matches "
-            "the database (or restore a matching backup) instead."
+            "A shipped migration has been changed: " + "; ".join(renamed) + ". "
+            "A migration's name is part of its identity — add a new migration rather "
+            "than editing one, or restore a database this build wrote."
         )
+
+    newer = sorted(version for version in applied if version not in known)
+    if newer:
+        _check_rollback(applied, known, migrations, newer)
+        return
+
     # Recorded migrations must be a prefix of the list. "2 applied, 1 missing"
     # means the history was tampered with or restored only partly.
     missing: Migration | None = None
@@ -257,8 +289,38 @@ def _check_history(applied: set[int], migrations: tuple[Migration, ...]) -> None
             )
 
 
-def _applied_versions(conn: sqlite3.Connection) -> set[int]:
-    return {row[0] for row in conn.execute(f"SELECT version FROM {HISTORY_TABLE}")}
+def _check_rollback(
+    applied: dict[int, str],
+    known: dict[int, str],
+    migrations: tuple[Migration, ...],
+    newer: list[int],
+) -> None:
+    """The database is ahead of this build. Allowed only as a clean rollback."""
+    missing = [m for m in migrations if m.version not in applied]
+    if missing:
+        raise MigrationError(
+            f"The database is ahead of this build (it has {newer}) and behind it at "
+            f"the same time (it lacks {[m.version for m in missing]}): neither a "
+            "rollback nor an upgrade. Restore a backup that matches this build."
+        )
+    interleaved = [version for version in newer if version < max(known, default=0)]
+    if interleaved:
+        raise MigrationError(
+            f"The database has migration(s) {interleaved} that this build does not "
+            "know, below ones it does: two builds numbered their migrations "
+            "differently. Restore a backup that matches this build."
+        )
+    logger.warning(
+        "Database is ahead of this build: it carries %s. Running an older build on "
+        "a newer schema is only safe across migrations that add; one that renamed or "
+        "dropped something will fail when it is used.",
+        ", ".join(f"{version} ({applied[version]})" for version in newer),
+    )
+
+
+def _applied_migrations(conn: sqlite3.Connection) -> dict[int, str]:
+    """version -> name, as recorded."""
+    return {row[0]: row[1] for row in conn.execute(f"SELECT version, name FROM {HISTORY_TABLE}")}
 
 
 def _apply(conn: sqlite3.Connection, migration: Migration, data_dir: Path) -> bool:
@@ -268,7 +330,7 @@ def _apply(conn: sqlite3.Connection, migration: Migration, data_dir: Path) -> bo
     """
     try:
         with write_transaction(conn):
-            if migration.version in _applied_versions(conn):
+            if migration.version in _applied_migrations(conn):
                 conn.execute("ROLLBACK")  # nothing to write; release the lock
                 return False
             for statement in migration.statements:

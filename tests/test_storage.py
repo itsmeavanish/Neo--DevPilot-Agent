@@ -144,18 +144,68 @@ class TestMigrationRunner:
             assert _recorded(conn) == {1: "create_ledger", 2: "seed_ledger", 3: "third_row"}
             assert _ledger(conn) == ["second", "third"]
 
-    def test_database_newer_than_this_build_is_rejected(self, tmp_path):
-        """A build must not run blind against a schema it does not know."""
+    def test_newer_database_boots_when_everything_this_build_knows_is_there(
+        self, tmp_path
+    ):
+        """Rolling back: an older build starts on a database a newer build
+        wrote. That is fine as long as its own migrations are all recorded,
+        and it must leave the newer ones untouched so moving forward again
+        is a no-op."""
+        path = tmp_path / "jarvis.db"
+        newer_build = LEDGER_MIGRATIONS + (
+            Migration(3, "added_later", statements=("CREATE TABLE later (id INTEGER)",)),
+            Migration(4, "added_even_later", statements=()),
+        )
+        Database(path, migrations=newer_build).migrate()
+
+        applied_by_rolled_back_build = Database(path, migrations=LEDGER_MIGRATIONS).migrate()
+
+        assert applied_by_rolled_back_build == []
+        with _open_raw(path) as conn:
+            assert _recorded(conn) == {
+                1: "create_ledger", 2: "seed_ledger", 3: "added_later", 4: "added_even_later",
+            }
+        # Forward again: the newer build finds its work already done.
+        assert Database(path, migrations=newer_build).migrate() == []
+
+    def test_newer_database_that_is_also_missing_something_is_rejected(self, tmp_path):
+        """Behind and ahead at once is neither a clean rollback nor a clean
+        upgrade — the histories do not line up."""
         path = tmp_path / "jarvis.db"
         Database(path, migrations=LEDGER_MIGRATIONS).migrate()
         with _open_raw(path) as conn:
+            conn.execute("DELETE FROM schema_migrations WHERE version = 2")
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) "
-                "VALUES (99, 'from_a_newer_build', 'x')"
+                "VALUES (9, 'from_a_newer_build', 'x')"
             )
             conn.commit()
 
-        with pytest.raises(MigrationError, match="99"):
+        with pytest.raises(MigrationError, match="9"):
+            Database(path, migrations=LEDGER_MIGRATIONS).migrate()
+
+    def test_unknown_migration_below_the_newest_known_is_rejected(self, tmp_path):
+        """An unknown version sitting under one this build knows means two
+        builds numbered their migrations differently — not a rollback. Nothing
+        of this build is missing here; only the ordering is wrong."""
+        path = tmp_path / "jarvis.db"
+        other_numbering = LEDGER_MIGRATIONS + (Migration(3, "third", statements=()),)
+        Database(path, migrations=other_numbering).migrate()  # records 1, 2 and 3
+        this_build = (LEDGER_MIGRATIONS[0], other_numbering[2])  # knows 1 and 3, not 2
+
+        with pytest.raises(MigrationError, match="differently"):
+            Database(path, migrations=this_build).migrate()
+
+    def test_a_version_recorded_under_another_name_is_rejected(self, tmp_path):
+        """A migration's name is part of its identity. The same number with a
+        different name means a shipped migration was edited."""
+        path = tmp_path / "jarvis.db"
+        Database(path, migrations=LEDGER_MIGRATIONS).migrate()
+        with _open_raw(path) as conn:
+            conn.execute("UPDATE schema_migrations SET name = 'quietly_rewritten' WHERE version = 2")
+            conn.commit()
+
+        with pytest.raises(MigrationError, match="seed_ledger"):
             Database(path, migrations=LEDGER_MIGRATIONS).migrate()
 
     def test_gap_in_history_is_rejected(self, tmp_path):
