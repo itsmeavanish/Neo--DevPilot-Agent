@@ -1,4 +1,3 @@
-import json
 import os
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -10,6 +9,7 @@ from .models import (
 )
 from .utils import detect_language, generate_diff
 from jarvis.api.middleware.auth import verify_admin_key
+from jarvis.api.sse import sse_frame
 from jarvis.runtime_llm import get_runtime_llm
 from jarvis.security.audit import audit_log
 from jarvis.security.redact import register_secret
@@ -141,7 +141,7 @@ async def ask_ai_stream(request: AIAskStreamRequest):
     messages = [{"role": m["role"], "content": m["content"]} for m in history[-10:]] if history else None
 
     async def event_generator():
-        yield f"data: {json.dumps({'type': 'session', 'session_id': sid})}\n\n"
+        yield sse_frame({"type": "session", "session_id": sid})
 
         full_text = []
         try:
@@ -152,16 +152,16 @@ async def ask_ai_stream(request: AIAskStreamRequest):
                 messages=messages,
             ):
                 full_text.append(chunk)
-                yield f"data: {json.dumps({'type': 'token', 'content': chunk})}\n\n"
+                yield sse_frame({"type": "token", "content": chunk})
 
             response_text = "".join(full_text)
             add_messages(sid, [
                 {"role": "user", "content": request.prompt},
                 {"role": "assistant", "content": response_text},
             ])
-            yield f"data: {json.dumps({'type': 'done', 'content': response_text})}\n\n"
+            yield sse_frame({"type": "done", "content": response_text})
         except Exception as e:
-            yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
+            yield sse_frame({"type": "error", "content": str(e)})
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
