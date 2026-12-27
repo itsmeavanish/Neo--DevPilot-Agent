@@ -1,6 +1,7 @@
 """
-Phase 1 reliability tests: agent staleness sweep + pings, FreeLLM tool-message
-passthrough, durable chat DB path.
+Laptop Agent + registry reliability: staleness sweep + pings, the agent
+execute engine, credential-free agent logs, FreeLLM tool-message passthrough,
+durable chat DB path.
 """
 
 import asyncio
@@ -192,6 +193,71 @@ class TestAgentExecuteEngine:
         # Byte sequences invalid in every cascade encoding still decode with
         # replacement instead of raising.
         assert mod._decode_output(b"\xfe\xff\x81") is not None
+
+
+class TestAgentNeverLogsItsKey:
+    """The agent puts the server API key in its WebSocket URL (?api_key=…).
+    The laptop's console — often screenshotted or pasted into a chat — must
+    never show it, while the URL it connects with must keep it."""
+
+    KEY = "test-secret-key-123"
+    HOST_AND_PATH = "neo-api-oths.onrender.com/api/v1/ws/agents/"
+
+    def _agent(self, tmp_path, monkeypatch, exc_factory=None):
+        """A real JarvisAgent built with JARVIS_API_KEY set; the network is the
+        only thing replaced — it raises whatever `exc_factory(url)` returns."""
+        monkeypatch.setenv("JARVIS_API_KEY", self.KEY)
+        mod = _load_agent_module(tmp_path, monkeypatch)
+        if exc_factory is not None:
+            async def fake_connect(url, **kwargs):
+                raise exc_factory(url)
+
+            monkeypatch.setattr(mod.websockets, "connect", fake_connect)
+        return mod, mod.JarvisAgent()
+
+    @pytest.mark.parametrize(
+        "exc_factory",
+        [
+            lambda url: OSError("connection refused"),
+            lambda url: asyncio.TimeoutError(),
+            lambda url: RuntimeError(f"handshake rejected for {url}"),  # a library may echo the URL
+        ],
+        ids=["refused", "timeout", "exception-echoes-the-url"],
+    )
+    def test_connection_log_lines_strip_the_key(self, tmp_path, monkeypatch, capsys, exc_factory):
+        _mod, agent = self._agent(tmp_path, monkeypatch, exc_factory)
+
+        assert asyncio.run(agent.connect()) is False
+
+        out = capsys.readouterr().out
+        assert self.KEY not in out
+        assert "api_key=[REDACTED]" in out
+        # Still a useful line: it says which server and which path it tried.
+        assert self.HOST_AND_PATH in out
+
+    def test_the_url_it_connects_with_still_carries_the_key(self, tmp_path, monkeypatch):
+        _, agent = self._agent(tmp_path, monkeypatch)
+        assert agent.ws_url.endswith(f"?api_key={self.KEY}")
+
+    def test_without_a_key_the_url_and_log_are_untouched(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+        mod = _load_agent_module(tmp_path, monkeypatch)
+        agent = mod.JarvisAgent()
+
+        agent.log(f"Connecting to {agent.ws_url}")
+
+        assert agent.ws_url.endswith(f"/agents/{mod.PAIRING_CODE}")
+        assert f"Connecting to {agent.ws_url}" in capsys.readouterr().out
+
+    def test_only_credential_parameters_are_masked(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+        mod = _load_agent_module(tmp_path, monkeypatch)
+        agent = mod.JarvisAgent()
+
+        agent.log("GET https://api.test/v1?timeout=60&token=AbCdEf1234567890&page=2 done")
+
+        out = capsys.readouterr().out
+        assert out.strip().endswith("GET https://api.test/v1?timeout=60&token=[REDACTED]&page=2 done")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
