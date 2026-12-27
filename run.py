@@ -41,7 +41,7 @@ def check_requirements():
     
     if missing:
         print(f"Missing packages: {', '.join(missing)}")
-        print(f"\nInstall with: pip install -r src/requirements.txt")
+        print(f"\nInstall with: pip install -r requirements.lock")
         return False
     
     return True
@@ -71,10 +71,10 @@ def run_checks():
     
     # Check Python version
     py_version = sys.version_info
-    if py_version >= (3, 11):
+    if py_version >= (3, 12):
         print(f"Python: {py_version.major}.{py_version.minor}.{py_version.micro} ✓")
     else:
-        print(f"Python: {py_version.major}.{py_version.minor} (3.11+ recommended)")
+        print(f"Python: {py_version.major}.{py_version.minor} (3.12+ required)")
     
     # Check packages
     if check_requirements():
