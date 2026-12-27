@@ -16,6 +16,8 @@ export type Plan =
   | { kind: 'status'; status: number; message: string; param?: string }
   | { kind: 'abort' }
   | { kind: 'stream'; frames: string[]; then?: 'close' | 'fail' }
+  /** HTTP 200 with whatever body the upstream liked — a broken one, usually. */
+  | { kind: 'raw'; text: string }
   | { kind: 'ok' };
 
 export type Planner = (attempt: number, model: string) => Plan;
@@ -69,6 +71,8 @@ function respond(plan: Plan, model: string, stream: boolean): Response {
       throw new DOMException('This operation was aborted', 'AbortError');
     case 'stream':
       return new Response(sseBody(plan.frames, plan.then ?? 'close'), { status: 200 });
+    case 'raw':
+      return new Response(plan.text, { status: 200 });
     case 'ok':
       return stream
         ? new Response(sseBody([sse(textChunk(model, `answer from ${model}`)), DONE], 'close'), { status: 200 })
@@ -106,10 +110,11 @@ export const UPSTREAM_URL: Record<string, string> = {
   mistral: 'https://api.mistral.ai/v1/chat/completions',
 };
 
-// Hosts of the providers above. A test must never reach a real one: only the
-// scripted chat-completions URLs are answered, anything else on these hosts
-// fails the test instead of silently hitting the network.
-const PROVIDER_HOSTS = /api\.groq\.com|api\.mistral\.ai/;
+// Hermetic by construction: the only URLs a test can fetch are the scripted
+// chat-completions endpoints above and the harness's own loopback calls to the
+// Router under test. ANYTHING else — another provider's host, a new endpoint
+// on a known host — fails the test instead of silently reaching the network.
+const LOOPBACK = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\//;
 
 /** Model ids among the attempts (optionally only one platform's). */
 export const modelsOf = (tried: Attempt[], platform?: string): string[] =>
@@ -132,7 +137,7 @@ export async function startRouter(upstreams: Upstream[]): Promise<RouterHarness>
     const urlStr = typeof url === 'string' ? url : url.toString();
     const platform = Object.entries(UPSTREAM_URL).find(([, prefix]) => urlStr.startsWith(prefix))?.[0];
     if (!platform) {
-      if (PROVIDER_HOSTS.test(urlStr)) throw new Error(`Unscripted upstream call in test: ${urlStr}`);
+      if (!LOOPBACK.test(urlStr)) throw new Error(`Unscripted fetch in test (script it or mock it): ${urlStr}`);
       return origFetch(url, init);
     }
     const body = JSON.parse((init as RequestInit).body as string);
