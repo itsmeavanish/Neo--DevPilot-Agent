@@ -77,7 +77,13 @@ class Settings(BaseSettings):
     # Security Settings
     sandbox_enabled: bool = Field(default=True, description="Enable command sandboxing")
     approval_required: bool = Field(default=True, description="Require approval for high-risk ops")
-    hmac_strict: bool = Field(default=False, description="Reject unsigned WebSocket messages from agents")
+    hmac_strict: bool = Field(
+        default=True,
+        description=(
+            "Refuse unsigned frames from agents. On since #24 — every agent signs. "
+            "Set JARVIS_HMAC_STRICT=false only to let a pre-signing agent through"
+        ),
+    )
 
     # Agent Loop Settings
     agent_max_steps: int = Field(default=10, description="Max ReAct loop iterations per turn")

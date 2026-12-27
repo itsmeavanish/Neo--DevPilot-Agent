@@ -1,0 +1,751 @@
+"""
+Signed, sequenced frames (#24): after `register` every frame in both directions
+carries an HMAC signature and a per-direction sequence number, the Laptop Agent
+dedupes request ids, refuses clear-text remote transports and stops putting its
+Admin key in a URL, and clock skew is a typed error instead of a timeout.
+
+Seams (pre-agreed in the ticket):
+  * `hmac_auth` sign/verify + sequence
+  * the server's inbound gate — fake signed frames over the test client
+  * the agent's inbound check, dedupe ledger and URL policy — the agent script
+    imported as a standalone module
+"""
+
+import asyncio
+import json
+import re
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+
+import pytest
+
+from jarvis.security import hmac_auth
+from tests.wire import SigningPeer, next_frame, signed
+
+SECRET = "a-per-session-secret-0f0f0f0f"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# hmac_auth: sign, verify, sequence
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _signed(payload: dict, seq=None, *, secret: str = SECRET, timestamp: int | None = None) -> dict:
+    return hmac_auth.sign_message(payload, secret, seq=seq, timestamp=timestamp)
+
+
+class TestSignAndVerify:
+    def test_a_signed_frame_carries_signature_timestamp_and_sequence(self):
+        frame = _signed({"type": "execute", "command": "echo hi"}, seq=7)
+
+        assert frame["seq"] == 7
+        assert frame["type"] == "execute" and frame["command"] == "echo hi"
+        assert isinstance(frame["_hmac_signature"], str) and len(frame["_hmac_signature"]) == 64
+        assert abs(int(frame["_hmac_timestamp"]) - time.time()) < 5
+
+    def test_the_receiver_accepts_what_the_sender_signed(self):
+        frame = _signed({"type": "execute", "command": "echo hi"}, seq=1)
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert verdict == hmac_auth.FrameAccepted(frame, 1)
+
+    def test_verify_message_round_trips_and_names_why_a_frame_failed(self):
+        """The plain helper: genuine and fresh, or a reason."""
+        frame = _signed({"type": "ping"})
+        assert hmac_auth.verify_message(frame, SECRET) == (True, None)
+
+        tampered = {**frame, "type": "execute"}
+        valid, reason = hmac_auth.verify_message(tampered, SECRET)
+        assert valid is False and reason == "signature_mismatch"
+
+        old = _signed({"type": "ping"}, timestamp=int(time.time()) - 5 * 60)
+        assert hmac_auth.verify_message(old, SECRET) == (False, "timestamp_expired")
+
+        unsigned = {"type": "ping"}
+        assert hmac_auth.verify_message(unsigned, SECRET) == (False, "missing_hmac_fields")
+
+    def test_each_frame_gets_its_own_signature_and_a_different_secret_does_not_verify(self):
+        one = _signed({"type": "ping"}, seq=1)
+        two = _signed({"type": "ping"}, seq=2)
+
+        assert one["_hmac_signature"] != two["_hmac_signature"]  # the sequence is signed too
+        assert isinstance(hmac_auth.verify_frame(one, "another-sessions-secret"), hmac_auth.FrameRejected)
+
+
+class TestTamperedFramesAreRejected:
+    @pytest.mark.parametrize("field", ["command", "request_id", "cwd"])
+    def test_a_field_changed_after_signing_is_a_bad_signature(self, field):
+        frame = _signed({"type": "execute", "command": "echo hi", "request_id": "abc", "cwd": "C:/w"}, seq=1)
+        frame[field] = "tampered"
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+
+    def test_a_sequence_number_changed_after_signing_is_a_bad_signature(self):
+        """The sequence is inside the signature: a replay cannot be renumbered."""
+        frame = _signed({"type": "execute", "command": "echo hi"}, seq=1)
+        frame["seq"] = 99
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+
+    def test_a_signature_from_another_frame_does_not_verify(self):
+        execute = _signed({"type": "execute", "command": "rm -rf /"}, seq=1)
+        ping = _signed({"type": "ping"}, seq=2)
+        forged = {**execute, "_hmac_signature": ping["_hmac_signature"],
+                  "_hmac_timestamp": ping["_hmac_timestamp"]}
+
+        verdict = hmac_auth.verify_frame(forged, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+
+
+class TestUnsignedFramesAreRejected:
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            {"type": "pong"},                                      # no HMAC fields at all
+            {"type": "pong", "_hmac_signature": "x" * 64},         # a signature but no timestamp
+            {"type": "pong", "_hmac_timestamp": "1700000000"},     # a timestamp but no signature
+            {"type": "pong", "_hmac_signature": "", "_hmac_timestamp": "1700000000"},
+        ],
+        ids=["bare", "signature-only", "timestamp-only", "empty-signature"],
+    )
+    def test_a_frame_without_both_hmac_fields_is_unsigned(self, frame):
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.UNSIGNED
+
+    def test_the_signature_only_bypass_is_closed(self):
+        """The old gate dropped every failed verification EXCEPT
+        `missing_hmac_fields` — so a frame with a bogus signature and no
+        timestamp was accepted. It is refused like any other unsigned frame."""
+        frame = {"type": "result", "request_id": "r", "success": True,
+                 "stdout": "spoofed", "_hmac_signature": "not-a-signature"}
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+
+    def test_lenient_mode_accepts_an_unsigned_frame_and_skips_the_sequence(self):
+        """`hmac_strict` off: the pre-signing behaviour. An unsigned frame is
+        taken as given — its sequence number would prove nothing."""
+        verdict = hmac_auth.verify_frame(
+            {"type": "pong", "seq": 1}, SECRET, last_seq=0, require_signature=False
+        )
+
+        assert verdict == hmac_auth.FrameAccepted({"type": "pong", "seq": 1}, None)
+
+    def test_lenient_mode_still_drops_a_bad_signature(self):
+        frame = _signed({"type": "pong"}, seq=1)
+        frame["extra"] = 1
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0, require_signature=False)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+
+
+class TestSequenceIsMonotonic:
+    def test_a_replayed_frame_is_refused_by_its_sequence(self):
+        """The same frame twice: genuine the second time too, and refused."""
+        frame = _signed({"type": "pong"}, seq=3)
+        assert isinstance(hmac_auth.verify_frame(frame, SECRET, last_seq=2), hmac_auth.FrameAccepted)
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=3)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+
+    @pytest.mark.parametrize("seq", [1, 0, -4])
+    def test_a_sequence_that_does_not_advance_is_out_of_order(self, seq):
+        frame = _signed({"type": "stream_chunk", "data": "x"}, seq=seq)
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=1)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+
+    @pytest.mark.parametrize("seq", ["2", 2.0, True, None], ids=["str", "float", "bool", "null"])
+    def test_a_sequence_that_is_not_an_integer_is_refused(self, seq):
+        # Built into the payload, so the key is on the wire with each bad type
+        # (`seq=None` as an argument would mean "no sequence", an older agent).
+        frame = hmac_auth.sign_message({"type": "pong", "seq": seq}, SECRET)
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=1)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+
+    def test_a_signed_frame_with_no_sequence_is_accepted_for_an_older_agent(self):
+        """The agent shipped with #21 signs but does not sequence. Protocol
+        stays 3, so its frames are authenticated by signature and timestamp
+        alone — `seq` is None to say they were not sequenced."""
+        frame = _signed({"type": "pong"})
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=41)
+
+        assert verdict == hmac_auth.FrameAccepted(frame, None)
+
+
+class TestClockSkewIsTyped:
+    def test_a_genuine_frame_outside_the_window_is_clock_skew_with_the_offset(self):
+        frame = _signed({"type": "result", "request_id": "r"}, seq=1, timestamp=int(time.time()) - 312)
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.CLOCK_SKEW
+        assert verdict.clock_offset == pytest.approx(-312, abs=2)  # the sender is behind
+
+    def test_the_offset_is_signed(self):
+        ahead = _signed({"type": "pong"}, seq=1, timestamp=int(time.time()) + 90)
+        verdict = hmac_auth.verify_frame(ahead, SECRET, last_seq=0)
+        assert verdict.clock_offset == pytest.approx(90, abs=2)  # the sender is ahead
+
+    def test_a_forged_stale_frame_is_a_bad_signature_not_clock_skew(self):
+        """Only a frame the peer really signed may be reported as clock skew —
+        otherwise anyone could draw the typed reply out of the receiver."""
+        forged = {"type": "pong", "_hmac_timestamp": str(int(time.time()) - 600),
+                  "_hmac_signature": "0" * 64, "seq": 1}
+
+        verdict = hmac_auth.verify_frame(forged, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+
+    def test_a_replay_is_named_a_replay_even_when_it_is_also_old(self):
+        """A captured frame replayed a minute later is stale too. It is the
+        sequence that identifies it, so that is the reason reported."""
+        frame = _signed({"type": "result", "request_id": "r"}, seq=3, timestamp=int(time.time()) - 60)
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=3)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+
+    def test_the_tolerance_is_configurable(self):
+        frame = _signed({"type": "pong"}, seq=1, timestamp=int(time.time()) - 45)
+
+        assert isinstance(hmac_auth.verify_frame(frame, SECRET, last_seq=0, tolerance=30),
+                          hmac_auth.FrameRejected)
+        assert isinstance(hmac_auth.verify_frame(frame, SECRET, last_seq=0, tolerance=60),
+                          hmac_auth.FrameAccepted)
+
+
+class TestVerifyFrameIsTotal:
+    @pytest.mark.parametrize("frame", [None, "text", 7, 2.5, ["a"], True])
+    def test_anything_that_is_not_an_object_is_refused(self, frame):
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.UNREADABLE
+
+    def test_an_unparseable_timestamp_cannot_be_verified(self):
+        frame = _signed({"type": "pong"}, seq=1)
+        frame["_hmac_timestamp"] = "yesterday"
+
+        verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=0)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Registry: the one way a frame reaches an agent
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class FakeSocket:
+    """An agent's end of the socket: raw frames exactly as written."""
+
+    def __init__(self, fail: bool = False):
+        self.frames: list[str] = []
+        self.fail = fail
+
+    async def send_text(self, data: str):
+        if self.fail:
+            raise ConnectionError("socket dead")
+        self.frames.append(data)
+
+    async def close(self):
+        pass
+
+    def wire(self) -> list[dict]:
+        return [json.loads(frame) for frame in self.frames]
+
+
+async def _registered(device_id="SIGN001", capabilities=("ping", "execute", "file_read"), **ws_args):
+    """An agent on a fresh registry, with a socket that records frames."""
+    from jarvis.devices.agent_registry import AgentRegistry
+    reg = AgentRegistry()
+    ws = FakeSocket(**ws_args)
+    agent = await reg.register_agent(
+        device_id=device_id, hostname="H", platform="Windows", websocket=ws,
+        protocol_version=3, agent_version="test", capabilities=capabilities,
+    )
+    return reg, agent, ws
+
+
+def _genuine(frame: dict, agent) -> bool:
+    verdict = hmac_auth.verify_frame(frame, agent.hmac_secret, last_seq=0)
+    return isinstance(verdict, hmac_auth.FrameAccepted)
+
+
+class TestEveryFrameIsSignedAndSequenced:
+    async def test_ping_execute_and_file_read_leave_signed_in_sequence(self):
+        """The three send paths — heartbeat, request, and the one behind every
+        file route — all put a signed frame with the next sequence number on
+        the wire."""
+        reg, agent, ws = await _registered()
+
+        assert await reg.ping_agent("SIGN001")
+        await reg.send_agent_request(
+            "SIGN001", {"type": "execute", "command": "echo hi"}, wait_timeout=0.01
+        )
+        await reg.send_agent_request("SIGN001", {"type": "file_read", "path": "x"}, wait_timeout=0.01)
+
+        types_and_seqs = [(f["type"], f["seq"]) for f in ws.wire()]
+        assert types_and_seqs == [("ping", 1), ("execute", 2), ("file_read", 3)]
+        assert all(_genuine(frame, agent) for frame in ws.wire())
+        assert all(frame["session_token"] == agent.session_token for frame in ws.wire())
+
+    async def test_a_stream_request_is_signed_and_sequenced_too(self):
+        reg, agent, ws = await _registered(capabilities=("ping", "execute_stream"))
+        items = [item async for item in reg.stream_command_from_agent("SIGN001", "npm test", timeout=0.05)]
+
+        (frame,) = ws.wire()
+        assert frame["type"] == "execute_stream" and frame["seq"] == 1
+        assert _genuine(frame, agent)
+        assert items[-1]["type"] == "end"
+
+    async def test_the_sequence_starts_after_registered_and_never_repeats(self):
+        """Sequence numbers are per connection: one long-lived agent, many
+        frames, every number used once and in order."""
+        reg, agent, ws = await _registered()
+        for _ in range(5):
+            await reg.ping_agent("SIGN001")
+
+        assert [f["seq"] for f in ws.wire()] == [1, 2, 3, 4, 5]
+        assert agent.outbound_seq == 5
+
+    async def test_a_re_registration_starts_its_own_sequence_and_secret(self):
+        """The laptop reconnects: a new session, numbered from 1 again under a
+        new secret — a frame captured on the old connection verifies nowhere."""
+        reg, first, old_ws = await _registered("SIGN002")
+        await reg.ping_agent("SIGN002")
+        new_ws = FakeSocket()
+        second = await reg.register_agent(
+            device_id="SIGN002", hostname="H", platform="Windows", websocket=new_ws,
+            protocol_version=3, agent_version="test", capabilities=("ping",),
+        )
+
+        await reg.ping_agent("SIGN002")
+
+        (frame,) = new_ws.wire()
+        assert frame["seq"] == 1
+        assert second.hmac_secret != first.hmac_secret
+        assert isinstance(
+            hmac_auth.verify_frame(frame, first.hmac_secret), hmac_auth.FrameRejected
+        )
+        assert len(old_ws.wire()) == 1
+
+
+class TestTheSendPathIsGated:
+    async def test_the_send_function_refuses_an_undeclared_type_itself(self):
+        """The capability check is not only the callers' job: the one function
+        that writes to the socket refuses an undeclared type by itself."""
+        reg, agent, ws = await _registered(capabilities=("ping",))
+
+        outcome = await reg.send_frame(agent, {"type": "teleport", "request_id": "r"})
+
+        assert outcome["success"] is False
+        assert outcome["error_type"] == "unsupported_capability"
+        assert ws.frames == []
+
+    async def test_a_dead_socket_is_a_typed_failure_not_an_exception(self):
+        reg, agent, ws = await _registered(fail=True)
+
+        outcome = await reg.send_frame(agent, {"type": "ping"})
+
+        assert outcome == {
+            **outcome, "success": False, "error_type": "send_failed",
+        }
+
+    async def test_a_failed_send_leaves_no_waiter_behind(self):
+        """`send_agent_request` parks a waiter before writing to the socket.
+        When the write fails the waiter used to stay parked for good."""
+        reg, agent, _ = await _registered(fail=True)
+
+        result = await reg.send_agent_request("SIGN001", {"type": "file_read", "path": "x"}, wait_timeout=60)
+
+        assert result["error_type"] == "send_failed"
+        assert agent.pending_responses == {}
+
+    async def test_a_failed_stream_send_ends_the_stream_with_the_typed_failure(self):
+        reg, _, _ = await _registered(capabilities=("ping", "execute_stream"), fail=True)
+
+        items = [item async for item in reg.stream_command_from_agent("SIGN001", "npm test")]
+
+        assert [item["type"] for item in items] == ["end"]
+        assert items[0]["error_type"] == "send_failed"
+
+    async def test_a_frame_that_failed_to_write_still_consumes_its_number(self):
+        """A number that may have reached the agent is never reused: the
+        receiver would refuse the next frame as a replay."""
+        reg, agent, _ = await _registered(fail=True)
+        await reg.send_frame(agent, {"type": "ping"})
+        agent.websocket = FakeSocket()
+
+        await reg.send_frame(agent, {"type": "ping"})
+
+        assert json.loads(agent.websocket.frames[0])["seq"] == 2
+
+
+class TestOnlyTheRegistryWritesToAnAgentSocket:
+    def test_no_other_module_can_put_a_frame_on_an_agent_socket(self):
+        """`AgentRegistry.send_frame` is the only writer. The two exceptions
+        are the handshake frames in agent_ws.py — `registered` and
+        `registration_denied` are necessarily unsigned: they are what carries
+        the secret, and they are protected by the Admin key, the device token
+        and TLS instead."""
+        import ast
+        from pathlib import Path
+
+        src = Path(__file__).resolve().parents[1] / "src" / "jarvis"
+        writers: dict[str, int] = {}
+        for path in sorted(src.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            hits = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "send_text"
+                and node.args and isinstance(node.args[0], ast.Call)
+                and isinstance(node.args[0].func, ast.Attribute) and node.args[0].func.attr == "dumps"
+            ]
+            if hits:
+                writers[path.relative_to(src).as_posix()] = len(hits)
+
+        assert writers == {
+            "devices/agent_registry.py": 1,
+            "api/v1/agent_ws.py": 2,
+        }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The Backend's inbound gate
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _until_sent(ws: FakeSocket, count: int = 1) -> None:
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if len(ws.frames) >= count:
+            return
+    raise AssertionError("nothing was put on the wire")
+
+
+def _notices(ws: FakeSocket, peer_or_agent) -> list[dict]:
+    """The typed-error frames the Backend sent on `ws`, each verified."""
+    secret = getattr(peer_or_agent, "secret", None) or peer_or_agent.hmac_secret
+    out = []
+    for frame in ws.wire():
+        if frame.get("type") == "error":
+            assert isinstance(hmac_auth.verify_frame(frame, secret, last_seq=0), hmac_auth.FrameAccepted)
+            out.append(frame)
+    return out
+
+
+def _seconds_in(error: str) -> float:
+    """The offset a clock-skew message states, e.g. '... clock is 312 s ahead
+    of ...'. Whole seconds on the wire, so a test compares with a tolerance."""
+    match = re.search(r"clock is (\d+) s (ahead of|behind)", error)
+    assert match, error
+    return int(match.group(1))
+
+
+class TestInboundGate:
+    async def test_an_unsigned_frame_is_dropped_and_counted(self):
+        reg, agent, _ = await _registered()
+
+        verdict = await reg.verify_inbound(agent, json.dumps({"type": "pong"}))
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.UNSIGNED
+        assert agent.rejected_frames == {"unsigned": 1}
+
+    async def test_a_tampered_frame_is_dropped_and_counted(self):
+        reg, agent, _ = await _registered()
+        frame = signed(agent.hmac_secret, 1, "pong")
+        frame["type"] = "result"  # genuine signature, different frame
+
+        verdict = await reg.verify_inbound(agent, json.dumps(frame))
+
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+        assert agent.rejected_frames == {"bad_signature": 1}
+
+    async def test_the_signature_only_bypass_is_closed_at_the_gate(self):
+        """A frame with a signature but no timestamp used to be let through:
+        the gate dropped every failed verification but `missing_hmac_fields`."""
+        reg, agent, _ = await _registered()
+        frame = {"type": "result", "request_id": "r", "success": True,
+                 "stdout": "spoofed", "_hmac_signature": "not-a-signature"}
+
+        verdict = await reg.verify_inbound(agent, json.dumps(frame))
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert agent.rejected_frames == {"unsigned": 1}
+
+    async def test_a_replayed_frame_is_refused_and_does_not_move_the_sequence(self):
+        reg, agent, _ = await _registered()
+        pong = signed(agent.hmac_secret, 1, "pong")
+
+        first = await reg.verify_inbound(agent, json.dumps(pong))
+        replay = await reg.verify_inbound(agent, json.dumps(pong))
+        nxt = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, 2, "pong")))
+
+        assert isinstance(first, hmac_auth.FrameAccepted) and first.seq == 1
+        assert isinstance(replay, hmac_auth.FrameRejected)
+        assert replay.reason == hmac_auth.BAD_SEQUENCE
+        assert isinstance(nxt, hmac_auth.FrameAccepted) and nxt.seq == 2
+        assert agent.rejected_frames == {"bad_sequence": 1}
+
+    async def test_a_forged_high_sequence_cannot_push_the_counter_past_real_frames(self):
+        reg, agent, _ = await _registered()
+        forged = signed("not-this-sessions-secret", 5000, "pong")
+
+        rejected = await reg.verify_inbound(agent, json.dumps(forged))
+        real = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, 1, "pong")))
+
+        assert rejected.reason == hmac_auth.BAD_SIGNATURE
+        assert isinstance(real, hmac_auth.FrameAccepted) and real.seq == 1
+
+    async def test_a_correct_stream_passes(self):
+        reg, agent, _ = await _registered()
+
+        verdicts = [
+            await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, seq, "pong")))
+            for seq in (1, 2, 3, 4)
+        ]
+
+        assert [v.seq for v in verdicts] == [1, 2, 3, 4]
+        assert agent.inbound_seq == 4
+        assert agent.rejected_frames == {}
+
+    @pytest.mark.parametrize("raw", ["not json", "[1, 2, 3]", '"text"', "null"])
+    async def test_an_unreadable_frame_is_dropped_not_fatal(self, raw):
+        reg, agent, _ = await _registered()
+
+        verdict = await reg.verify_inbound(agent, raw)
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.UNREADABLE
+        assert agent.rejected_frames == {"unreadable": 1}
+
+    async def test_an_agent_that_predates_sequencing_is_still_heard(self):
+        """Protocol stays 3: the agent shipped with #21 signs but does not
+        sequence, and it must keep working until it is updated."""
+        reg, agent, _ = await _registered()
+
+        verdict = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, None, "pong")))
+
+        assert isinstance(verdict, hmac_auth.FrameAccepted) and verdict.seq is None
+        assert agent.inbound_seq == 0
+        assert agent.rejected_frames == {}
+
+
+class TestLenientModeIsOptIn:
+    def test_hmac_strict_is_on_by_default(self, monkeypatch):
+        from jarvis.config import get_settings
+        monkeypatch.delenv("JARVIS_HMAC_STRICT", raising=False)
+        get_settings.cache_clear()
+        try:
+            assert get_settings().hmac_strict is True
+        finally:
+            get_settings.cache_clear()
+
+    async def test_unsigned_frames_are_taken_as_given_only_when_hmac_strict_is_off(self, monkeypatch):
+        from jarvis.config import get_settings
+        monkeypatch.setenv("JARVIS_HMAC_STRICT", "false")
+        get_settings.cache_clear()
+        try:
+            reg, agent, _ = await _registered()
+
+            verdict = await reg.verify_inbound(agent, json.dumps({"type": "pong", "seq": 1}))
+        finally:
+            get_settings.cache_clear()
+
+        assert isinstance(verdict, hmac_auth.FrameAccepted)
+        assert agent.rejected_frames == {}
+
+    async def test_lenient_mode_still_drops_a_tampered_frame(self, monkeypatch):
+        from jarvis.config import get_settings
+        monkeypatch.setenv("JARVIS_HMAC_STRICT", "false")
+        get_settings.cache_clear()
+        try:
+            reg, agent, _ = await _registered()
+            frame = signed(agent.hmac_secret, 1, "pong")
+            frame["type"] = "result"
+
+            verdict = await reg.verify_inbound(agent, json.dumps(frame))
+        finally:
+            get_settings.cache_clear()
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert agent.rejected_frames == {"bad_signature": 1}
+
+
+class TestClockSkewIsATypedError:
+    async def test_a_skewed_answer_fails_its_request_at_once_with_clock_skew(self):
+        """The laptop answered; its clock is 10 minutes off. The phone used to
+        wait out the whole timeout — now it gets the reason."""
+        reg, agent, ws = await _registered()
+        pending = asyncio.ensure_future(
+            reg.send_agent_request("SIGN001", {"type": "file_read", "path": "x"}, wait_timeout=60)
+        )
+        await _until_sent(ws)
+        skewed = signed(agent.hmac_secret, 1, "file_content", request_id=ws.wire()[0]["request_id"],
+                         success=True, content="ok", timestamp=int(time.time()) - 600)
+
+        verdict = await reg.verify_inbound(agent, json.dumps(skewed))
+        result = await asyncio.wait_for(pending, timeout=5)
+
+        assert verdict.reason == hmac_auth.CLOCK_SKEW
+        assert result["success"] is False
+        assert result["error_type"] == "clock_skew"
+        assert _seconds_in(result["error"]) == pytest.approx(600, abs=2)
+        assert "behind the server's" in result["error"]
+        assert result["request_id"] == ws.wire()[0]["request_id"]
+
+    async def test_the_agent_is_told_about_the_skew_once_per_interval(self):
+        reg, agent, ws = await _registered()
+        for seq in (1, 2, 3):
+            skewed = signed(agent.hmac_secret, seq, "pong", timestamp=int(time.time()) + 312)
+            await reg.verify_inbound(agent, json.dumps(skewed))
+
+        notices = _notices(ws, agent)
+        assert len(notices) == 1, "one notice per interval, never one per frame"
+        (notice,) = notices
+        assert notice["error_type"] == "clock_skew"
+        assert _seconds_in(notice["error"]) == pytest.approx(312, abs=2)
+        assert "ahead of the server's" in notice["error"]
+        assert notice["clock_offset_seconds"] == pytest.approx(312, abs=2)
+        assert abs(notice["server_time"] - time.time()) < 5
+        assert agent.rejected_frames == {"clock_skew": 3}
+
+    async def test_a_forged_stale_frame_draws_no_notice(self):
+        """Only a frame the agent really signed gets a reply. A forged one is
+        dropped in silence, so nothing unauthenticated can make the Backend
+        answer."""
+        reg, agent, ws = await _registered()
+        forged = {"type": "pong", "seq": 1, "_hmac_timestamp": str(int(time.time()) - 900),
+                  "_hmac_signature": "0" * 64}
+
+        verdict = await reg.verify_inbound(agent, json.dumps(forged))
+
+        assert verdict.reason == hmac_auth.BAD_SIGNATURE
+        assert _notices(ws, agent) == []
+
+    async def test_a_skewed_stream_chunk_ends_the_stream_with_clock_skew(self):
+        reg, agent, ws = await _registered(capabilities=("ping", "execute_stream"))
+        pending = asyncio.ensure_future(
+            anext(reg.stream_command_from_agent("SIGN001", "npm test", timeout=60))
+        )
+        await _until_sent(ws)
+        skewed = signed(agent.hmac_secret, 1, "stream_chunk", data="partial",
+                         request_id=ws.wire()[0]["request_id"], timestamp=int(time.time()) - 600)
+
+        await reg.verify_inbound(agent, json.dumps(skewed))
+        item = await asyncio.wait_for(pending, timeout=5)
+
+        assert item["type"] == "end"
+        assert item["error_type"] == "clock_skew"
+        assert item["success"] is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The gate as the real WebSocket handler uses it
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _register(capabilities=("ping", "execute")) -> dict:
+    return {"type": "register", "hostname": "TEST-LAPTOP", "platform": "Windows",
+            "protocol_version": 3, "agent_version": "test", "capabilities": list(capabilities)}
+
+
+@contextmanager
+def _agent_socket(client, device_id="GATE001", **capabilities):
+    """A fake agent registered on the real app. Yields its socket, its signing
+    state and the `registered` frame the server answered."""
+    with client.websocket_connect(f"/api/v1/ws/agents/{device_id}") as ws:
+        ws.send_text(json.dumps(_register(capabilities=capabilities or ("ping", "execute"))))
+        registered = json.loads(ws.receive_text())
+        assert registered["type"] == "registered", registered
+        yield ws, SigningPeer(registered), registered
+
+
+def _phone_execute(client, device_id: str, pool: ThreadPoolExecutor) -> Future:
+    """The phone's execute request, in flight — it can only finish once the
+    agent answers."""
+    return pool.submit(
+        client.post, f"/api/v1/ws/agents/{device_id}/execute",
+        json={"command": "echo hi", "timeout": 5},
+    )
+
+
+class TestTheGateOnTheSocket:
+    def test_an_unsigned_answer_is_dropped_and_the_signed_one_answers(self, live_client):
+        with _agent_socket(live_client, "GATE001") as (ws, peer, _):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = _phone_execute(live_client, "GATE001", pool)
+                frame = json.loads(next_frame(pool, ws))
+                ws.send_text(json.dumps({
+                    "type": "result", "request_id": frame["request_id"],
+                    "success": True, "stdout": "spoofed", "stderr": "", "exit_code": 0,
+                }))
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="real", stderr="", exit_code=0)
+                resp = pending.result(timeout=15)
+                # While the socket is still open: a closed one is unregistered.
+                listed = live_client.get("/api/v1/ws/agents/GATE001").json()["agent"]
+
+        assert resp.json()["stdout"] == "real"
+        assert listed["rejected_frames"] == {"unsigned": 1}
+
+    def test_a_skewed_answer_is_a_typed_error_to_the_phone_and_a_notice_to_the_agent(
+        self, live_client
+    ):
+        with _agent_socket(live_client, "GATE002") as (ws, peer, _):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = _phone_execute(live_client, "GATE002", pool)
+                frame = json.loads(next_frame(pool, ws))
+                peer.send(ws, "result", request_id=frame["request_id"], success=True,
+                          stdout="late", stderr="", exit_code=0,
+                          timestamp=int(time.time()) - 600)
+                resp = pending.result(timeout=15)
+                notice = json.loads(next_frame(pool, ws))
+
+        body = resp.json()
+        assert body["error_type"] == "clock_skew"
+        assert body["stdout"] == ""
+        assert notice["type"] == "error" and notice["error_type"] == "clock_skew"
+        assert isinstance(hmac_auth.verify_frame(notice, peer.secret, last_seq=1), hmac_auth.FrameAccepted)
+
+    def test_the_frame_the_agent_receives_is_signed_with_the_issued_secret(self, live_client):
+        with _agent_socket(live_client, "GATE003") as (ws, peer, _):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                _phone_execute(live_client, "GATE003", pool)
+                frame = json.loads(next_frame(pool, ws))
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="", stderr="", exit_code=0)
+
+        assert frame["type"] == "execute" and frame["seq"] == 1
+        assert isinstance(hmac_auth.verify_frame(frame, peer.secret, last_seq=0), hmac_auth.FrameAccepted)
+

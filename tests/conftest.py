@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 # Tests must never read or write the developer's real ~/.jarvis (runtime LLM
 # overrides, GitHub token, pairing state). Every reader resolves it through
 # Path.home() — several bind the path at import time — so the home directory is
@@ -63,6 +65,17 @@ def no_admin_key(monkeypatch, fresh_data_dir):
 def admin_key():
     """The Admin key that `with_admin_key` configures on the server."""
     return ADMIN_KEY
+
+
+@pytest.fixture()
+def live_client(fresh_data_dir, no_admin_key):
+    """A context-managed client. Its WebSocket sessions and HTTP requests
+    share one event loop, so a phone request can travel through the
+    registry to a fake agent on an open socket and back — which the plain
+    per-request client cannot do."""
+    from jarvis.main import app
+    with TestClient(app) as client:
+        yield client
 
 
 @pytest.fixture()

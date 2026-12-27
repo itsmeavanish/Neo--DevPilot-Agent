@@ -23,9 +23,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from jarvis.config import get_settings
 
-# `fresh_data_dir` and `no_admin_key` come from conftest.py. The loader for the
-# Laptop Agent script is shared with the execute-engine suite.
+# `fresh_data_dir`, `no_admin_key` and `live_client` come from conftest.py. The
+# loader for the Laptop Agent script is shared with the execute-engine suite;
+# the signing helpers with the signed-frames suite.
 from tests.test_phase1_reliability import load_agent_module  # noqa: F401
+from tests.wire import SigningPeer, next_frame as _next_frame  # noqa: F401
 
 AGENT_FILE = Path(__file__).resolve().parents[1] / "agent-installer" / "jarvis_agent.py"
 
@@ -37,22 +39,6 @@ def client():
     """A plain per-request client — enough for the handshake itself."""
     from jarvis.main import app
     return TestClient(app)
-
-
-@pytest.fixture()
-def live_client(fresh_data_dir, no_admin_key):
-    """A context-managed client. Its WebSocket sessions and HTTP requests
-    share one event loop, so a phone request can travel through the
-    registry to a fake agent on an open socket and back — which the plain
-    per-request client cannot do."""
-    from jarvis.main import app
-    with TestClient(app) as client:
-        yield client
-
-
-def _next_frame(pool: ThreadPoolExecutor, ws, timeout: float = 15) -> str:
-    """One frame from the server, or a failure instead of a hang."""
-    return pool.submit(ws.receive_text).result(timeout=timeout)
 
 
 def _register(**overrides) -> dict:
@@ -511,7 +497,7 @@ class TestCwdOnTheWire:
         client = live_client
         with client.websocket_connect("/api/v1/ws/agents/CC33EE") as ws:
             ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
-            assert json.loads(ws.receive_text())["type"] == "registered"
+            peer = SigningPeer(json.loads(ws.receive_text()))  # answers must be signed (#24)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(
@@ -522,10 +508,8 @@ class TestCwdOnTheWire:
                 frame = json.loads(_next_frame(pool, ws))
                 assert frame["type"] == "execute"
                 assert frame["cwd"] == "C:/work"
-                ws.send_text(json.dumps({
-                    "type": "result", "request_id": frame["request_id"],
-                    "success": True, "stdout": "hi\n", "stderr": "", "exit_code": 0,
-                }))
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="hi\n", stderr="", exit_code=0)
                 resp = pending.result(timeout=15)
 
         assert resp.json()["stdout"] == "hi\n"
@@ -1245,7 +1229,7 @@ class TestDeadMessageTypesAreGone:
         client = live_client
         with client.websocket_connect("/api/v1/ws/agents/EE55HH") as ws:
             ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
-            assert json.loads(ws.receive_text())["type"] == "registered"
+            peer = SigningPeer(json.loads(ws.receive_text()))  # answers must be signed (#24)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(
@@ -1256,14 +1240,11 @@ class TestDeadMessageTypesAreGone:
                 frame = json.loads(_next_frame(pool, ws))
                 assert frame["type"] == "execute"
                 # First the removed type posing as the answer, then the real one.
-                ws.send_text(json.dumps({
-                    "type": dead_type, "request_id": frame["request_id"],
-                    "success": True, "stdout": "spoofed", "stderr": "", "exit_code": 0,
-                }))
-                ws.send_text(json.dumps({
-                    "type": "result", "request_id": frame["request_id"],
-                    "success": True, "stdout": "real", "stderr": "", "exit_code": 0,
-                }))
+                # Both genuine: the type is what keeps the first from answering.
+                peer.send(ws, dead_type, request_id=frame["request_id"],
+                          success=True, stdout="spoofed", stderr="", exit_code=0)
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="real", stderr="", exit_code=0)
                 resp = pending.result(timeout=15)
 
         assert resp.json()["stdout"] == "real"

@@ -89,6 +89,12 @@ RESPONSE_TYPES: frozenset[str] = frozenset({
 #: Message types an agent sends while one `execute_stream` is running.
 STREAM_TYPES: frozenset[str] = frozenset({"stream_chunk", "stream_end"})
 
+#: The message type of a **typed error** frame, in either direction. An agent
+#: sends it to refuse a request; the Backend sends it for the one refusal that
+#: is not about a request — see `CLOCK_SKEW`. It asks the receiver for nothing,
+#: so it is not a capability: every agent is sent it.
+TYPED_ERROR = "error"
+
 #: `error_type` values — the machine-readable kind on a typed error. Every
 #: failure the registry returns is a value with `success: False`, an
 #: `error_type` and a human-readable `error`. (The Laptop Agent uses the same
@@ -105,6 +111,12 @@ INVALID_CWD = "invalid_cwd"
 #: registration of the same device, or disconnected.
 AGENT_REPLACED = "agent_replaced"
 AGENT_DISCONNECTED = "agent_disconnected"
+#: A frame from the laptop was genuine but its timestamp is outside the
+#: window: the laptop's clock and this server's disagree by more than the
+#: tolerance. Every frame from it is refused until the clock is synced, so a
+#: request answered with this is a request that could never have completed —
+#: it must not be left to time out.
+CLOCK_SKEW = "clock_skew"
 
 
 def failure(error_type: str, error: str, **extra: Any) -> dict:
@@ -359,6 +371,8 @@ __all__ = [
     "INVALID_CWD",
     "AGENT_REPLACED",
     "AGENT_DISCONNECTED",
+    "CLOCK_SKEW",
+    "TYPED_ERROR",
     "failure",
     "stream_end",
     "cwd_error",
