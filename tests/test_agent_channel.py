@@ -13,10 +13,8 @@ every test asserts the complete frame the laptop receives.
 
 import asyncio
 import json
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from fastapi.testclient import TestClient
 
 from jarvis.devices import protocol
 from jarvis.devices.agent_registry import AgentRegistry
@@ -290,39 +288,7 @@ class TestRunPairedCommandEmitsArgv:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _register_frame(capabilities=("ping", "execute")) -> dict:
-    return {
-        "type": "register", "hostname": "TEST-LAPTOP", "platform": "Windows",
-        "protocol_version": protocol.PROTOCOL_VERSION, "agent_version": "test",
-        "capabilities": list(capabilities),
-    }
-
-
 class TestManualTerminalRoute:
-    def test_the_route_labels_the_command_human_and_keeps_it_as_typed(self, no_admin_key):
-        from jarvis.main import app
-        with TestClient(app) as client:
-            with client.websocket_connect("/api/v1/ws/agents/CHAN0002") as ws:
-                ws.send_text(json.dumps(_register_frame()))
-                assert json.loads(ws.receive_text())["type"] == "registered"
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    pending = pool.submit(
-                        client.post, "/api/v1/ws/agents/CHAN0002/execute",
-                        json={"command": "cd app && npm run dev", "timeout": 10 ** 12},
-                    )
-                    frame = json.loads(pool.submit(ws.receive_text).result(timeout=15))
-                    ws.send_text(json.dumps({
-                        "type": "result", "request_id": frame["request_id"], "success": True,
-                        "stdout": "dev server up\n", "stderr": "", "exit_code": 0,
-                    }))
-                    response = pending.result(timeout=15)
-        assert frame["origin"] == "human"
-        assert frame["command"] == "cd app && npm run dev"
-        assert "argv" not in frame
-        # Clamped here, before the laptop ever saw it.
-        assert frame["timeout"] == 600
-        assert response.json()["stdout"] == "dev server up\n"
-
     async def test_a_catastrophic_line_is_refused_here_and_never_sent(self, no_admin_key, monkeypatch):
         from jarvis.api.v1 import agent_ws
 

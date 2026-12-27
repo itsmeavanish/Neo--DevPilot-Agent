@@ -77,13 +77,13 @@ class TestDeviceCredentials:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _register_msg(token=None):
-    """A protocol-3 register message (the handshake is covered in
+    """A protocol-4 register message (the handshake is covered in
     test_protocol_handshake.py; here it only needs to negotiate)."""
     msg = {
         "type": "register",
         "hostname": "TEST-LAPTOP",
         "platform": "Windows",
-        "protocol_version": 3,
+        "protocol_version": 4,
         "agent_version": "test",
         "capabilities": ["ping"],
     }
@@ -161,7 +161,7 @@ class TestAgentDeviceTokenGate:
         from jarvis.devices import device_credentials as dc
         dc.enroll("EE33FF", "REAL-LAPTOP")
         with client.websocket_connect("/api/v1/ws/agents/EE33FF") as ws:
-            # A valid protocol-3 handshake with someone else's hostname, no token.
+            # A valid protocol-4 handshake with someone else's hostname, no token.
             ws.send_text(json.dumps({**_register_msg(), "hostname": "ATTACKER", "platform": "Linux"}))
             resp = json.loads(ws.receive_text())
             assert resp["type"] == "registration_denied"
@@ -197,7 +197,7 @@ class TestPhoneDeviceBinding:
         def register(device_id, hostname, platform):
             asyncio.run(reg.register_agent(
                 device_id=device_id, hostname=hostname, platform=platform, websocket=object(),
-                protocol_version=3, agent_version="test", capabilities=["ping"],
+                protocol_version=4, agent_version="test", capabilities=["ping"],
             ))
 
         register(own_code, "MY-LAPTOP", "Windows")

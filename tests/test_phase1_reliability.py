@@ -162,6 +162,11 @@ def load_agent_module(tmp_path, monkeypatch):
 _KILL_TIMEOUT_S = 5
 
 
+def _human(command: str, timeout: int = 20) -> dict:
+    """An execute frame the way the phone's manual terminal sends one."""
+    return {"origin": "human", "command": command, "timeout": timeout}
+
+
 def _sleeper_command(marker: str) -> str:
     """A long-running command shaped like `npm run dev`: a shell blocking on a
     child it started. The child carries `marker` in its argv so a test can ask
@@ -239,13 +244,16 @@ class TestAgentExecuteEngine:
         async def fake_send(payload):
             sent.append(payload)
         agent._send = fake_send
+        # These commands are typed into the phone's manual terminal: a shell
+        # line, which the laptop runs only once its user granted the terminal.
+        assert mod.main(["--grant", "manual_terminal"]) == 0
         return agent, sent
 
     def test_execute_stream_emits_chunks_and_end(self, tmp_path, monkeypatch):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = self._bare_agent(mod)
         asyncio.run(agent.execute_stream(
-            "echo line1 && echo line2", timeout=20, request_id="r1"))
+            _human("echo line1 && echo line2", timeout=20), request_id="r1"))
         chunks = [m for m in sent if m["type"] == "stream_chunk"]
         ends = [m for m in sent if m["type"] == "stream_end"]
         # cmd's `echo line1 &&` keeps the pre-&& space — compare stripped
@@ -257,7 +265,7 @@ class TestAgentExecuteEngine:
         agent, sent = self._bare_agent(mod)
         marker = f"jarvis-kill-test-{uuid4().hex}"
         call = _AgentCall(agent.execute_stream(
-            _sleeper_command(marker), timeout=_KILL_TIMEOUT_S, request_id="r2"))
+            _human(_sleeper_command(marker), timeout=_KILL_TIMEOUT_S), request_id="r2"))
         with call:
             assert _wait_until(lambda: _process_with(marker)), "long-running child never started"
         ends = [m for m in sent if m["type"] == "stream_end"]
@@ -270,7 +278,7 @@ class TestAgentExecuteEngine:
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = self._bare_agent(mod)
         marker = f"jarvis-kill-test-{uuid4().hex}"
-        call = _AgentCall(agent.execute(_sleeper_command(marker), timeout=_KILL_TIMEOUT_S))
+        call = _AgentCall(agent.execute(_human(_sleeper_command(marker), timeout=_KILL_TIMEOUT_S)))
         with call:
             assert _wait_until(lambda: _process_with(marker)), "long-running child never started"
         result = call.result
@@ -293,7 +301,7 @@ class TestAgentExecuteEngine:
             monkeypatch.setattr(mod.os, "killpg", lambda *args: None)
 
         async def scenario():
-            result = await agent.execute(_sleeper_command(marker), timeout=1)
+            result = await agent.execute(_human(_sleeper_command(marker), timeout=1))
             survived = _process_with(marker)
             # Tidy up while this loop is still open, so the child's exit is
             # delivered to it instead of to a closed loop.

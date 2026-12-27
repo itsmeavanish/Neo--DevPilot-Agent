@@ -56,13 +56,13 @@ def _next_frame(pool: ThreadPoolExecutor, ws, timeout: float = 15) -> str:
 
 
 def _register(**overrides) -> dict:
-    """A protocol-3 register message from a fake agent."""
+    """A protocol-4 register message from a fake agent."""
     msg = {
         "type": "register",
         "hostname": "TEST-LAPTOP",
         "platform": "Windows",
-        "protocol_version": 3,
-        "agent_version": "3.0.0",
+        "protocol_version": 4,
+        "agent_version": "4.0.0",
         "capabilities": ["execute", "file_read", "ping"],
     }
     for key, value in overrides.items():
@@ -93,8 +93,9 @@ class TestProtocolVersionGate:
     @pytest.mark.parametrize(
         "offered",
         [
-            2,        # the agent that is deployed today
-            4,        # newer than this Backend
+            3,        # the agent deployed before commands named their origin
+            2,        # older still
+            5,        # newer than this Backend
             99,
             "three",  # not a number
             3.5,      # not an integer
@@ -111,7 +112,7 @@ class TestProtocolVersionGate:
 
         assert resp["type"] == "registration_denied"
         assert resp["reason"] == "unsupported_protocol"
-        assert resp["supported"] == [3]
+        assert resp["supported"] == [4]
         assert resp["upgrade_url"].startswith("https://")
         assert closed.code == 1008
 
@@ -143,7 +144,7 @@ class TestProtocolVersionGate:
 
     @pytest.mark.parametrize(
         "first_frame",
-        ['{"type": "hello", "protocol_version": 3}', "[1, 2, 3]", "not json"],
+        ['{"type": "hello", "protocol_version": 4}', "[1, 2, 3]", "not json"],
     )
     def test_malformed_register_is_denied_with_a_reason(self, client, no_admin_key, first_frame):
         with client.websocket_connect("/api/v1/ws/agents/AA11BB") as ws:
@@ -168,7 +169,7 @@ class TestUnreadableFirstFrame:
         [
             '{"type": "register", "protocol_version": ' + OVER_LONG_INT + "}",
             TOO_DEEP,
-            '{"type": "register", "protocol_version": 3,',
+            '{"type": "register", "protocol_version": 4,',
         ],
         ids=["over-long-int", "too-deep", "truncated"],
     )
@@ -262,7 +263,7 @@ class TestDeclaredCapabilities:
             resp = json.loads(ws.receive_text())
         assert resp["type"] == "registered"
         assert resp["capabilities"] == ["execute", "file_write", "ping"]
-        assert resp["protocol_version"] == 3
+        assert resp["protocol_version"] == 4
 
     def test_negotiated_details_are_stored_on_the_registered_agent(self, client, no_admin_key):
         with client.websocket_connect("/api/v1/ws/agents/BB22CC") as ws:
@@ -272,7 +273,7 @@ class TestDeclaredCapabilities:
             assert json.loads(ws.receive_text())["type"] == "registered"
             listed = client.get("/api/v1/ws/agents/BB22CC").json()["agent"]
         assert listed["capabilities"] == ["execute", "ping"]
-        assert listed["protocol_version"] == 3
+        assert listed["protocol_version"] == 4
         assert listed["agent_version"] == "3.1.4"
 
     @pytest.mark.parametrize(
@@ -354,7 +355,7 @@ async def _registered(device_id="CAP0001", capabilities=("ping", "file_read"), c
     ws = FakeWS(close_hangs=close_hangs)
     await reg.register_agent(
         device_id=device_id, hostname="H", platform="Windows", websocket=ws,
-        protocol_version=3, agent_version="test", capabilities=capabilities,
+        protocol_version=4, agent_version="test", capabilities=capabilities,
     )
     return reg, ws
 
@@ -505,6 +506,34 @@ class TestCwdOnTheWire:
         assert item["error_type"] == "invalid_cwd"
         assert item["error"].startswith("Invalid cwd")
 
+    def test_execute_endpoint_labels_the_command_human_and_keeps_it_as_typed(self, live_client):
+        """The same route is the phone's MANUAL TERMINAL (#25): the user's
+        line goes as typed, origin "human", with the timeout clamped here."""
+        client = live_client
+        with client.websocket_connect("/api/v1/ws/agents/CC33EF") as ws:
+            ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
+            assert json.loads(ws.receive_text())["type"] == "registered"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(
+                    client.post,
+                    "/api/v1/ws/agents/CC33EF/execute",
+                    json={"command": "cd app && npm run dev", "timeout": 10 ** 12},
+                )
+                frame = json.loads(_next_frame(pool, ws))
+                ws.send_text(json.dumps({
+                    "type": "result", "request_id": frame["request_id"],
+                    "success": True, "stdout": "dev server up\n", "stderr": "", "exit_code": 0,
+                }))
+                resp = pending.result(timeout=15)
+
+        assert frame["type"] == "execute"
+        assert frame["origin"] == "human"
+        assert frame["command"] == "cd app && npm run dev"
+        assert "argv" not in frame
+        assert frame["timeout"] == 600
+        assert resp.json()["stdout"] == "dev server up\n"
+
     def test_execute_endpoint_forwards_cwd_to_the_laptop(self, live_client):
         """The human terminal path: the phone's cwd reaches the agent's
         execute frame, and the reply comes back unchanged."""
@@ -576,7 +605,7 @@ async def _re_register(reg, device_id: str, **capabilities) -> FakeWS:
     ws = FakeWS()
     await reg.register_agent(
         device_id=device_id, hostname="H-new", platform="Windows", websocket=ws,
-        protocol_version=3, agent_version="test", capabilities=capabilities,
+        protocol_version=4, agent_version="test", capabilities=capabilities,
     )
     return ws
 
@@ -720,7 +749,7 @@ class TestReregisterNeverStalls:
 
         registration = asyncio.ensure_future(reg.register_agent(
             device_id="RE00008", hostname="H-new", platform="Windows", websocket=new_ws,
-            protocol_version=3, agent_version="test", capabilities=("ping", "file_read"),
+            protocol_version=4, agent_version="test", capabilities=("ping", "file_read"),
         ))
         request = asyncio.ensure_future(
             reg.send_agent_request("RE00008", {"type": "file_read", "path": "x"}, wait_timeout=60)
@@ -747,7 +776,7 @@ class TestReregisterNeverStalls:
         def registration(ws):
             return reg.register_agent(
                 device_id="RE00009", hostname="H", platform="Windows", websocket=ws,
-                protocol_version=3, agent_version="test", capabilities=("ping",),
+                protocol_version=4, agent_version="test", capabilities=("ping",),
             )
 
         await asyncio.wait_for(
@@ -807,7 +836,7 @@ class TestRateLimitBudgetIsPerTest:
 # Laptop Agent: `cwd`
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Every message type a protocol-3 Laptop Agent handles. Mirrors the agent's
+# Every message type a protocol-4 Laptop Agent handles. Mirrors the agent's
 # own dispatch table; test_real_agent_handshake... keeps it in step.
 ALL_CAPABILITIES = sorted([
     "ping", "execute", "execute_stream", "directory_list", "project_info",
@@ -836,15 +865,30 @@ def _print_file(filename: str, mod) -> str:
     return f"type {filename}" if mod.platform.system() == "Windows" else f"cat {filename}"
 
 
+def _terminal(mod) -> None:
+    """Grant the manual terminal on this laptop (the tests below type into it)."""
+    assert mod.main(["--grant", "manual_terminal"]) == 0
+
+
+def _human(command: str, cwd=None, timeout: int = 20) -> dict:
+    """An execute frame the way the phone's manual terminal sends one."""
+    frame = {"origin": "human", "command": command, "timeout": timeout}
+    if cwd is not None:
+        frame["cwd"] = str(cwd)
+    return frame
+
+
 class TestAgentHonoursCwd:
     def test_execute_runs_in_the_given_directory(self, tmp_path, monkeypatch):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = _bare_agent(mod)
+        _terminal(mod)
         work = tmp_path / "somewhere" / "nested"
         work.mkdir(parents=True)
         (work / "marker.txt").write_text("made-it")
+        assert mod.main(["--allow", str(work)]) == 0
 
-        result = asyncio.run(agent.execute(_print_file("marker.txt", mod), timeout=20, cwd=str(work)))
+        result = asyncio.run(agent.execute(_human(_print_file("marker.txt", mod), cwd=work)))
 
         assert result["success"] is True, result
         assert "made-it" in result["stdout"]
@@ -852,10 +896,11 @@ class TestAgentHonoursCwd:
     def test_execute_without_cwd_keeps_the_agent_directory(self, tmp_path, monkeypatch):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = _bare_agent(mod)
+        _terminal(mod)
         (tmp_path / "marker.txt").write_text("home-base")
         monkeypatch.chdir(tmp_path)
 
-        result = asyncio.run(agent.execute(_print_file("marker.txt", mod), timeout=20))
+        result = asyncio.run(agent.execute(_human(_print_file("marker.txt", mod))))
 
         assert result["success"] is True, result
         assert "home-base" in result["stdout"]
@@ -864,10 +909,12 @@ class TestAgentHonoursCwd:
     def test_execute_with_invalid_cwd_is_a_typed_error(self, tmp_path, monkeypatch, cwd_is):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = _bare_agent(mod)
+        _terminal(mod)
+        assert mod.main(["--allow", str(tmp_path)]) == 0
         (tmp_path / "plain.txt").write_text("not a directory")
         cwd = str(tmp_path / "no-such-dir") if cwd_is == "missing" else str(tmp_path / "plain.txt")
 
-        result = asyncio.run(agent.execute("echo hi", timeout=20, cwd=cwd))
+        result = asyncio.run(agent.execute(_human("echo hi", cwd=cwd)))
 
         assert result["success"] is False
         assert result["error_type"] == "invalid_cwd"
@@ -877,13 +924,13 @@ class TestAgentHonoursCwd:
     def test_execute_stream_runs_in_the_given_directory(self, tmp_path, monkeypatch):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = _bare_agent(mod)
+        _terminal(mod)
         work = tmp_path / "stream-here"
         work.mkdir()
         (work / "marker.txt").write_text("made-it")
+        assert mod.main(["--allow", str(work)]) == 0
 
-        asyncio.run(agent.execute_stream(
-            _print_file("marker.txt", mod), timeout=20, request_id="r9", cwd=str(work),
-        ))
+        asyncio.run(agent.execute_stream(_human(_print_file("marker.txt", mod), cwd=work), request_id="r9"))
 
         assert [m["data"] for m in sent if m["type"] == "stream_chunk"] == ["made-it"]
         assert sent[-1]["type"] == "stream_end" and sent[-1]["success"] is True
@@ -891,9 +938,11 @@ class TestAgentHonoursCwd:
     def test_execute_stream_with_invalid_cwd_is_one_typed_error(self, tmp_path, monkeypatch):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = _bare_agent(mod)
+        _terminal(mod)
+        assert mod.main(["--allow", str(tmp_path)]) == 0
 
         asyncio.run(agent.execute_stream(
-            "echo hi", timeout=20, request_id="r10", cwd=str(tmp_path / "no-such-dir"),
+            _human("echo hi", cwd=tmp_path / "no-such-dir"), request_id="r10",
         ))
 
         assert [m["type"] for m in sent] == ["stream_end"]
@@ -905,11 +954,13 @@ class TestAgentHonoursCwd:
         wrong on purpose makes a dropped cwd show up as an unexpected success."""
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = _bare_agent(mod)
+        _terminal(mod)
+        assert mod.main(["--allow", str(tmp_path)]) == 0
         bad_cwd = str(tmp_path / "no-such-dir")
 
         for msg_type in ("execute", "execute_stream"):
             await agent.handle_message(json.dumps({
-                "type": msg_type, "command": "echo hi", "cwd": bad_cwd,
+                "type": msg_type, **_human("echo hi", cwd=bad_cwd),
                 "request_id": "r11", "session_token": "test-session",
             }))
 
@@ -920,15 +971,15 @@ class TestAgentHonoursCwd:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Laptop Agent: speaks protocol 3
+# Laptop Agent: speaks protocol 4
 # ─────────────────────────────────────────────────────────────────────────────
 
 _PROTOCOL_DENIED = {
     "type": "registration_denied",
     "reason": "unsupported_protocol",
-    "supported": [3],
+    "supported": [4],
     "upgrade_url": "https://example.invalid/upgrade",
-    "message": "This server speaks protocol 3 but the agent offered 2.",
+    "message": "This server speaks protocol 4 but the agent offered 3.",
 }
 
 
@@ -964,7 +1015,7 @@ def _agent_with_replies(mod, monkeypatch, replies, connect_log=None):
     return mod.JarvisAgent()
 
 
-class TestAgentSpeaksProtocol3:
+class TestAgentSpeaksProtocol4:
     def test_real_agent_handshake_is_accepted_by_the_backend(self, client, no_admin_key, tmp_path, monkeypatch):
         """The one test that keeps both sides honest: the register frame the
         real agent builds is fed to the real server handler."""
@@ -981,7 +1032,7 @@ class TestAgentSpeaksProtocol3:
             resp = json.loads(ws.receive_text())
 
         assert resp["type"] == "registered"
-        assert resp["protocol_version"] == 3
+        assert resp["protocol_version"] == 4
         assert resp["capabilities"] == sorted(register["capabilities"])
         assert resp["capabilities"] == ALL_CAPABILITIES
         assert protocol.REQUIRED_CAPABILITIES <= set(register["capabilities"])
@@ -1021,7 +1072,7 @@ class TestAgentSpeaksProtocol3:
         out = capsys.readouterr().out
         assert "unsupported_protocol" in out
         assert "https://example.invalid/upgrade" in out
-        assert "[3]" in out
+        assert "[4]" in out
 
     async def test_run_stops_retrying_after_an_unsupported_protocol_denial(self, tmp_path, monkeypatch, capsys):
         mod = load_agent_module(tmp_path, monkeypatch)
@@ -1096,6 +1147,7 @@ AGENT_ERROR_TYPES = {
     "invalid_request", "not_found", "not_a_directory", "permission_denied",
     "too_large", "io_error", "failed", "invalid_cwd", "rejected_command",
     "timeout", "spawn_failed", "unauthorized", "unsupported_capability",
+    "workspace_not_approved", "grant_required",
 }
 
 
@@ -1110,12 +1162,13 @@ class TestCwdIsJudgedTotally:
         to be started from — the autostart task and a manual launch differ."""
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = _bare_agent(mod)
+        _terminal(mod)
 
-        result = asyncio.run(agent.execute("echo hi", timeout=20, cwd=cwd))
+        result = asyncio.run(agent.execute(_human("echo hi", cwd=cwd)))
         assert result["error_type"] == "invalid_cwd"
 
         sent.clear()
-        asyncio.run(agent.execute_stream("echo hi", timeout=20, request_id="r12", cwd=cwd))
+        asyncio.run(agent.execute_stream(_human("echo hi", cwd=cwd), request_id="r12"))
         assert [(m["type"], m.get("error_type")) for m in sent] == [("stream_end", "invalid_cwd")]
 
     @pytest.mark.parametrize(
@@ -1132,6 +1185,8 @@ class TestCwdIsJudgedTotally:
     ):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = _bare_agent(mod)
+        _terminal(mod)
+        assert mod.main(["--allow", str(tmp_path)]) == 0
 
         async def cannot_spawn(*args, **kwargs):
             raise raised
@@ -1139,8 +1194,8 @@ class TestCwdIsJudgedTotally:
         # The process boundary: the directory passed the check, the OS refused at spawn.
         monkeypatch.setattr(mod.asyncio, "create_subprocess_shell", cannot_spawn)
 
-        with_cwd = asyncio.run(agent.execute("echo hi", timeout=5, cwd=str(tmp_path)))
-        without_cwd = asyncio.run(agent.execute("echo hi", timeout=5))
+        with_cwd = asyncio.run(agent.execute(_human("echo hi", cwd=tmp_path, timeout=5)))
+        without_cwd = asyncio.run(agent.execute(_human("echo hi", timeout=5)))
 
         assert with_cwd["error_type"] == expected
         assert without_cwd["error_type"] == "spawn_failed"
@@ -1155,10 +1210,13 @@ class TestAgentFailuresAreTyped:
     async def test_every_file_failure_answers_with_a_known_error_type(self, tmp_path, monkeypatch):
         mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = _bare_agent(mod)
+        assert mod.main(["--allow", str(tmp_path)]) == 0
         (tmp_path / "plain.txt").write_text("x")
         too_big = tmp_path / "big.bin"
         too_big.write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
-        protected = "C:\\Windows\\system32\\x.txt" if mod.platform.system() == "Windows" else "/etc/x"
+        # What the old write block-list refused by name: root containment
+        # refuses it like any other path outside every approved root.
+        outside = "C:\\Windows\\system32\\x.txt" if mod.platform.system() == "Windows" else "/etc/x"
 
         cases = [
             ({"type": "directory_list", "path": str(tmp_path / "missing")}, "directory_listing", "not_found"),
@@ -1166,7 +1224,7 @@ class TestAgentFailuresAreTyped:
             ({"type": "file_read", "path": str(tmp_path / "missing.txt")}, "file_content", "not_found"),
             ({"type": "file_read", "path": str(too_big)}, "file_content", "too_large"),
             ({"type": "file_write", "path": "x.txt"}, "file_result", "invalid_request"),
-            ({"type": "file_write", "path": protected, "content": "x"}, "file_result", "permission_denied"),
+            ({"type": "file_write", "path": outside, "content": "x"}, "file_result", "workspace_not_approved"),
             ({"type": "project_info", "path": str(tmp_path / "missing")}, "project_info_result", "not_found"),
             ({"type": "project_info", "path": str(tmp_path / "plain.txt")}, "project_info_result", "not_a_directory"),
             ({"type": "file_search", "query": "  "}, "search_result", "invalid_request"),
