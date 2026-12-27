@@ -282,19 +282,15 @@ def _store_bytes(data_dir: Path) -> bytes:
 
 
 class TestDeviceCredentialStore:
-    def test_database_file_holds_the_hash_and_no_plaintext(self, data_dir):
-        """Read the file, not the API: the token must exist nowhere on disk in
-        a form that could be replayed."""
+    def test_enrolling_writes_no_json_copy_beside_the_database(self, data_dir):
+        """One store, not two: nothing writes the pre-SQLite JSON any more, so
+        no file can disagree with the database. (The never-plaintext guarantee
+        itself is tested against the raw file in test_pairing_security.py.)"""
         from jarvis.devices import device_credentials as dc
-        token = dc.enroll("a1b2c3", "LAPTOP-DB")
 
-        raw = _store_bytes(data_dir)
+        dc.enroll("a1b2c3", "LAPTOP-DB")
 
-        assert token.encode() not in raw
-        # Not vacuous: what IS stored is the token's SHA-256, computed here
-        # independently of the store.
-        assert hashlib.sha256(token.encode()).hexdigest().encode() in raw
-        # One store, not two: nothing writes the pre-SQLite JSON any more.
+        assert (data_dir / "jarvis.db").is_file()
         assert not (data_dir / "device_credentials.json").exists()
 
     def test_touch_refreshes_the_device_metadata(self, tmp_path):

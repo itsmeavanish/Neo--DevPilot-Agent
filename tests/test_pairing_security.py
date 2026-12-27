@@ -5,6 +5,8 @@ phone↔device binding, CORS/docs lockdown.
 
 import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -61,11 +63,24 @@ class TestDeviceCredentials:
     def test_credentials_store_never_contains_plaintext(self, fresh_data_dir):
         from jarvis.devices import device_credentials as dc
         token = dc.enroll("deadbeef", "LAPTOP-2")
-        # The store is the SQLite file (#20); read its raw bytes. latin-1 maps
-        # every byte 1:1 so the text assertions below are exact.
-        raw = (fresh_data_dir / "jarvis.db").read_bytes().decode("latin-1")
-        assert token not in raw
-        assert "token_hash" in raw
+        # The store is the SQLite file (#20). Read it raw: the token must appear
+        # nowhere in it, and the device must have a written entry holding a
+        # hash in its place. (Matching the column name alone would pass on an
+        # empty store.)
+        raw = (fresh_data_dir / "jarvis.db").read_bytes()
+        assert token.encode() not in raw
+        with closing(sqlite3.connect(fresh_data_dir / "jarvis.db")) as conn:
+            entry = conn.execute(
+                "SELECT token_hash FROM device_credentials WHERE device_id = 'DEADBEEF'"
+            ).fetchone()
+        assert entry is not None
+        [stored] = entry
+        assert stored != token
+        assert len(stored) == 64 and set(stored) <= set("0123456789abcdef")
+        # And that entry is what authorises the token — not anything one
+        # character away from it.
+        assert dc.verify("deadbeef", token)
+        assert not dc.verify("deadbeef", token[:-1] + ("0" if token[-1] != "0" else "1"))
 
     def test_remove(self, fresh_data_dir):
         from jarvis.devices import device_credentials as dc
