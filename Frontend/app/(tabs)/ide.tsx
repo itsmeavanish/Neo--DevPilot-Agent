@@ -327,15 +327,43 @@ export default function IDEScreen() {
     claudeSessionStarted.current = false;
   }, []);
 
-  // Remember which model the user chose for the FreeLLM agent.
+  // Remember which model the user chose for the FreeLLM agent. A remembered
+  // id is checked against the catalog before it is ever used: a model that
+  // has left the catalog would otherwise pin every request to
+  // model_not_found until the picker was opened. Until the check finishes the
+  // selection stays Auto — never a possibly-stale id — and when the catalog
+  // cannot be fetched (offline, Router asleep) the remembered model is kept.
   useEffect(() => {
-    AsyncStorage.getItem(MODEL_PREFERENCE_KEY)
-      .then(saved => { if (saved) setSelectedModel(saved); })
-      .catch(() => { /* a missing preference just means Auto */ });
+    let cancelled = false;
+    (async () => {
+      try {
+        const saved = await AsyncStorage.getItem(MODEL_PREFERENCE_KEY);
+        if (!saved || saved === AUTO_MODEL_ID || cancelled) return;
+
+        let catalog: AIModelsResponse | null = null;
+        try {
+          catalog = await getAIModels();
+        } catch {
+          catalog = null; // nothing to check against — trust the preference
+        }
+        if (cancelled) return;
+        if (catalog) setModelCatalog(catalog);
+
+        const stillThere = !catalog || catalog.enabled.some(m => m.id === saved);
+        setSelectedModel(stillThere ? saved : AUTO_MODEL_ID);
+        if (!stillThere) {
+          AsyncStorage.setItem(MODEL_PREFERENCE_KEY, AUTO_MODEL_ID).catch(() => { /* preference only */ });
+        }
+      } catch {
+        // A missing preference just means Auto.
+      }
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   // The model catalog is fetched when the picker is opened, so it is fresh
-  // every time (verification changes) and no request is made otherwise.
+  // every time (verification changes). The only other fetch is the mount-time
+  // check above, and only when a model is remembered.
   const loadModels = useCallback(async () => {
     setLoadingModels(true);
     try {
