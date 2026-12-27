@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Iterator
 
 import hashlib
+import json
 import sqlite3
 
 import pytest
@@ -174,6 +175,33 @@ class TestMigrationRunner:
         with pytest.raises(MigrationError, match="strictly increasing"):
             Database(tmp_path / "jarvis.db", migrations=duplicated).migrate()
 
+    def test_work_committed_by_another_runner_meanwhile_is_not_repeated(self, tmp_path):
+        """Two processes can start on the same fresh file. Whatever the first
+        one commits after the second read the history must not be applied a
+        second time (or fail on a duplicate record)."""
+        def other_runner_commits_version_2(conn, data_dir):
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (2, 'seed_ledger', 'elsewhere')"
+            )
+
+        racing = (
+            Migration(
+                1,
+                "create_ledger",
+                statements=("CREATE TABLE ledger (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",),
+                data=other_runner_commits_version_2,
+            ),
+            LEDGER_MIGRATIONS[1],
+        )
+
+        applied = Database(tmp_path / "jarvis.db", migrations=racing).migrate()
+
+        assert [m.version for m in applied] == [1]
+        with _open_raw(tmp_path / "jarvis.db") as conn:
+            assert _ledger(conn) == []  # not seeded by this runner
+            assert _recorded(conn) == {1: "create_ledger", 2: "seed_ledger"}
+
 
 class TestDefaultDatabase:
     def test_path_follows_the_configured_data_dir(self, data_dir):
@@ -259,3 +287,112 @@ class TestDeviceCredentialStore:
         assert store.verify("C3D4E5", second)
         assert not store.verify("C3D4E5", first)
         assert store.list_devices()[0]["first_seen"] == first_seen
+
+
+def _sha(token: str) -> str:
+    """The store's on-disk form of a token, computed independently of it."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _legacy_entry(token: str, hostname: str, first_seen: str, last_seen: str) -> dict:
+    return {
+        "token_hash": _sha(token),
+        "hostname": hostname,
+        "first_seen": first_seen,
+        "last_seen": last_seen,
+    }
+
+
+class TestLegacyCredentialImport:
+    """A pre-SQLite deployment keeps its enrolled laptops across the upgrade."""
+
+    def test_existing_json_store_is_imported_exactly_once(self, tmp_path):
+        legacy = tmp_path / "device_credentials.json"
+        old_token = "legacy-device-token"
+        legacy.write_text(
+            json.dumps(
+                {
+                    "ABC123": _legacy_entry(old_token, "OLD-LAPTOP", "2026-07-01T10:00:00+00:00", "2026-07-02T11:30:00+00:00"),
+                    "DEF456": _legacy_entry("other-token", "SECOND", "2026-07-03T00:00:00+00:00", "2026-07-03T00:00:00+00:00"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+
+        # First start after the upgrade: the devices carry over, hashes intact.
+        assert store.known("abc123")
+        assert store.verify("ABC123", old_token)
+        assert not store.verify("ABC123", "wrong-token")
+        assert store.list_devices() == [
+            {"device_id": "ABC123", "hostname": "OLD-LAPTOP",
+             "first_seen": "2026-07-01T10:00:00+00:00", "last_seen": "2026-07-02T11:30:00+00:00"},
+            {"device_id": "DEF456", "hostname": "SECOND",
+             "first_seen": "2026-07-03T00:00:00+00:00", "last_seen": "2026-07-03T00:00:00+00:00"},
+        ]
+
+        # Later starts never read the file again: an eviction stands, and a
+        # device written to the file afterwards does not appear.
+        assert store.remove("ABC123")
+        legacy.write_text(
+            json.dumps(
+                {
+                    "ABC123": _legacy_entry("old_token", "OLD-LAPTOP", "2026-07-01T10:00:00+00:00", "x"),
+                    "ZZZ999": _legacy_entry("late", "LATE", "x", "x"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        restarted = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        assert not restarted.known("ABC123")
+        assert not restarted.known("ZZZ999")
+        assert restarted.verify("DEF456", "other-token")
+
+    def test_entry_with_only_a_hash_imports_with_defaults(self, tmp_path):
+        (tmp_path / "device_credentials.json").write_text(
+            json.dumps({"ABC123": {"token_hash": _sha("bare")}}), encoding="utf-8"
+        )
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+
+        assert store.verify("ABC123", "bare")
+        [device] = store.list_devices()
+        assert device["hostname"] == "unknown"
+        assert device["first_seen"] == device["last_seen"]  # stamped at import
+
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            "{not json",
+            json.dumps(["ABC123"]),
+            json.dumps({"ABC123": "not-an-entry"}),
+            json.dumps({"ABC123": {"hostname": "no-hash"}}),
+            json.dumps({"ABC123": {"token_hash": ""}}),
+        ],
+    )
+    def test_unreadable_legacy_store_fails_the_migration_loudly(self, tmp_path, broken):
+        """The JSON store used to treat a corrupt file as 'no known devices',
+        which re-opened enrolment for every laptop. A one-time import must
+        not do that: refuse to start until the file is fixed or removed."""
+        legacy = tmp_path / "device_credentials.json"
+        legacy.write_text(broken, encoding="utf-8")
+
+        with pytest.raises(MigrationError, match="device_credentials.json"):
+            Database(tmp_path / "jarvis.db").migrate()
+
+        # Nothing was recorded, so a fixed file is imported on the next start.
+        with _open_raw(tmp_path / "jarvis.db") as conn:
+            assert _recorded(conn) == {}
+        legacy.write_text(json.dumps({"ABC123": _legacy_entry("fixed", "F", "a", "b")}), encoding="utf-8")
+        assert DeviceCredentialRepository(Database(tmp_path / "jarvis.db")).verify("ABC123", "fixed")
+
+    def test_imported_file_is_moved_aside_once_it_is_in_the_database(self, tmp_path):
+        """Left in place, the stale file would look like the live store — and a
+        deleted database would re-import it, resurrecting evicted laptops."""
+        legacy = tmp_path / "device_credentials.json"
+        original = json.dumps({"ABC123": _legacy_entry("kept", "K", "a", "b")})
+        legacy.write_text(original, encoding="utf-8")
+
+        Database(tmp_path / "jarvis.db").migrate()
+
+        assert not legacy.exists()
+        assert (tmp_path / "device_credentials.json.imported").read_text(encoding="utf-8") == original

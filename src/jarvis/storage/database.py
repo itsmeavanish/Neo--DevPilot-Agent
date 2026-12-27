@@ -53,7 +53,7 @@ class Database:
                 return []
             conn = self._open()
             try:
-                ran = run_migrations(conn, self._migrations)
+                ran = run_migrations(conn, self._migrations, data_dir=self.data_dir)
             finally:
                 conn.close()
             self._migrated = True
