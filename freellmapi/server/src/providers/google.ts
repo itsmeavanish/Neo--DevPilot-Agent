@@ -271,10 +271,7 @@ export class GoogleProvider extends BaseProvider {
       body: JSON.stringify(body),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Google API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
     const data = await res.json() as GeminiResponse;
     const candidate = data.candidates?.[0];
@@ -334,10 +331,7 @@ export class GoogleProvider extends BaseProvider {
       body: JSON.stringify(body),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Google API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
     const reader = res.body?.getReader();
     if (!reader) throw new Error('No response body');
@@ -351,7 +345,7 @@ export class GoogleProvider extends BaseProvider {
     const seenToolCallKeys = new Set<string>();
 
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await this.readChunk(reader);
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });

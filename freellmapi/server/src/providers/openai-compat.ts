@@ -63,10 +63,7 @@ export class OpenAICompatProvider extends BaseProvider {
       }),
     }, this.timeoutMs);
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`${this.name} API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
     const data = await res.json() as ChatCompletionResponse;
     normalizeChoices(data);
@@ -100,10 +97,7 @@ export class OpenAICompatProvider extends BaseProvider {
       }),
     }, this.timeoutMs);
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`${this.name} API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
     const reader = res.body?.getReader();
     if (!reader) throw new Error('No response body');
@@ -112,7 +106,7 @@ export class OpenAICompatProvider extends BaseProvider {
     let buffer = '';
 
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await this.readChunk(reader);
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });

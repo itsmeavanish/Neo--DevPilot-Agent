@@ -7,6 +7,7 @@ import { routeRequest, recordRateLimitHit, recordSuccess, type RouteResult } fro
 import { recordRequest, recordTokens, setCooldown, getNextCooldownDuration } from '../services/ratelimit.js';
 import { getDb, getUnifiedApiKey, getStaticApiKey, getPermanentApiKey } from '../db/index.js';
 import { contentToString } from '../lib/content.js';
+import { ProviderError, asProviderError } from '../providers/base.js';
 
 export const proxyRouter = Router();
 
@@ -204,35 +205,51 @@ const chatCompletionSchema = z.object({
   parallel_tool_calls: z.boolean().optional(),
 });
 
-export function isRetryableError(err: any): boolean {
-  const msg = (err.message ?? '').toLowerCase();
-  return msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
-    || msg.includes('quota') || msg.includes('resource_exhausted')
-    || msg.includes('aborted') || msg.includes('timeout') || msg.includes('etimedout')
-    || msg.includes('econnrefused') || msg.includes('econnreset')
-    || msg.includes('503') || msg.includes('unavailable')
-    || msg.includes('500') || msg.includes('internal server error')
-    // 401/403: provider API key expired or revoked — skip to next model.
-    // This is critical for multi-provider setups where one key dies but others work.
-    || msg.includes('401') || msg.includes('unauthorized')
-    || msg.includes('403') || msg.includes('forbidden')
-    // 402: free-tier provider demanding billing (e.g. SambaNova "a payment
-    // method is required"). Dead end for THIS provider — rotate to the next.
-    || msg.includes('402') || msg.includes('payment method is required')
-    || msg.includes('payment required') || msg.includes('billing')
-    // 413: this model's payload limit is too small for the request, but another
-    // provider in the fallback chain may have a larger limit. Same reasoning as 503.
-    || msg.includes('413') || msg.includes('payload too large') || msg.includes('request body too large')
-    || msg.includes('request entity too large') || msg.includes('content too large')
-    // 404: model deprecated/removed upstream (e.g. OpenRouter's "no endpoints found"
-    // for a model that's been pulled). Rotate to the next model in the chain —
-    // setCooldown + the health checker will avoid this model on subsequent requests.
-    || msg.includes('404') || msg.includes('not found') || msg.includes('no endpoints found')
-    // 400: one provider may reject parameters another accepts (e.g. max_tokens
-    // limits, unsupported params). The matching pattern is "api error 400"
-    // which comes from the OpenAI-compat provider's error formatting, not
-    // a bare "400" which is deliberately non-retryable for validation errors.
-    || msg.includes('api error 400');
+// Upstream statuses that are a dead end for THIS model+key but say nothing
+// about the request itself, so another model in the chain may serve it:
+//   401/403 — the provider API key expired or was revoked. Critical for
+//             multi-provider setups where one key dies but others work.
+//   402    — free-tier provider demanding billing (e.g. SambaNova "a payment
+//             method is required").
+//   404    — model deprecated/removed upstream (e.g. OpenRouter's "no
+//             endpoints found"). setCooldown + the health checker then avoid
+//             this model on subsequent requests.
+//   408    — the provider timed out on this request.
+//   413    — this model's payload limit is too small for the request, but
+//             another provider may have a larger limit.
+//   429    — rate limit / quota exhausted for this model+key right now.
+// Every 5xx rotates as well (see isRetryableError).
+const ROTATE_STATUSES = new Set([401, 402, 403, 404, 408, 413, 429]);
+
+// Request parameters that only exist to carry tool calling.
+const TOOL_PARAMS = new Set(['tools', 'tool_choice', 'parallel_tool_calls', 'functions', 'function_call']);
+// A 400 cannot be told apart by status alone, so a tools rejection is read
+// off the structured `error.param` where providers set it, and otherwise off
+// a message that names a tool parameter AND says the provider won't take it.
+const TOOL_PARAM_WORDS = /\b(tools?|tool_choice|parallel_tool_calls|function_call(?:ing)?|function[ _]declarations?)\b/i;
+const REJECTION_WORDS = /not supported|unsupported|not enabled|does not support|doesn't support|not available|unknown|unrecognized|unexpected|not allowed|not permitted|invalid/i;
+
+/** True when a 400/422 happened because the model does not take the `tools` the request carried. */
+export function isToolsRejected(err: ProviderError, toolsSent: boolean): boolean {
+  if (!toolsSent || (err.status !== 400 && err.status !== 422)) return false;
+  const param = (err.body as { error?: { param?: unknown } } | undefined)?.error?.param;
+  if (typeof param === 'string' && TOOL_PARAMS.has(param)) return true;
+  return TOOL_PARAM_WORDS.test(err.message) && REJECTION_WORDS.test(err.message);
+}
+
+/**
+ * Whether the next model in the chain should be tried for this failure.
+ * Decided from the upstream status code (or the transport kind when no
+ * response arrived) — an error that carries neither is not retried.
+ */
+export function isRetryableError(err: unknown, context?: { tools?: unknown[] }): boolean {
+  const failure = asProviderError(err);
+  if (!failure) return false;
+  // Timeout / network / protocol failures never produced a response to
+  // judge the request by — the next provider may simply answer.
+  if (failure.status === undefined) return true;
+  if (failure.status >= 500 || ROTATE_STATUSES.has(failure.status)) return true;
+  return isToolsRejected(failure, (context?.tools?.length ?? 0) > 0);
 }
 
 // Public endpoint: returns the permanent API key for device authentication.
@@ -341,9 +358,11 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     preferredModel = getStickyModel(messages);
   }
 
-  // Retry loop: on 429/rate limit, skip that model+key and try the next one
+  // Failover loop: on a retryable failure, skip that model+key and try the
+  // next one. Nothing has been sent to the client yet (stream headers are set
+  // at the first chunk), so the next model can still take over.
   const skipKeys = new Set<string>();
-  let lastError: any = null;
+  const failures: ProviderError[] = [];
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     let route: RouteResult;
@@ -351,13 +370,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       route = routeRequest(estimatedTotal, skipKeys.size > 0 ? skipKeys : undefined, preferredModel);
     } catch (err: any) {
       // No more models available
-      if (lastError) {
-        res.status(429).json({
-          error: {
-            message: `All models rate-limited. Last error: ${lastError.message}`,
-            type: 'rate_limit_error',
-          },
-        });
+      if (failures.length > 0) {
+        sendExhausted(res, failures, `All models rate-limited. Last error: ${failures[failures.length - 1]!.message}`);
       } else {
         res.status(err.status ?? 503).json({
           error: { message: err.message, type: 'routing_error' },
@@ -370,9 +384,6 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
 
     try {
       if (stream) {
-        // Lazy header set: pre-stream errors stay retryable (no headers sent yet);
-        // mid-stream errors emit an `error` SSE frame so the client sees a real signal
-        // instead of a silently truncated stream.
         let totalOutputTokens = 0;
         let streamStarted = false;
         try {
@@ -381,7 +392,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             { temperature, max_tokens, top_p, tools, tool_choice, parallel_tool_calls },
           );
 
+          let chunks = 0;
           for await (const chunk of gen) {
+            const frameError = upstreamFrameError(chunk);
+            if (frameError) throw frameError;
             if (!streamStarted) {
               res.setHeader('Content-Type', 'text/event-stream');
               res.setHeader('Cache-Control', 'no-cache');
@@ -390,15 +404,17 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
               if (attempt > 0) res.setHeader('X-Fallback-Attempts', String(attempt));
               streamStarted = true;
             }
+            chunks++;
             const text = chunk.choices[0]?.delta?.content ?? '';
             totalOutputTokens += Math.ceil(text.length / 4);
             res.write(`data: ${JSON.stringify(chunk)}\n\n`);
           }
 
-          if (!streamStarted) {
-            // Upstream returned no chunks — emit minimal successful stream.
-            res.setHeader('Content-Type', 'text/event-stream');
-            res.setHeader('X-Routed-Via', `${route.platform}/${route.modelId}`);
+          if (chunks === 0) {
+            // A 200 that carried no chunk at all is not an answer. Counting it
+            // as success handed the client an empty completion and made this
+            // the conversation's sticky model — so it is a failure instead.
+            throw new ProviderError(`${route.displayName} returned an empty stream for ${route.modelId}`, { kind: 'protocol' });
           }
           res.write('data: [DONE]\n\n');
           res.end();
@@ -410,18 +426,25 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           return;
         } catch (streamErr: any) {
           if (streamStarted) {
-            // Mid-stream error — finish the SSE response cleanly instead of leaving
-            // the client hanging or letting Express's default handler take over.
-            // Full upstream message goes to the log; the client sees a generic
-            // message so we don't leak provider internals into a partial stream.
+            // Partial-stream failure: tokens already left this model, so the
+            // next one cannot take over. End with ONE explicit terminal error
+            // frame — and no `[DONE]` after it, which clients read as
+            // "complete". The full upstream message goes to the log only.
             console.error(`[Proxy] Mid-stream error from ${route.displayName}:`, streamErr.message);
-            const payload = { error: { message: `Provider error (${route.displayName}): stream interrupted`, type: 'stream_error' } };
+            const failure = asProviderError(streamErr);
+            const payload = {
+              error: {
+                message: `Provider error (${route.displayName}): stream interrupted`,
+                type: 'stream_error',
+                ...(failure?.status !== undefined ? { upstream_status: failure.status } : {}),
+              },
+            };
             try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch { /* socket gone */ }
-            try { res.write('data: [DONE]\n\n'); res.end(); } catch { /* socket gone */ }
+            try { res.end(); } catch { /* socket gone */ }
             logRequest(route.platform, route.modelId, route.keyId, 'error', estimatedInputTokens, totalOutputTokens, Date.now() - start, streamErr.message);
             return;
           }
-          // Pre-stream error — bubble to outer retry/502 handler.
+          // Nothing was sent yet — bubble to the failover / fail-fast handler.
           throw streamErr;
         }
       } else {
@@ -451,7 +474,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       const latency = Date.now() - start;
       logRequest(route.platform, route.modelId, route.keyId, 'error', estimatedInputTokens, 0, latency, err.message);
 
-      if (isRetryableError(err)) {
+      if (isRetryableError(err, { tools })) {
         // Put this model+key on cooldown and try the next one
         const skipId = `${route.platform}:${route.modelId}:${route.keyId}`;
         skipKeys.add(skipId);
@@ -462,30 +485,67 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           getNextCooldownDuration(route.platform, route.modelId, route.keyId),
         );
         recordRateLimitHit(route.modelDbId);
-        lastError = err;
+        failures.push(asProviderError(err)!); // isRetryableError accepted it, so it is one
         console.log(`[Proxy] ${err.message.slice(0, 60)} from ${route.displayName}, falling back (attempt ${attempt + 1}/${MAX_RETRIES})`);
         continue;
       }
 
-      // Non-retryable error (auth, 4xx, etc.): don't retry
+      // Not retryable (a 400 that is not a tools rejection, or an error that
+      // carries no upstream status): fail fast. The upstream status travels
+      // next to the message so a client can branch on the code, not the text.
+      const failure = asProviderError(err);
       res.status(502).json({
         error: {
           message: `Provider error (${route.displayName}): ${err.message}`,
           type: 'provider_error',
+          ...(failure?.status !== undefined ? { upstream_status: failure.status } : {}),
         },
       });
       return;
     }
   }
 
-  // Exhausted all retries
-  res.status(429).json({
-    error: {
-      message: `All models rate-limited after ${MAX_RETRIES} attempts. Last: ${lastError?.message}`,
-      type: 'rate_limit_error',
-    },
-  });
+  const last = failures[failures.length - 1];
+  sendExhausted(res, failures, `All models rate-limited after ${MAX_RETRIES} attempts. Last: ${last?.message}`);
 });
+
+/**
+ * Every model that could be tried refused this request's tools: that is a
+ * property of the request, not a rate limit, so the client gets a code it can
+ * act on (retry without tools) instead of a misleading 429.
+ */
+function sendExhausted(res: Response, failures: ProviderError[], rateLimitMessage: string): void {
+  if (failures.length > 0 && failures.every(f => isToolsRejected(f, true))) {
+    const last = failures[failures.length - 1]!;
+    res.status(400).json({
+      error: {
+        message: `No enabled model supports tool calling (tried ${failures.length}). Last error: ${last.message}`,
+        type: 'invalid_request_error',
+        code: 'tools_unsupported',
+        upstream_status: last.status ?? 400,
+      },
+    });
+    return;
+  }
+  res.status(429).json({ error: { message: rateLimitMessage, type: 'rate_limit_error' } });
+}
+
+/**
+ * Some providers answer 200 and then report the failure as a `data:` frame
+ * holding an error object instead of a chunk. That is a failure like any
+ * other, classified by the status code it carries when there is one.
+ */
+function upstreamFrameError(chunk: unknown): ProviderError | undefined {
+  const error = (chunk as { error?: { message?: unknown; code?: unknown } } | null)?.error;
+  if (!error || typeof error !== 'object') return undefined;
+  const message = typeof error.message === 'string' ? error.message : 'upstream reported an error in the stream';
+  const status = typeof error.code === 'number' && error.code >= 400 && error.code < 600 ? error.code : undefined;
+  return new ProviderError(message, {
+    kind: status === undefined ? 'protocol' : 'http',
+    status,
+    body: chunk,
+  });
+}
 
 function logRequest(
   platform: string,

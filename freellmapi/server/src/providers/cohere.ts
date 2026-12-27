@@ -37,10 +37,7 @@ export class CohereProvider extends BaseProvider {
       body: JSON.stringify(body),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Cohere API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
     const data = await res.json() as ChatCompletionResponse;
     data._routed_via = { platform: 'cohere', model: modelId };
@@ -73,10 +70,7 @@ export class CohereProvider extends BaseProvider {
       body: JSON.stringify(body),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Cohere API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
     const reader = res.body?.getReader();
     if (!reader) throw new Error('No response body');
@@ -85,7 +79,7 @@ export class CohereProvider extends BaseProvider {
     let buffer = '';
 
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await this.readChunk(reader);
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
