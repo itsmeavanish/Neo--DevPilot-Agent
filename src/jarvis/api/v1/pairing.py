@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
 from jarvis.devices.agent_registry import get_agent_registry, normalize_agent_device_id
 from jarvis.security.audit import audit_log
+from jarvis.security.redact import REDACTED, redact
 from jarvis.core.logging import get_logger
 
 logger = get_logger("jarvis.api.pairing")
@@ -100,14 +101,14 @@ class PairingManager:
         self.sessions[phone_id] = session
         self.code_to_phone[pairing_code] = phone_id
 
-        logger.info(f"Generated pairing code {pairing_code} for phone {phone_id}")
+        logger.info(redact(f"Generated pairing code {pairing_code} for phone {phone_id}"))
         return pairing_code, phone_id
 
     def verify_pairing_code(self, pairing_code: str) -> Optional[str]:
         """Verify a pairing code and return phone ID."""
         phone_id = self.code_to_phone.get(pairing_code)
         if not phone_id:
-            logger.warning(f"Invalid pairing code: {pairing_code}")
+            logger.warning(redact(f"Invalid pairing code: {pairing_code}"))
             return None
 
         session = self.sessions.get(phone_id)
@@ -117,7 +118,7 @@ class PairingManager:
         # Check if code has expired
         expires_at = datetime.fromisoformat(session.expires_at)
         if datetime.now(timezone.utc) > expires_at:
-            logger.warning(f"Pairing code expired: {pairing_code}")
+            logger.warning(redact(f"Pairing code expired: {pairing_code}"))
             self.remove_session(phone_id)
             return None
 
@@ -201,14 +202,18 @@ async def verify_pairing(request: dict):
 
 @router.get("/sessions", response_model=list[dict])
 async def list_pairing_sessions(_: bool = Depends(verify_api_key)):
-    """List all pairing sessions (admin only)."""
+    """List all pairing sessions (admin only).
+
+    Session state is listed, live codes are not: a code is minted by
+    `/generate-code`, which is the only place it is ever shown.
+    """
     manager = get_pairing_manager()
     sessions = manager.list_sessions()
 
     return [
         {
             "phone_id": s.phone_id,
-            "pairing_code": s.pairing_code,
+            "pairing_code": REDACTED,
             "verified": s.verified,
             "created_at": s.created_at,
             "expires_at": s.expires_at,

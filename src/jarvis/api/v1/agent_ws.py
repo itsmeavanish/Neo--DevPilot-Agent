@@ -21,6 +21,7 @@ from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reaso
 from jarvis.devices import device_credentials
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
+from jarvis.security.redact import redact
 
 logger = get_logger("jarvis.api.agent_ws")
 
@@ -50,12 +51,14 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
             await websocket.close(code=1008, reason=rejection)
         except Exception:
             pass
-        logger.warning("Rejected agent WebSocket %s: %s", did, rejection)
+        logger.warning(redact(f"Rejected agent WebSocket: device {did} — {rejection}"))
         return
 
     try:
         await websocket.accept()
-        logger.info(f"Agent connection attempt: {did} (path={device_id!r})")
+        # The raw path is the same code in its original case — logging it
+        # would defeat the mask, so only say whether it needed normalising.
+        logger.info(redact(f"Agent connection attempt: {did} (normalized={device_id != did})"))
 
         # Wait for registration message
         registration_msg = await websocket.receive_text()
@@ -89,7 +92,7 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
                     success=False,
                 )
                 logger.warning(
-                    "Rejected registration for known device %s: missing/invalid device token", did
+                    redact(f"Rejected registration for known device {did}: missing/invalid device token")
                 )
                 await websocket.send_text(json.dumps({
                     "type": "registration_denied",
@@ -177,20 +180,20 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
 
             elif msg_type == "error":
                 error = message.get("error")
-                logger.warning(f"Agent error from {hostname}: {error}")
+                logger.warning(redact(f"Agent error from {hostname}: {error}"))
                 registry.handle_agent_response(did, message)
 
             else:
                 logger.debug(f"Unknown message from {hostname}: {msg_type}")
 
     except WebSocketDisconnect:
-        logger.info(f"Agent disconnected: {did}")
+        logger.info(redact(f"Agent disconnected: {did}"))
         current_agent = registry.get_agent(did)
         if current_agent and current_agent.websocket == websocket:
             registry.unregister_agent(did)
 
     except Exception as e:
-        logger.error(f"WebSocket error with agent {did}: {e}")
+        logger.error(redact(f"WebSocket error with agent {did}: {e}"))
         current_agent = registry.get_agent(did)
         if current_agent and current_agent.websocket == websocket:
             registry.unregister_agent(did)

@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from jarvis.core.logging import get_logger
+from jarvis.security.redact import redact
 
 logger = get_logger("jarvis.devices.device_credentials")
 
@@ -44,7 +45,7 @@ def _load() -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception as e:
-        logger.warning("Could not read device credentials (%s): %s", path, e)
+        logger.warning(redact(f"Could not read device credentials ({path}): {e}"))
         return {}
 
 
@@ -91,7 +92,7 @@ def enroll(device_id: str, hostname: str = "unknown") -> str:
             "last_seen": now,
         }
         _save(data)
-    logger.info("Enrolled device credential for %s (%s)", did, hostname)
+    logger.info(redact(f"Enrolled device credential for {did} ({hostname})"))
     return token
 
 
@@ -119,7 +120,7 @@ def remove(device_id: str) -> bool:
             return False
         del data[did]
         _save(data)
-    logger.info("Removed device credential for %s", did)
+    logger.info(redact(f"Removed device credential for {did}"))
     return True
 
 
