@@ -44,6 +44,33 @@ def _failure(error_type: str, error: str, **extra: Any) -> dict:
     return {"success": False, "error_type": error_type, "error": error, **extra}
 
 
+async def _close_quietly(websocket: Any) -> None:
+    try:
+        await websocket.close()
+    except Exception as e:
+        logger.debug("Could not close an agent socket: %s", e)
+
+
+def _settle_waiters(agent: RegisteredAgent, error_type: str, error: str) -> None:
+    """Answer everything waiting on `agent` with one typed error.
+
+    Used when the connection a waiter is talking to is gone for good: the
+    waiters would otherwise sit out their full timeout on a socket that can
+    never answer. Futures get a result (not a cancel) so the waiting code
+    sees the typed error; streams get their final `end`.
+    """
+    for request_id, future in list(agent.pending_responses.items()):
+        if not future.done():
+            future.set_result(_failure(error_type, error, request_id=request_id))
+    for queue in list(agent.pending_streams.values()):
+        queue.put_nowait({
+            "type": "end", "success": False, "error_type": error_type,
+            "error": error, "exit_code": -1, "stderr": "",
+        })
+    agent.pending_responses.clear()
+    agent.pending_streams.clear()
+
+
 @dataclass
 class RegisteredAgent:
     """A registered remote agent (laptop/desktop)."""
@@ -105,15 +132,20 @@ class AgentRegistry:
     ) -> RegisteredAgent:
         did = normalize_agent_device_id(device_id)
 
-        # If there is already an agent connection, proactively close the old websocket
-        if did in self.agents:
-            old_agent = self.agents[did]
-            logger.info(f"Closing old agent connection for {did} before registering new one")
-            try:
-                # websocket.close() is async, schedule it as a task on the running loop
-                asyncio.create_task(old_agent.websocket.close())
-            except Exception as e:
-                logger.warning(f"Error closing old websocket for {did}: {e}")
+        # A new connection for the same device supersedes the old one: its
+        # waiters are answered now and its socket closed. The old handler
+        # then sees the disconnect and leaves — it must not unregister the
+        # new agent, which it checks by socket identity.
+        old_agent = self.agents.get(did)
+        if old_agent is not None:
+            logger.info(f"Agent {did} re-registered: closing its previous connection")
+            _settle_waiters(
+                old_agent,
+                protocol.AGENT_REPLACED,
+                f"Agent {did} re-registered; this request belonged to its previous "
+                "session and was abandoned. Retry on the new session.",
+            )
+            await _close_quietly(old_agent.websocket)
 
         import secrets
         from jarvis.security.hmac_auth import generate_shared_secret
@@ -148,10 +180,10 @@ class AgentRegistry:
         did = normalize_agent_device_id(device_id)
         if did in self.agents:
             agent = self.agents[did]
-            # Cancel any pending responses
-            for future in agent.pending_responses.values():
-                if not future.done():
-                    future.cancel()
+            _settle_waiters(
+                agent, protocol.AGENT_DISCONNECTED,
+                f"Agent {did} disconnected before answering this request.",
+            )
             del self.agents[did]
             logger.info(f"Agent unregistered: {did}")
             return True
@@ -325,8 +357,6 @@ class AgentRegistry:
             except asyncio.TimeoutError:
                 agent.pending_responses.pop(req_id, None)
                 return _failure("agent_timeout", f"Agent request timeout after {wait_timeout}s")
-            except asyncio.CancelledError:
-                return _failure("request_cancelled", "Request cancelled")
 
         except Exception as e:
             logger.error("Error sending message to agent: %s", e)
@@ -466,7 +496,8 @@ class AgentRegistry:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=timeout)
                 except asyncio.TimeoutError:
-                    yield {"type": "end", "success": False, "error": f"Stream timeout after {timeout}s", "exit_code": -1, "stderr": ""}
+                    yield {"type": "end", "success": False, "error_type": "agent_timeout",
+                           "error": f"Stream timeout after {timeout}s", "exit_code": -1, "stderr": ""}
                     return
 
                 yield item

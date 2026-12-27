@@ -58,6 +58,10 @@ REQUIRED_CAPABILITIES: frozenset[str] = frozenset({"ping"})
 UNSUPPORTED_CAPABILITY = "unsupported_capability"
 INVALID_REQUEST = "invalid_request"
 INVALID_CWD = "invalid_cwd"
+#: The connection a waiter was talking to is gone: superseded by a newer
+#: registration of the same device, or disconnected.
+AGENT_REPLACED = "agent_replaced"
+AGENT_DISCONNECTED = "agent_disconnected"
 
 
 def cwd_error(cwd: object) -> dict | None:
@@ -215,6 +219,8 @@ __all__ = [
     "UNSUPPORTED_CAPABILITY",
     "INVALID_REQUEST",
     "INVALID_CWD",
+    "AGENT_REPLACED",
+    "AGENT_DISCONNECTED",
     "cwd_error",
     "RegistrationAccepted",
     "RegistrationDenied",

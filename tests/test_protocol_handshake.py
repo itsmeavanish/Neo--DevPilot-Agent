@@ -393,6 +393,117 @@ class TestCwdOnTheWire:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# A device re-registers: the old connection's waiters fail now, not later
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _until_sent(ws, count: int = 1) -> None:
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if len(ws.sent) >= count:
+            return
+    raise AssertionError("nothing was put on the wire")
+
+
+async def _re_register(reg, device_id: str, **capabilities) -> FakeWS:
+    ws = FakeWS()
+    await reg.register_agent(
+        device_id=device_id, hostname="H-new", platform="Windows", websocket=ws,
+        protocol_version=3, agent_version="test", capabilities=capabilities,
+    )
+    return ws
+
+
+class TestReregisterFailsOldWaiters:
+    async def test_pending_request_fails_at_once_with_a_typed_error(self):
+        reg, old_ws = await _registered("RE00001", capabilities=("ping", "file_read"))
+        pending = asyncio.ensure_future(
+            reg.send_agent_request("RE00001", {"type": "file_read", "path": "x"}, wait_timeout=60)
+        )
+        await _until_sent(old_ws)  # the laptop has the request; it never answers
+
+        new_ws = await _re_register(reg, "RE00001", ping="ping")
+        result = await asyncio.wait_for(pending, timeout=5)
+
+        assert result["success"] is False
+        assert result["error_type"] == "agent_replaced"
+        assert result["request_id"] == old_ws.sent[0]["request_id"]
+        assert old_ws.closed is True
+        assert reg.get_agent("RE00001").websocket is new_ws
+
+    async def test_pending_stream_ends_at_once_with_a_typed_error(self):
+        reg, old_ws = await _registered("RE00002", capabilities=("ping", "execute_stream"))
+        stream = reg.stream_command_from_agent("RE00002", "npm test")
+        pending = asyncio.ensure_future(anext(stream))
+        await _until_sent(old_ws)
+
+        await _re_register(reg, "RE00002", ping="ping")
+        item = await asyncio.wait_for(pending, timeout=5)
+
+        assert item["type"] == "end"
+        assert item["error_type"] == "agent_replaced"
+        assert old_ws.closed is True
+
+    async def test_execute_result_keeps_its_shape_when_superseded(self):
+        reg, old_ws = await _registered("RE00003", capabilities=("ping", "execute"))
+        pending = asyncio.ensure_future(reg.send_command_to_agent("RE00003", "echo hi", timeout=5))
+        await _until_sent(old_ws)
+        await _re_register(reg, "RE00003", ping="ping")
+        result = await asyncio.wait_for(pending, timeout=5)
+        assert result["error_type"] == "agent_replaced"
+        assert (result["stdout"], result["stderr"], result["exit_code"]) == ("", "", -1)
+
+    async def test_disconnected_agent_fails_its_pending_waiters_too(self):
+        reg, ws = await _registered("RE00004", capabilities=("ping", "file_read", "execute_stream"))
+        request = asyncio.ensure_future(
+            reg.send_agent_request("RE00004", {"type": "file_read", "path": "x"}, wait_timeout=60)
+        )
+        stream = asyncio.ensure_future(anext(reg.stream_command_from_agent("RE00004", "npm test")))
+        await _until_sent(ws, count=2)
+
+        reg.unregister_agent("RE00004")
+        request_result = await asyncio.wait_for(request, timeout=5)
+        stream_item = await asyncio.wait_for(stream, timeout=5)
+
+        assert request_result["error_type"] == "agent_disconnected"
+        assert stream_item["type"] == "end"
+        assert stream_item["error_type"] == "agent_disconnected"
+
+    def test_phone_request_waiting_on_the_old_session_fails_at_once(self, live_client):
+        """The same device reconnects (laptop woke up, agent restarted) while
+        the phone is waiting on a read: the phone gets its answer now."""
+        client = live_client
+        with client.websocket_connect("/api/v1/ws/agents/DD44GG") as old:
+            old.send_text(json.dumps(_register(capabilities=["ping", "file_read"])))
+            first = json.loads(old.receive_text())
+            assert first["type"] == "registered"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(
+                    client.post,
+                    "/api/v1/ws/agents/DD44GG/fs/read",
+                    json={"path": "C:/notes.txt"},
+                )
+                frame = json.loads(_next_frame(pool, old))
+                assert frame["type"] == "file_read"
+
+                # Same device, back with the token it was issued.
+                with client.websocket_connect("/api/v1/ws/agents/DD44GG") as new:
+                    new.send_text(json.dumps(_register(
+                        capabilities=["ping"], device_token=first["device_token"],
+                    )))
+                    assert json.loads(_next_frame(pool, new))["type"] == "registered"
+                    # The superseded socket is closed by the server.
+                    with pytest.raises(WebSocketDisconnect):
+                        _next_frame(pool, old)
+                resp = pending.result(timeout=15)
+
+        body = resp.json()
+        assert body["error_type"] == "agent_replaced"
+        assert body["content"] == ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Laptop Agent: `cwd`
 # ─────────────────────────────────────────────────────────────────────────────
 
