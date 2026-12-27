@@ -48,9 +48,11 @@ class Settings(BaseSettings):
     freellm_model: str = Field(default="auto", description="FreeLLM model to use")
 
     # Database Settings (Phase 2)
+    # No default URL: a committed password is not a secret. Set
+    # JARVIS_DATABASE_URL to enable PostgreSQL; memory falls back to SQLite.
     database_url: str | None = Field(
-        default="postgresql://jarvis:jarvis_secret@localhost:5432/jarvis",
-        description="PostgreSQL connection URL"
+        default=None,
+        description="PostgreSQL connection URL (no default — set JARVIS_DATABASE_URL)"
     )
     redis_url: str = Field(
         default="redis://localhost:6379/0",

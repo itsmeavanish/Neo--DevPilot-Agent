@@ -5,6 +5,8 @@ no fallback secret ships in the source.
 """
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -154,3 +156,71 @@ class TestSessionRoute:
         )
         assert verified.status_code == 200
         assert verified.json()["pairing_code"] == "ABC123"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# No committed fallback secrets
+# ─────────────────────────────────────────────────────────────────────────────
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SKIPPED_DIRS = {"__pycache__", "node_modules", "data", ".git"}
+TEXT_SUFFIXES = {".py", ".yml", ".yaml", ".json", ".toml", ".sql", ".sh", ".bat", ".txt", ".md"}
+
+
+def _source_files(*roots, suffixes=TEXT_SUFFIXES, names=frozenset({".env", ".env.example"})):
+    """Every text source file under `roots`, pruning build/dependency dirs
+    (Frontend/node_modules is a junction into the shared install — never
+    walked). These are the places a default secret could be committed."""
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(REPO_ROOT / root):
+            dirnames[:] = [d for d in dirnames if d not in SKIPPED_DIRS and not d.startswith(".")]
+            for name in filenames:
+                path = Path(dirpath) / name
+                if path.suffix in suffixes or name in names:
+                    yield path
+
+
+def _files_containing(literal, *roots, **kwargs):
+    return [
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in _source_files(*roots, **kwargs)
+        if literal in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+
+
+class TestNoFallbackSecrets:
+    @pytest.mark.parametrize("literal", ["jarvis-dev-insecure-change-me", "jarvis_secret"])
+    def test_retired_default_secret_is_gone(self, literal):
+        offenders = _files_containing(literal, "src", "docker")
+
+        assert offenders == [], f"{literal!r} is a public default, not a secret"
+
+    def test_database_url_has_no_default(self, monkeypatch):
+        from jarvis.config import Settings
+
+        monkeypatch.delenv("JARVIS_DATABASE_URL", raising=False)
+
+        assert Settings(_env_file=None).database_url is None
+
+
+
+class TestLLMKeySource:
+    def test_missing_key_is_reported_as_not_configured(self, monkeypatch, no_api_key):
+        """No shipped key: the client refuses with a clear message rather than
+        silently authenticating with some default."""
+        import asyncio
+
+        from jarvis.config import Settings
+        from jarvis.core.exceptions import LLMConnectionError
+        from jarvis.llm.providers.freellm import FreeLLMClient
+
+        monkeypatch.delenv("JARVIS_FREELLM_API_KEY", raising=False)
+        get_settings.cache_clear()
+
+        assert Settings(_env_file=None).freellm_api_key == ""
+
+        client = FreeLLMClient()
+        assert client.api_key == ""
+        assert asyncio.run(client.is_available()) is False
+        with pytest.raises(LLMConnectionError, match="not configured"):
+            asyncio.run(client.chat([{"role": "user", "content": "hi"}]))

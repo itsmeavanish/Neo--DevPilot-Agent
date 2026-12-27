@@ -1,7 +1,11 @@
 #=========================================================
 # JARVIS Infrastructure - Docker Compose
 #=========================================================
-# Start with: docker-compose -f docker/docker-compose.yml up -d
+# Start with: JARVIS_POSTGRES_PASSWORD=<password> docker-compose -f docker/docker-compose.yml up -d
+# (or put JARVIS_POSTGRES_PASSWORD in a .env file next to this compose file).
+# The password is required: there is deliberately no committed default.
+# Point the backend at the same database with
+#   JARVIS_DATABASE_URL=postgresql://jarvis:<password>@localhost:5432/jarvis
 
 services:
   # ═══════════════════════════════════════════════════
@@ -12,7 +16,7 @@ services:
     container_name: jarvis-postgres
     environment:
       POSTGRES_USER: jarvis
-      POSTGRES_PASSWORD: jarvis_secret
+      POSTGRES_PASSWORD: ${JARVIS_POSTGRES_PASSWORD:?JARVIS_POSTGRES_PASSWORD must be set (no committed default)}
       POSTGRES_DB: jarvis
     volumes:
       - postgres_data:/var/lib/postgresql/data
