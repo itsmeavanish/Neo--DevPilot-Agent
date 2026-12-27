@@ -152,6 +152,20 @@ class TestAIKeysAdminGate:
         saved = json.loads(isolated_home.read_text(encoding="utf-8"))
         assert saved["freellm_api_key"] == OWNER_BODY["freellm_api_key"]
 
+    def test_key_change_is_audited_without_the_key(
+        self, client, with_admin_key, fresh_data_dir, admin_key
+    ):
+        client.post("/project/ai/keys", json=OWNER_BODY, headers={"X-API-Key": admin_key})
+
+        audit_lines = (fresh_data_dir / "audit.log").read_text(encoding="utf-8").splitlines()
+        assert audit_lines, "changing the LLM key must leave an audit row"
+        last = audit_lines[-1]
+        row = json.loads(last)
+        assert row["action"] == "ai_keys_updated"
+        assert row["success"] is True
+        assert row["detail"]["fields"] == ["freellm_api_key", "freellm_api_url"]
+        assert OWNER_BODY["freellm_api_key"] not in last
+
     def test_provider_status_stays_readable_without_an_admin_key(
         self, client, no_admin_key, no_llm_key, fake_router
     ):

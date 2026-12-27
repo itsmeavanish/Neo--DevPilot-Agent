@@ -11,6 +11,7 @@ from .models import (
 from .utils import detect_language, generate_diff
 from jarvis.api.middleware.auth import verify_admin_key
 from jarvis.runtime_llm import get_runtime_llm
+from jarvis.security.audit import audit_log
 
 router = APIRouter()
 
@@ -45,14 +46,31 @@ async def set_ai_provider(request: SetProviderRequest):
 
 @router.post("/project/ai/keys", dependencies=[Depends(verify_admin_key)])
 async def save_ai_keys(body: AIKeysRequest):
+    """Owner-only: persist the runtime LLM settings (server env is not touched)."""
     from jarvis.runtime_llm import get_runtime_llm, _save
     from jarvis.config import get_settings
+
     runtime = get_runtime_llm()
-    if body.freellm_api_key is not None: runtime["freellm_api_key"] = body.freellm_api_key.strip()
-    if body.freellm_api_url is not None: runtime["freellm_api_url"] = body.freellm_api_url.strip()
-    if body.freellm_model is not None: runtime["freellm_model"] = body.freellm_model.strip()
+    changed: list[str] = []
+    if body.freellm_api_key is not None:
+        runtime["freellm_api_key"] = body.freellm_api_key.strip()
+        changed.append("freellm_api_key")
+    if body.freellm_api_url is not None:
+        runtime["freellm_api_url"] = body.freellm_api_url.strip()
+        changed.append("freellm_api_url")
+    if body.freellm_model is not None:
+        runtime["freellm_model"] = body.freellm_model.strip()
+        changed.append("freellm_model")
     _save(runtime)
     get_settings.cache_clear()
+
+    # The audit row names the fields that changed and whether a key is now
+    # set — never the key itself.
+    audit_log(
+        "ai_keys_updated",
+        detail={"fields": changed, "freellm_configured": bool(runtime.get("freellm_api_key"))},
+        success=True,
+    )
     return {"success": True, "message": "FreeLLM configuration updated.", "freellm_configured": bool(runtime.get("freellm_api_key"))}
 
 @router.post("/project/ai/ask", response_model=AIResponse)
