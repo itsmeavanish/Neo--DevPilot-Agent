@@ -58,3 +58,8 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+filterwarnings = [
+    # Clocks must be timezone-aware: `datetime.utcnow()` is deprecated since
+    # 3.12. Any (new) use fails the suite instead of only printing a warning.
+    'error:datetime\.datetime\.utcnow\(\) is deprecated:DeprecationWarning',
+]

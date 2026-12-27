@@ -5,11 +5,19 @@ Defines the structure of items stored in the RAG memory system.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
 from jarvis.core.constants import MemoryType
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Read a stored timestamp as UTC. Rows written before the clocks became
+    timezone-aware hold naive `utcnow()` values."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 @dataclass
@@ -46,8 +54,8 @@ class MemoryItem:
     last_accessed: datetime | None = None
 
     # Timestamps
-    created_at: datetime = field(default_factory=datetime.utcnow)
-    updated_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     expires_at: datetime | None = None  # None = never expires
 
     def to_dict(self) -> dict:
@@ -86,22 +94,22 @@ class MemoryItem:
             importance=data.get("importance", 0.5),
             access_count=data.get("access_count", 0),
             last_accessed=datetime.fromisoformat(data["last_accessed"]) if data.get("last_accessed") else None,
-            created_at=datetime.fromisoformat(data["created_at"]) if data.get("created_at") else datetime.utcnow(),
-            updated_at=datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else datetime.utcnow(),
+            created_at=datetime.fromisoformat(data["created_at"]) if data.get("created_at") else datetime.now(timezone.utc),
+            updated_at=datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else datetime.now(timezone.utc),
             expires_at=datetime.fromisoformat(data["expires_at"]) if data.get("expires_at") else None,
         )
 
     def update_access(self) -> None:
         """Update access tracking."""
         self.access_count += 1
-        self.last_accessed = datetime.utcnow()
+        self.last_accessed = datetime.now(timezone.utc)
 
     @property
     def is_expired(self) -> bool:
         """Check if the memory item has expired."""
         if self.expires_at is None:
             return False
-        return datetime.utcnow() > self.expires_at
+        return datetime.now(timezone.utc) > _as_utc(self.expires_at)
 
 
 @dataclass
