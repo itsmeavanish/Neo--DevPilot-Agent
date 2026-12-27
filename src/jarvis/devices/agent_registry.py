@@ -52,23 +52,6 @@ async def _close_quietly(websocket: Any) -> None:
         logger.debug("Could not close an agent socket: %s", e)
 
 
-def _settle_waiters(agent: RegisteredAgent, error_type: str, error: str) -> None:
-    """Answer everything waiting on `agent` with one typed error.
-
-    Used when the connection a waiter is talking to is gone for good: the
-    waiters would otherwise sit out their full timeout on a socket that can
-    never answer. Futures get a result (not a cancel) so the waiting code
-    sees the typed error; streams get their final `end`.
-    """
-    for request_id, future in list(agent.pending_responses.items()):
-        if not future.done():
-            future.set_result(protocol.failure(error_type, error, request_id=request_id))
-    for queue in list(agent.pending_streams.values()):
-        queue.put_nowait(protocol.stream_end(error_type, error))
-    agent.pending_responses.clear()
-    agent.pending_streams.clear()
-
-
 @dataclass
 class RegisteredAgent:
     """A registered remote agent (laptop/desktop)."""
@@ -131,6 +114,23 @@ class RegisteredAgent:
             "agent_version": self.agent_version,
             "capabilities": sorted(self.capabilities),
         }
+
+
+def _settle_waiters(agent: RegisteredAgent, error_type: str, error: str) -> None:
+    """Answer everything waiting on `agent` with one typed error.
+
+    Used when the connection a waiter is talking to is gone for good: the
+    waiters would otherwise sit out their full timeout on a socket that can
+    never answer. Futures get a result (not a cancel) so the waiting code
+    sees the typed error; streams get their final `end`.
+    """
+    for request_id, future in list(agent.pending_responses.items()):
+        if not future.done():
+            future.set_result(protocol.failure(error_type, error, request_id=request_id))
+    for queue in list(agent.pending_streams.values()):
+        queue.put_nowait(protocol.stream_end(error_type, error))
+    agent.pending_responses.clear()
+    agent.pending_streams.clear()
 
 
 class AgentRegistry:
