@@ -228,27 +228,68 @@ const ROTATE_STATUSES = new Set([401, 402, 403, 404, 408, 413, 429]);
 
 // Request parameters that only exist to carry tool calling.
 const TOOL_PARAMS = new Set(['tools', 'tool_choice', 'parallel_tool_calls', 'functions', 'function_call']);
-// A 400 cannot be told apart by status alone, so a tools rejection is read
-// off the structured `error.param` where providers set it, and otherwise off
-// a message that names a tool parameter AND says the provider won't take it.
-const TOOL_PARAM_WORDS = /\b(tools?|tool_choice|parallel_tool_calls|function_call(?:ing)?|function[ _]declarations?)\b/i;
-const REJECTION_WORDS = /not supported|unsupported|not enabled|does not support|doesn't support|not available|unknown|unrecognized|unexpected|not allowed|not permitted|invalid|use the appropriate model/i;
+// A 400 cannot be told apart by status alone. A tools rejection is read off
+// the structured `error.param` where providers set it, and otherwise off a
+// message that names a tool parameter AND says the provider won't take it —
+// in any of the ways providers say so (OpenAI, Google, Cohere, Anthropic,
+// Cloudflare and Mistral phrasings are all in the tests).
+const TOOL_PARAM_WORDS = /\b(tools?|tool_choice|tool[ _-]?(?:use|calls?|calling)|parallel_tool_calls|functions|function(?:[ _-]?calling|_call(?:ing)?|[ _]?declarations?))\b/i;
+const REJECTION_WORDS = /not supported|unsupported|not enabled|disabled|does not support|doesn't support|do not support|not available|only (?:supported|available)|cannot be used|can't be used|not allowed|not permitted|not compatible|incompatible|unknown|unrecognized|unexpected|invalid|use the appropriate model/i;
+
+// A 400 that says the request does not fit THIS model — its context window
+// or its output cap is too small. Whether it fits is a property of the model,
+// so another one in the chain may take it: it rotates the way a 413 does.
+// Read off the structured error code where providers set one, else off a
+// short list of phrasings; every other 400 still fails fast.
+const TOO_LARGE_CODES = new Set(['context_length_exceeded', 'request_too_large']);
+const CONTEXT_WORDS = /context[_ ]?(?:length|window|size|limit)|token count[^.;]{0,40}exceeds|(?:prompt|input|request|messages?)[^.;]{0,30}\btoo long\b|too many tokens/i;
+const OUTPUT_CAP_PARAM = /max(?:imum)?[_ ]?(?:completion_|output_)?tokens/i;
+const OUTPUT_CAP_LIMIT = /too (?:large|high|big)|exceed|at most|less than or equal|<=|no more than|out of range|between|(?:greater|larger|above) than (?:the )?(?:maximum|max|limit)|above (?:the )?(?:maximum|limit)/i;
+
+/**
+ * Why the upstream refused the REQUEST itself, as opposed to failing on its
+ * own side. One value per failure; undefined when it was not about the request.
+ */
+type Refusal = 'tools_unsupported' | 'too_large' | 'tools_unknown';
 
 /** One failed attempt, classified once. */
 interface Attempt {
   failure: ProviderError;
+  refusal?: Refusal;
   /** The next model in the chain should be tried for it. */
   rotates: boolean;
-  /** The model refused the `tools` this request carried. */
-  toolsRejected: boolean;
+}
+
+/** Raised by the Router itself: an upstream answered 200 and then sent no chunk at all. */
+class EmptyStreamError extends ProviderError {}
+
+/** `error.param` / `error.code` / `error.type` of an upstream error body, where providers set them. */
+function errorField(err: ProviderError, field: 'param' | 'code' | 'type'): string | undefined {
+  const value = (err.body as { error?: Record<string, unknown> } | undefined)?.error?.[field];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function isRequestRefusal(err: ProviderError): boolean {
+  return err.status === 400 || err.status === 422;
+}
+
+/** The request carried tools and this 400 is about them (whatever it says). */
+function isAboutTools(err: ProviderError, toolsSent: boolean): boolean {
+  if (!toolsSent || !isRequestRefusal(err)) return false;
+  return TOOL_PARAMS.has(errorField(err, 'param') ?? '') || TOOL_PARAM_WORDS.test(err.message);
 }
 
 /** True when a 400/422 happened because the model does not take the `tools` the request carried. */
 function isToolsRejected(err: ProviderError, toolsSent: boolean): boolean {
-  if (!toolsSent || (err.status !== 400 && err.status !== 422)) return false;
-  const param = (err.body as { error?: { param?: unknown } } | undefined)?.error?.param;
-  if (typeof param === 'string' && TOOL_PARAMS.has(param)) return true;
-  return TOOL_PARAM_WORDS.test(err.message) && REJECTION_WORDS.test(err.message);
+  if (!isAboutTools(err, toolsSent)) return false;
+  return TOOL_PARAMS.has(errorField(err, 'param') ?? '') || REJECTION_WORDS.test(err.message);
+}
+
+/** True when a 400/422 happened because the request is too big for this model. */
+function isTooLarge(err: ProviderError): boolean {
+  if (!isRequestRefusal(err)) return false;
+  if (TOO_LARGE_CODES.has(errorField(err, 'code') ?? '') || TOO_LARGE_CODES.has(errorField(err, 'type') ?? '')) return true;
+  return CONTEXT_WORDS.test(err.message) || (OUTPUT_CAP_PARAM.test(err.message) && OUTPUT_CAP_LIMIT.test(err.message));
 }
 
 /**
@@ -259,14 +300,22 @@ function isToolsRejected(err: ProviderError, toolsSent: boolean): boolean {
 function classifyFailure(err: unknown, context?: { tools?: unknown[] }): Attempt | undefined {
   const failure = asProviderError(err);
   if (!failure) return undefined;
-  const toolsRejected = isToolsRejected(failure, (context?.tools?.length ?? 0) > 0);
+  const toolsSent = (context?.tools?.length ?? 0) > 0;
+  const refusal: Refusal | undefined = isToolsRejected(failure, toolsSent)
+    ? 'tools_unsupported'
+    : isTooLarge(failure)
+      ? 'too_large'
+      : isAboutTools(failure, toolsSent)
+        ? 'tools_unknown'
+        : undefined;
   // Timeout / network / protocol failures never produced a response to judge
   // the request by — the next provider may simply answer.
-  const rotates = toolsRejected
-    || failure.status === undefined
-    || failure.status >= 500
-    || ROTATE_STATUSES.has(failure.status);
-  return { failure, rotates, toolsRejected };
+  const rotates = refusal !== 'tools_unknown'
+    && (refusal !== undefined
+      || failure.status === undefined
+      || failure.status >= 500
+      || ROTATE_STATUSES.has(failure.status));
+  return { failure, refusal, rotates };
 }
 
 /**
@@ -402,7 +451,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     } catch (err: any) {
       // No more models available
       if (failures.length > 0) {
-        sendExhausted(res, failures, `All models rate-limited. Last error: ${failures[failures.length - 1]!.failure.message}`);
+        sendExhausted(res, failures);
       } else {
         res.status(err.status ?? 503).json({
           error: { message: err.message, type: 'routing_error' },
@@ -445,7 +494,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             // A 200 that carried no chunk at all is not an answer. Counting it
             // as success handed the client an empty completion and made this
             // the conversation's sticky model — so it is a failure instead.
-            throw new ProviderError(`${route.displayName} returned an empty stream for ${route.modelId}`, { kind: 'protocol' });
+            throw new EmptyStreamError(`${route.displayName} returned an empty stream for ${route.modelId}`, { kind: 'protocol' });
           }
           res.write('data: [DONE]\n\n');
           res.end();
@@ -521,13 +570,23 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         continue;
       }
 
-      // Not retryable (a 400 that is not a tools rejection, or an error that
+      // Not retryable (a 400 that is not about the model, or an error that
       // carries no upstream status): fail fast. The upstream status travels
       // next to the message so a client can branch on the code, not the text.
+      const toolsUnknown = failed?.refusal === 'tools_unknown';
+      if (toolsUnknown) {
+        // The 400 is about the tools but says nothing the Router recognises
+        // as "this model cannot take tools". Rotating would sideline every
+        // model over a request none of them would accept (a tool schema they
+        // all reject, say) — so say what was seen instead; if it turns out to
+        // be a rejection, its phrasing belongs in REJECTION_WORDS.
+        console.warn(`[Proxy] tools_check_unknown from ${route.displayName}: ${err.message}`);
+      }
       res.status(502).json({
         error: {
           message: `Provider error (${route.displayName}): ${err.message}`,
           type: 'provider_error',
+          ...(toolsUnknown ? { code: 'tools_check_unknown' } : {}),
           ...upstreamStatus(failed?.failure),
         },
       });
@@ -535,29 +594,68 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     }
   }
 
-  const last = failures[failures.length - 1];
-  sendExhausted(res, failures, `All models rate-limited after ${MAX_RETRIES} attempts. Last: ${last?.failure.message}`);
+  sendExhausted(res, failures);
 });
 
+/** What a client is told once every model that could be tried has failed. */
+interface Exhausted {
+  status: number;
+  type: string;
+  code: string;
+  /** What happened, for the message. */
+  summary: string;
+}
+
 /**
- * Every model that could be tried refused this request's tools: that is a
- * property of the request, not a rate limit, so the client gets a code it can
- * act on (retry without tools) instead of a misleading 429.
+ * Every model that could be tried failed. The answer describes the LAST
+ * failure — that is where the chain ended, and an earlier one may have been
+ * something else — with two exceptions: "no model supports tools" / "no
+ * model fits this request" are conclusions about the request itself and take
+ * every model's agreement.
  */
-function sendExhausted(res: Response, failures: Attempt[], rateLimitMessage: string): void {
-  if (failures.length > 0 && failures.every(f => f.toolsRejected)) {
-    const last = failures[failures.length - 1]!.failure;
-    res.status(400).json({
-      error: {
-        message: `No enabled model supports tool calling (tried ${failures.length}). Last error: ${last.message}`,
-        type: 'invalid_request_error',
-        code: 'tools_unsupported',
-        upstream_status: last.status ?? 400,
-      },
-    });
-    return;
+function exhaustedOutcome(failures: Attempt[]): Exhausted {
+  const last = failures[failures.length - 1]!.failure;
+  if (failures.every(f => f.refusal === 'tools_unsupported')) {
+    return { status: 400, type: 'invalid_request_error', code: 'tools_unsupported', summary: `No enabled model supports tool calling (${failures.length} tried)` };
   }
-  res.status(429).json({ error: { message: rateLimitMessage, type: 'rate_limit_error' } });
+  if (failures.every(f => f.refusal === 'too_large')) {
+    return { status: 413, type: 'request_too_large', code: 'context_length_exceeded', summary: `No enabled model can fit this request (${failures.length} tried)` };
+  }
+  const head = `No model could serve this request (${failures.length} tried); the last one`;
+  if (last instanceof EmptyStreamError) return { status: 502, type: 'empty_stream', code: 'empty_stream', summary: `${head} returned an empty stream` };
+  if (last.kind === 'protocol') return { status: 502, type: 'upstream_error', code: 'malformed_response', summary: `${head} answered with a body that could not be read` };
+  if (last.kind === 'network') return { status: 503, type: 'upstream_unreachable', code: 'upstream_unreachable', summary: `${head} could not be reached` };
+  if (last.kind === 'timeout' || last.status === 408) return { status: 504, type: 'upstream_timeout', code: 'upstream_timeout', summary: `${head} timed out` };
+  switch (last.status) {
+    case 401:
+    case 403: return { status: 502, type: 'upstream_auth_error', code: 'upstream_auth_error', summary: `${head} rejected its API key` };
+    case 402: return { status: 502, type: 'upstream_payment_required', code: 'upstream_payment_required', summary: `${head} asked for payment` };
+    case 404: return { status: 404, type: 'model_not_found', code: 'model_not_found', summary: `${head} is gone upstream` };
+    case 413: return { status: 413, type: 'request_too_large', code: 'request_too_large', summary: `${head} refused the request size` };
+    case 429: return { status: 429, type: 'rate_limit_error', code: 'rate_limit_exceeded', summary: `${head} is rate-limited` };
+  }
+  if (last.status !== undefined && last.status >= 500) {
+    return { status: 502, type: 'upstream_error', code: 'upstream_error', summary: `${head} failed with a server error` };
+  }
+  return { status: 502, type: 'provider_error', code: 'provider_error', summary: `${head} refused the request` };
+}
+
+/**
+ * Tell the client what actually happened when the chain ran out of models:
+ * the status and type follow the failure, and `upstream_status` is always
+ * there (null when no upstream response was ever received).
+ */
+function sendExhausted(res: Response, failures: Attempt[]): void {
+  const last = failures[failures.length - 1]!.failure;
+  const outcome = exhaustedOutcome(failures);
+  res.status(outcome.status).json({
+    error: {
+      message: `${outcome.summary}. Last error: ${last.message}`,
+      type: outcome.type,
+      code: outcome.code,
+      upstream_status: last.status ?? null,
+    },
+  });
 }
 
 /**
