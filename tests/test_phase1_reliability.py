@@ -31,10 +31,16 @@ class FakeWS:
 
 
 def _registered(device_id, heartbeat_age_s=None):
+    """A fully capable, online agent (every message type the Backend can send)."""
+    from jarvis.devices import protocol
     from jarvis.devices.agent_registry import AgentRegistry
     reg = AgentRegistry()
     ws = FakeWS()
-    agent = reg.register_agent(device_id=device_id, hostname="H", platform="Windows", websocket=ws)
+    agent = asyncio.run(reg.register_agent(
+        device_id=device_id, hostname="H", platform="Windows", websocket=ws,
+        protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+        capabilities=protocol.REQUEST_TYPES,
+    ))
     if heartbeat_age_s is not None:
         agent.last_heartbeat = (
             datetime.now(timezone.utc) - timedelta(seconds=heartbeat_age_s)
@@ -85,8 +91,13 @@ class TestPingAgent:
         assert agent.status == "offline"
 
     def test_ping_all_counts_only_successes(self):
+        from jarvis.devices import protocol
         reg, agent_ok, _ = _registered("OKAY01")
-        reg.register_agent(device_id="BAD001", hostname="H2", platform="Linux", websocket=FakeWS(fail=True))
+        asyncio.run(reg.register_agent(
+            device_id="BAD001", hostname="H2", platform="Linux", websocket=FakeWS(fail=True),
+            protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+            capabilities=protocol.REQUEST_TYPES,
+        ))
         sent = asyncio.run(reg.ping_all())
         assert sent == 1
         assert agent_ok.status == "online"

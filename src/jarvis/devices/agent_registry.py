@@ -3,17 +3,23 @@ Agent Registration and Connection Management.
 
 When remote agents connect via WebSocket, they register themselves.
 Phone can then communicate with these agents.
+
+Every dispatch to an agent is gated on what it declared at `register` (its
+capabilities — see `jarvis.devices.protocol`), and every failure comes back
+as a value: `success: False`, a machine-readable `error_type` and a
+human-readable `error`.
 """
 
 import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, Optional, Any
+from typing import Dict, Iterable, Optional, Any
 from dataclasses import dataclass, field
 
 from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
+from jarvis.devices import protocol
 
 logger = get_logger("jarvis.devices.agent_registry")
 
@@ -33,6 +39,11 @@ def is_agent_unavailable(response: Any) -> bool:
     return bool(isinstance(response, dict) and response.get("_offline"))
 
 
+def _failure(error_type: str, error: str, **extra: Any) -> dict:
+    """A typed error value — the only shape the registry fails in."""
+    return {"success": False, "error_type": error_type, "error": error, **extra}
+
+
 @dataclass
 class RegisteredAgent:
     """A registered remote agent (laptop/desktop)."""
@@ -46,10 +57,19 @@ class RegisteredAgent:
     metadata: Dict = field(default_factory=dict)
     session_token: str = ""
     hmac_secret: str = ""
+    # Negotiated at `register`. `capabilities` is the set of message types
+    # this agent declared — the Backend sends it nothing else.
+    protocol_version: int = protocol.PROTOCOL_VERSION
+    agent_version: str = "unknown"
+    capabilities: frozenset[str] = field(default_factory=frozenset)
     # Store pending command responses
     pending_responses: Dict[str, asyncio.Future] = field(default_factory=dict)
     # Store pending stream queues for execute_stream
     pending_streams: Dict[str, asyncio.Queue] = field(default_factory=dict)
+
+    def supports(self, message_type: object) -> bool:
+        """True when the agent declared `message_type` at registration."""
+        return message_type in self.capabilities
 
     def to_dict(self) -> dict:
         return {
@@ -60,6 +80,9 @@ class RegisteredAgent:
             "registered_at": self.registered_at,
             "last_heartbeat": self.last_heartbeat,
             "metadata": self.metadata,
+            "protocol_version": self.protocol_version,
+            "agent_version": self.agent_version,
+            "capabilities": sorted(self.capabilities),
         }
 
 
@@ -69,12 +92,16 @@ class AgentRegistry:
     def __init__(self):
         self.agents: Dict[str, RegisteredAgent] = {}
 
-    def register_agent(
+    async def register_agent(
         self,
         device_id: str,
         hostname: str,
         platform: str,
-        websocket
+        websocket,
+        *,
+        protocol_version: int,
+        agent_version: str,
+        capabilities: Iterable[str],
     ) -> RegisteredAgent:
         did = normalize_agent_device_id(device_id)
 
@@ -102,6 +129,9 @@ class AgentRegistry:
             status="online",
             session_token=token,
             hmac_secret=hmac_secret,
+            protocol_version=protocol_version,
+            agent_version=agent_version,
+            capabilities=frozenset(capabilities),
         )
         self.agents[did] = agent
         logger.info(f"Agent registered: {hostname} ({did}) on {platform}")
@@ -134,11 +164,38 @@ class AgentRegistry:
             return True
         return False
 
+    @staticmethod
+    def _refusal(agent: RegisteredAgent, message_type: Any) -> Optional[dict]:
+        """Why the Backend will not send `message_type` to this agent, or None.
+
+        The capability gate. Refusing here turns "the laptop ignores a
+        message it never learned" from a full wait timeout into an immediate
+        typed error.
+        """
+        if message_type is None:
+            return _failure(
+                protocol.INVALID_REQUEST, "payload must include a 'type'"
+            )
+        if not agent.supports(message_type):
+            declared = ", ".join(sorted(agent.capabilities)) or "nothing"
+            return _failure(
+                protocol.UNSUPPORTED_CAPABILITY,
+                f"Agent {agent.device_id} does not handle '{message_type}' "
+                f"(agent {agent.agent_version}, protocol {agent.protocol_version}; "
+                f"declared: {declared})",
+                message_type=message_type,
+            )
+        return None
+
     async def ping_agent(self, device_id: str) -> bool:
         """Application-level liveness ping; the agent's pong refreshes the
         heartbeat. A failed socket send marks the agent offline immediately."""
         agent = self.get_agent(device_id)
         if not agent:
+            return False
+        refusal = self._refusal(agent, "ping")
+        if refusal:
+            logger.warning("%s", refusal["error"])
             return False
         try:
             await agent.websocket.send_text(json.dumps({
@@ -215,10 +272,17 @@ class AgentRegistry:
         """
         agent = self.get_agent(device_id)
         if not agent:
-            return {"success": False, "error": f"Agent {device_id} not found", "_offline": True}
+            return _failure("agent_not_found", f"Agent {device_id} not found", _offline=True)
 
         if agent.status != "online":
-            return {"success": False, "error": f"Agent is {agent.status}", "_offline": True}
+            return _failure("agent_offline", f"Agent is {agent.status}", _offline=True)
+
+        # Capability gate: never put a message on the wire the agent did not
+        # declare. Checked after the offline checks so an offline laptop is
+        # still reported as offline.
+        refusal = self._refusal(agent, payload.get("type"))
+        if refusal:
+            return refusal
 
         msg_type = payload.get("type")
         if wait_timeout is None:
@@ -249,10 +313,10 @@ class AgentRegistry:
                     try:
                         response = json.loads(response)
                     except json.JSONDecodeError:
-                        return {"success": False, "error": f"Invalid JSON response: {response}"}
+                        return _failure("invalid_response", f"Invalid JSON response: {response}")
 
                 if not isinstance(response, dict):
-                    return {"success": False, "error": f"Invalid response type: {type(response)}"}
+                    return _failure("invalid_response", f"Invalid response type: {type(response)}")
 
                 if "success" not in response:
                     response["success"] = response.get("type") != "error"
@@ -260,15 +324,15 @@ class AgentRegistry:
                 return response
             except asyncio.TimeoutError:
                 agent.pending_responses.pop(req_id, None)
-                return {"success": False, "error": f"Agent request timeout after {wait_timeout}s"}
+                return _failure("agent_timeout", f"Agent request timeout after {wait_timeout}s")
             except asyncio.CancelledError:
-                return {"success": False, "error": "Request cancelled"}
+                return _failure("request_cancelled", "Request cancelled")
 
         except Exception as e:
             logger.error("Error sending message to agent: %s", e)
             import traceback
             logger.error(traceback.format_exc())
-            return {"success": False, "error": str(e)}
+            return _failure("send_failed", str(e))
 
     async def send_command_to_agent(
         self,
@@ -278,20 +342,8 @@ class AgentRegistry:
     ) -> dict:
         """Send a shell command to an agent and wait for response."""
         logger.info(f"AUDIT LOG | Target: {device_id} | Command: {command}")
-        response = await self.send_agent_request(
-            device_id,
-            {"type": "execute", "command": command, "timeout": timeout},
-            wait_timeout=timeout + 10,
-        )
-
-        if response.get("_offline"):
-            return {
-                "success": False,
-                "error": response.get("error", "Agent unavailable"),
-                "stdout": "",
-                "stderr": "",
-                "exit_code": -1,
-            }
+        payload = {"type": "execute", "command": command, "timeout": timeout}
+        response = await self.send_agent_request(device_id, payload, wait_timeout=timeout + 10)
 
         if not isinstance(response, dict):
             return {
@@ -300,6 +352,21 @@ class AgentRegistry:
                 "stdout": "",
                 "stderr": "",
                 "exit_code": -1,
+            }
+
+        if not response.get("success") and "exit_code" not in response:
+            # Refused on this side (offline, undeclared type, superseded) or
+            # an agent `error` frame: no process ran, so there is no output.
+            # Keep the execute result shape callers expect, typed error and all.
+            unavailable = {"_offline": True} if response.get("_offline") else {}
+            return {
+                "success": False,
+                "error_type": response.get("error_type"),
+                "error": response.get("error", "Agent unavailable"),
+                "stdout": "",
+                "stderr": "",
+                "exit_code": -1,
+                **unavailable,
             }
 
         if "success" not in response:
@@ -341,11 +408,19 @@ class AgentRegistry:
         did = normalize_agent_device_id(device_id)
         agent = self.get_agent(did)
         if not agent:
-            yield {"type": "end", "success": False, "error": "Agent not found", "exit_code": -1, "stderr": ""}
+            yield {"type": "end", "success": False, "error_type": "agent_not_found",
+                   "error": "Agent not found", "exit_code": -1, "stderr": ""}
             return
 
         if agent.status != "online":
-            yield {"type": "end", "success": False, "error": f"Agent is {agent.status}", "exit_code": -1, "stderr": ""}
+            yield {"type": "end", "success": False, "error_type": "agent_offline",
+                   "error": f"Agent is {agent.status}", "exit_code": -1, "stderr": ""}
+            return
+
+        refusal = self._refusal(agent, "execute_stream")
+        if refusal:
+            yield {"type": "end", "success": False, "error_type": refusal["error_type"],
+                   "error": refusal["error"], "exit_code": -1, "stderr": ""}
             return
 
         req_id = str(uuid.uuid4())[:12]
