@@ -526,3 +526,29 @@ class TestPhoneSessions:
         restarted = PhoneSessionRepository(Database(tmp_path / "jarvis.db"))
 
         assert restarted.lookup(hash_token("t")).id == created.id
+
+
+class TestStartup:
+    def test_starting_the_app_migrates_the_store(self, data_dir, monkeypatch):
+        """Migrations — and the one-time legacy import — run when the server
+        starts, so a broken one fails the deploy instead of the first laptop
+        that happens to connect."""
+        # Startup also persists the LLM provider under ~/.jarvis; keep that
+        # write off the machine running the tests.
+        monkeypatch.setattr(
+            "jarvis.runtime_llm._CONFIG_PATH", data_dir / "runtime" / "llm_runtime.json"
+        )
+        legacy = data_dir / "device_credentials.json"
+        legacy.write_text(
+            json.dumps({"ABC123": _legacy_entry("carried-over", "OLD-LAPTOP", "a", "b")}),
+            encoding="utf-8",
+        )
+
+        from fastapi.testclient import TestClient
+        from jarvis.main import app
+        with TestClient(app):
+            pass
+
+        assert (data_dir / "jarvis.db").is_file()
+        from jarvis.devices import device_credentials as dc
+        assert dc.verify("ABC123", "carried-over")
