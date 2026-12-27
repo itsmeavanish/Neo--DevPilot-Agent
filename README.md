@@ -13,6 +13,7 @@ setup and [DEPLOYMENT.md](DEPLOYMENT.md) for hosting and deploys.
 | ---------------- | -------------------- | ----------------------------------------------------------------------------- |
 | Python (Backend) | 3.12 baseline        | `requires-python` in `pyproject.toml`; `python:3.12-slim` in both Dockerfiles |
 | Python packages  | exact, hash-verified | `requirements.lock` (runtime), `requirements-dev.lock` (runtime + dev tools)  |
+| Build backend    | setuptools 84.2.1    | `[build-system]` in `pyproject.toml`                                          |
 | Node (Phone app) | 24.x                 | `Frontend/.nvmrc`; `engines` in `Frontend/package.json`                       |
 
 CI, the deploy gate and both Docker images install from the lock files, so every
@@ -44,7 +45,8 @@ uv pip compile pyproject.toml --extra dev --universal --generate-hashes -c requi
 
 `--universal` makes one lock serve every platform and Python 3.12+ through
 environment markers, and `--generate-hashes` lets `--require-hashes` verify
-every download.
+every download. The build backend (setuptools) is pinned separately in
+`[build-system]`; bump it deliberately, like the locks.
 
 ## Quick Start
 
