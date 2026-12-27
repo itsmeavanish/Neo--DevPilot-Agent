@@ -13,6 +13,7 @@ from typing import Iterator
 
 from jarvis.core.logging import get_logger
 from jarvis.storage.migrations import MIGRATIONS, Migration, run_migrations
+from jarvis.storage.transactions import write_transaction
 
 logger = get_logger("jarvis.storage.database")
 
@@ -41,7 +42,8 @@ class Database:
 
     @property
     def data_dir(self) -> Path:
-        """The directory holding the database file."""
+        """The directory holding the database file — the data dir
+        (`JARVIS_DATA_DIR`) for the default handle."""
         return self.path.parent
 
     def migrate(self) -> list[Migration]:
@@ -71,28 +73,22 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """
-        A write transaction on a fresh connection: committed on normal exit,
-        rolled back if the body raises.
-
-        IMMEDIATE takes the write lock before the first read, so a
-        read-then-write body never races another writer on the same rows.
-        """
+        """A write transaction on a fresh connection: committed on normal exit,
+        rolled back if the body raises (see `write_transaction`)."""
         with self.connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with write_transaction(conn):
                 yield conn
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
 
     def _open(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
         conn.row_factory = sqlite3.Row
         return conn
+
+
+_handle: Database | None = None
+_handle_path: Path | None = None
+_handle_lock = threading.Lock()
 
 
 def default_database_path() -> Path:
@@ -117,8 +113,3 @@ def default_database() -> Database:
             _handle = Database(path)
             _handle_path = path
         return _handle
-
-
-_handle: Database | None = None
-_handle_path: Path | None = None
-_handle_lock = threading.Lock()

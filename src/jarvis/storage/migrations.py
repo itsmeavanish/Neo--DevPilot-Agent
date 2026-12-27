@@ -32,6 +32,7 @@ from typing import Callable
 
 from jarvis.core.logging import get_logger
 from jarvis.storage.columns import encode_timestamp, utcnow
+from jarvis.storage.transactions import write_transaction
 
 logger = get_logger("jarvis.storage.migrations")
 
@@ -76,7 +77,7 @@ def _import_legacy_device_credentials(conn: sqlite3.Connection, data_dir: Path) 
     Because it runs inside migration 1, it happens exactly once per database:
     the recorded migration is what stops a second start from reading the file
     again. An unreadable file fails the migration rather than importing "no
-    devices", which would silently re-open enrolment for every laptop.
+    devices", which would silently re-open enrollment for every laptop.
     """
     legacy = data_dir / LEGACY_DEVICE_CREDENTIALS_FILE
     if not legacy.is_file():
@@ -96,7 +97,7 @@ def _parse_legacy_store(legacy: Path) -> list[tuple[str, str, str, str, str]]:
     """The legacy JSON as table rows: (device_id, token_hash, hostname, first_seen, last_seen).
 
     Only `token_hash` is required — without it an entry can never verify.
-    Metadata that is missing gets the same defaults a fresh enrolment would.
+    Metadata that is missing gets the same defaults a fresh enrollment would.
     """
     try:
         raw = json.loads(legacy.read_text(encoding="utf-8"))
@@ -205,7 +206,7 @@ def run_migrations(
         if not _apply(conn, migration, data_dir):
             continue
         if migration.after_commit is not None:
-            _after_commit(migration, data_dir)
+            _after_commit(migration.after_commit, migration, data_dir)
         ran.append(migration)
         logger.info("Applied migration %d (%s)", migration.version, migration.name)
     return ran
@@ -251,34 +252,29 @@ def _apply(conn: sqlite3.Connection, migration: Migration, data_dir: Path) -> bo
     Run one migration in its own transaction. Returns False if, by the time the
     write lock was ours, another runner had already committed it.
     """
-    # IMMEDIATE takes the write lock up front, so two processes starting on the
-    # same fresh file queue behind each other instead of failing mid-transaction.
-    conn.execute("BEGIN IMMEDIATE")
     try:
-        if migration.version in _applied_versions(conn):
-            conn.execute("ROLLBACK")
-            return False
-        for statement in migration.statements:
-            conn.execute(statement)
-        if migration.data is not None:
-            migration.data(conn, data_dir)
-        conn.execute(
-            f"INSERT INTO {HISTORY_TABLE} (version, name, applied_at) VALUES (?, ?, ?)",
-            (migration.version, migration.name, encode_timestamp(utcnow())),
-        )
-        conn.execute("COMMIT")
+        with write_transaction(conn):
+            if migration.version in _applied_versions(conn):
+                conn.execute("ROLLBACK")  # nothing to write; release the lock
+                return False
+            for statement in migration.statements:
+                conn.execute(statement)
+            if migration.data is not None:
+                migration.data(conn, data_dir)
+            conn.execute(
+                f"INSERT INTO {HISTORY_TABLE} (version, name, applied_at) VALUES (?, ?, ?)",
+                (migration.version, migration.name, encode_timestamp(utcnow())),
+            )
     except BaseException as e:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
         raise MigrationError(
             f"Migration {migration.version} ({migration.name}) failed and was rolled back: {e}"
         ) from e
     return True
 
 
-def _after_commit(migration: Migration, data_dir: Path) -> None:
+def _after_commit(step: Callable[[Path], None], migration: Migration, data_dir: Path) -> None:
     try:
-        migration.after_commit(data_dir)  # type: ignore[misc]  # caller checked
+        step(data_dir)
     except Exception:
         logger.warning(
             "Post-commit step of migration %d (%s) failed; the migration itself "

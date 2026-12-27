@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 
-__all__ = ["hash_token", "utcnow", "encode_timestamp", "decode_timestamp"]
+__all__ = ["as_utc", "hash_token", "utcnow", "encode_timestamp", "decode_timestamp"]
 
 
 def hash_token(token: str) -> str:
@@ -29,6 +29,13 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def as_utc(value: datetime) -> datetime:
+    """`value` as a timezone-aware UTC datetime. A naive value is taken as UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def encode_timestamp(value: datetime) -> str:
     """
     ISO-8601 text in UTC, always the same width:
@@ -36,13 +43,11 @@ def encode_timestamp(value: datetime) -> str:
 
     Fixed width is a contract, not a nicety: with every stamp the same length
     and in UTC, plain text comparison in SQL (``expires_at > ?``) is time
-    comparison. A naive datetime is taken as UTC.
+    comparison.
     """
-    utc = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-    return utc.replace(tzinfo=None).isoformat(timespec="microseconds") + "+00:00"
+    return as_utc(value).replace(tzinfo=None).isoformat(timespec="microseconds") + "+00:00"
 
 
 def decode_timestamp(text: str) -> datetime:
     """Inverse of `encode_timestamp`. Always returns a timezone-aware UTC datetime."""
-    value = datetime.fromisoformat(text)
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return as_utc(datetime.fromisoformat(text))

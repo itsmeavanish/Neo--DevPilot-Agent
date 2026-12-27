@@ -37,8 +37,13 @@ class DeviceCredentialRepository:
         return row is not None
 
     def verify(self, device_id: str, token: str) -> bool:
-        """Constant-time-ish check of a presented device token."""
-        if not token:
+        """
+        Constant-time-ish check of a presented device token.
+
+        The token arrives in a registration message from the network, so
+        anything that is not a non-empty string is simply not a match.
+        """
+        if not isinstance(token, str) or not token:
             return False
         presented = hash_token(token)
         with self._db.connection() as conn:

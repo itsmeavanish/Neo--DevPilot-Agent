@@ -8,14 +8,13 @@ observe the store through its public API; where the assertion is about the file
 itself ("tokens are never stored in plaintext") they read the raw bytes.
 """
 
+import hashlib
+import json
+import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
-
-import hashlib
-import json
-import sqlite3
 
 import pytest
 
@@ -258,7 +257,17 @@ class TestDeviceCredentialStore:
         assert device["hostname"] == "NEW-NAME"
         assert device["last_seen"] >= enrolled_at
 
-    def test_touching_an_unknown_device_does_not_enrol_it(self, tmp_path):
+    def test_verify_refuses_anything_that_is_not_a_non_empty_string(self, tmp_path):
+        """The token arrives in a registration message from the network. A
+        number or an object is not a match — not a crash in the handler."""
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        store.enroll("d4e5f6", "LAPTOP")
+
+        assert not store.verify("D4E5F6", None)
+        assert not store.verify("D4E5F6", 12345)
+        assert not store.verify("D4E5F6", {"device_token": "x"})
+
+    def test_touching_an_unknown_device_does_not_enroll_it(self, tmp_path):
         store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
 
         store.touch("b2c3d4", "GHOST")
@@ -279,7 +288,7 @@ class TestDeviceCredentialStore:
     def test_enrolling_a_known_device_keeps_first_seen_and_replaces_the_token(
         self, tmp_path
     ):
-        """Characterisation of the semantics carried over from the JSON store
+        """Characterization of the semantics carried over from the JSON store
         (#20 keeps them; the pairing handshake reworks enrolment separately)."""
         store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
         first = store.enroll("c3d4e5", "LAPTOP")
@@ -406,7 +415,7 @@ TEN_MINUTES = timedelta(minutes=10)
 
 class TestPhoneSessions:
     """The repository behind Phone sessions (pairing handshake #27, route
-    authorisation #28). Built here; wired there."""
+    authorization #28). Built here; wired there."""
 
     @pytest.fixture()
     def sessions(self, tmp_path) -> PhoneSessionRepository:
@@ -545,6 +554,7 @@ class TestStartup:
         )
 
         from fastapi.testclient import TestClient
+
         from jarvis.main import app
         with TestClient(app):
             pass

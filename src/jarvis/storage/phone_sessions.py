@@ -4,7 +4,7 @@ Phone-session repository.
 A Phone session is the revocable per-phone credential bound to exactly one
 Device, issued after a successful pairing. This module stores and checks the
 sessions; the pairing handshake that issues them (#27) and the route
-authorisation that consumes them (#28) are built on top of it.
+authorization that consumes them (#28) are built on top of it.
 
 The session token is stored as its SHA-256 hash only. The repository speaks
 in hashes — `create` takes one, `lookup` takes one — so the plaintext never
@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from jarvis.storage.columns import decode_timestamp, encode_timestamp, utcnow
+from jarvis.storage.columns import as_utc, decode_timestamp, encode_timestamp, utcnow
 from jarvis.storage.database import Database
 
 __all__ = ["PhoneSession", "PhoneSessionRepository"]
@@ -39,6 +39,11 @@ class PhoneSession:
     expires_at: datetime
     last_seen_at: datetime
     revoked_at: datetime | None = None
+
+
+def _stamp(now: datetime | None) -> str:
+    """`now` (the clock by default) in column form."""
+    return encode_timestamp(now or utcnow())
 
 
 class PhoneSessionRepository:
@@ -64,7 +69,7 @@ class PhoneSessionRepository:
             raise ValueError("token_hash is required — pass hash_token(token)")
         if ttl <= timedelta(0):
             raise ValueError(f"ttl must be positive, got {ttl!r}")
-        created_at = now or utcnow()
+        created_at = as_utc(now) if now is not None else utcnow()
         session = PhoneSession(
             id=uuid.uuid4().hex,
             device_id=device_id.upper(),
@@ -100,11 +105,10 @@ class PhoneSessionRepository:
         to callers: a revoked or expired session is never returned, so a
         caller cannot forget to check.
         """
-        now_text = encode_timestamp(now or utcnow())
         with self._db.connection() as conn:
             row = conn.execute(
                 _SELECT + "WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
-                (token_hash, now_text),
+                (token_hash, _stamp(now)),
             ).fetchone()
         return _session(row) if row else None
 
@@ -123,7 +127,7 @@ class PhoneSessionRepository:
         with self._db.transaction() as conn:
             changed = conn.execute(
                 "UPDATE phone_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-                (encode_timestamp(now or utcnow()), session_id),
+                (_stamp(now), session_id),
             ).rowcount
         return changed == 1
 
@@ -135,11 +139,7 @@ class PhoneSessionRepository:
                 UPDATE phone_sessions SET last_seen_at = ?
                  WHERE id = ? AND revoked_at IS NULL AND expires_at > ?
                 """,
-                (
-                    encode_timestamp(now or utcnow()),
-                    session_id,
-                    encode_timestamp(now or utcnow()),
-                ),
+                (_stamp(now), session_id, _stamp(now)),
             ).rowcount
         return changed == 1
 
@@ -153,7 +153,7 @@ class PhoneSessionRepository:
         with self._db.transaction() as conn:
             deleted = conn.execute(
                 "DELETE FROM phone_sessions WHERE expires_at <= ?",
-                (encode_timestamp(now or utcnow()),),
+                (_stamp(now),),
             ).rowcount
         return deleted
 
