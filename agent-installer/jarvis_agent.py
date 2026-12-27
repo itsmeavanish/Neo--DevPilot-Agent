@@ -146,11 +146,13 @@ def _decode_output(b: bytes) -> str:
 # ── URL sanitising for the console ──────────────────────────────────────────
 # The agent's own WebSocket URL carries the server API key (?api_key=…), so a
 # URL is only ever printed through _redact_urls. Mirrors
-# jarvis.security.redact.redact_url — this file cannot import from src/.
-_URL = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>\\]+")
+# jarvis.security.redact.redact_url — this file cannot import from src/ — and
+# tests/test_phase1_reliability.py runs one URL set through both: keep the
+# pattern and the suffix list identical on both sides.
+_URL = re.compile(r"(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>\\]+")
 _CREDENTIAL_PARAM_SUFFIXES = (
     "key", "token", "secret", "password", "passwd",
-    "signature", "credential", "authorization", "sig", "auth",
+    "signature", "credential", "authorization", "sig", "auth", "phone_id",
 )
 
 

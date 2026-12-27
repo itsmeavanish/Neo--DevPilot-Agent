@@ -377,6 +377,44 @@ class TestAgentNeverLogsItsKey:
         assert out.strip().endswith("GET https://api.test/v1?timeout=60&token=[REDACTED]&page=2 done")
 
 
+class TestAgentUrlSanitizerParity:
+    """The Laptop Agent cannot import from src/, so it carries its own copy of
+    the server's URL rule (`jarvis.security.redact.redact_url`). The two
+    drifted once — a header name was masked on one side only — so one URL set
+    goes through both here, and the outputs must be identical."""
+
+    URLS = [
+        "wss://neo-api.example/api/v1/ws/agents/E69B43?api_key=test-secret-key-123",
+        "https://router.example/v1/models?key=freellmapi-FAKE0000&model=auto",
+        "https://alice:hunter2hunter2@host/repo.git",
+        "https://alice@host/repo.git",
+        "https://host/cb?x-sig=AbCdEf12&x-auth=AbCdEf12&phone_id=3f2b8c1e-9d4&page=2",
+        "postgres://user:hunter2hunter2@db:5432/app?sslmode=require",
+        "https://api.test/v1?timeout=60&token=AbCdEf1234567890&page=2",
+        "https://api.test/v1/model?ordering=-created_at&max_tokens=8000",
+    ]
+
+    @pytest.mark.parametrize("url", URLS)
+    def test_both_sides_agree(self, tmp_path, monkeypatch, url):
+        from jarvis.security.redact import redact_url
+
+        agent = _load_agent_module(tmp_path, monkeypatch)
+
+        assert agent._redact_url(url) == redact_url(url)
+
+    def test_and_the_agreed_output_is_this(self, tmp_path, monkeypatch):
+        """Parity of two no-ops would be worthless: the rule must also mask."""
+        agent = _load_agent_module(tmp_path, monkeypatch)
+        urls = self.URLS
+
+        assert agent._redact_url(urls[4]) == (
+            "https://host/cb?x-sig=[REDACTED]&x-auth=[REDACTED]&phone_id=[REDACTED]&page=2"
+        )
+        assert agent._redact_url(urls[2]) == "https://alice:[REDACTED]@host/repo.git"
+        assert agent._redact_url(urls[3]) == "https://[REDACTED]@host/repo.git"  # no password part: a bare token
+        assert agent._redact_url(urls[7]) == urls[7]  # nothing to hide
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Durable chat DB under data_dir
 # ─────────────────────────────────────────────────────────────────────────────
