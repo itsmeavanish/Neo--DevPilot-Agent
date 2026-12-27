@@ -264,11 +264,10 @@ class JarvisAgent:
         self.hmac_secret = None
         self.capabilities = []
         self.device_token = get_device_token()
-        # Set by connect() when the server refuses registration. `denial_reason`
-        # is why; `needs_upgrade` means no retry can ever succeed.
-        self.registration_denied = False
-        self.denial_reason = None
-        self.needs_upgrade = False
+        # Set by connect() when the server refuses registration:
+        #   "cooldown" — may be fixed server-side; retried after a long cool-down.
+        #   "upgrade"  — no retry can ever succeed; only a new agent file can register.
+        self.denied = None
         # Serializes WS sends: message handlers run as concurrent tasks, and
         # interleaved partial writes would corrupt the stream.
         self._send_lock = asyncio.Lock()
@@ -280,9 +279,7 @@ class JarvisAgent:
         print(f"[{ts}] [{level}] {msg}")
     async def connect(self):
         self.log(f"Connecting to JARVIS server at {self.ws_url} ...")
-        self.registration_denied = False
-        self.denial_reason = None
-        self.needs_upgrade = False
+        self.denied = None
         try:
             # Generous timeout: the server may be cold-starting (free-tier
             # deploys can take ~60s to answer the first request).
@@ -337,9 +334,9 @@ class JarvisAgent:
         """The server refused registration. Say why in the operator's terms
         and remember whether retrying could ever change the answer."""
         reason = data.get("reason") or "unknown"
-        self.registration_denied = True
-        self.denial_reason = reason
-        self.needs_upgrade = reason in _DENIALS_ONLY_AN_UPDATE_FIXES
+        self.denied = (
+            "upgrade" if reason in _DENIALS_ONLY_AN_UPDATE_FIXES else "cooldown"
+        )
         self.log(f"REGISTRATION DENIED ({reason}): {data.get('message', '')}", "ERROR")
         if reason == "unsupported_protocol":
             self.log(
@@ -896,6 +893,7 @@ class JarvisAgent:
                         "type": "error",
                         "request_id": request_id,
                         "success": False,
+                        "error_type": "unauthorized",
                         "error": "Unauthorized: invalid session token"
                     })
                 return
@@ -1043,7 +1041,7 @@ class JarvisAgent:
                     self.log("Connection closed by server. Reconnecting...", "WARN")
                 else:
                     failures += 1
-                    if self.needs_upgrade:
+                    if self.denied == "upgrade":
                         # No retry can change the answer: only a different
                         # agent file can register. Stop asking — see
                         # _wait_until_stopped for why that means idling, not exiting.
@@ -1055,8 +1053,7 @@ class JarvisAgent:
                         self.running = False
                         await self._wait_until_stopped()
                         break
-                    if self.registration_denied:
-                        # May be fixed server-side — long cool-down.
+                    if self.denied == "cooldown":
                         delay = 300.0
                     elif failures <= 3:
                         delay = 5.0
