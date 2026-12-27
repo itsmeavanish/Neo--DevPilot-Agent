@@ -58,7 +58,7 @@ STEP 3: Pair Your Phone
 ============================================
 
 - Windows 10/11
-- Python 3.8 or higher
+- Python 3.10 or higher (3.8 and 3.9 cannot load the agent)
 - Internet connection
 
 ============================================

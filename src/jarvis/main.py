@@ -31,6 +31,14 @@ async def lifespan(app: FastAPI):
     logger.info(f"Starting JARVIS v{__version__}")
     logger.info(f"Debug mode: {settings.debug}")
 
+    # Persistent store: apply pending migrations (and the one-time legacy
+    # import) now. Idempotent, and early — a broken migration should fail the
+    # deploy here, not the first laptop that connects.
+    from jarvis.storage import default_database
+    applied = default_database().migrate()
+    logger.info(f"Persistent store ready at {default_database().path} "
+                f"({len(applied)} migration(s) applied)")
+
     # Initialize tools
     from jarvis.tools.registry import load_builtin_tools
     load_builtin_tools()

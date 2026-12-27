@@ -165,7 +165,6 @@ class ConfigManager {
         `${this._backendUrl}/api/v1/ws/agents/${this._pairingCode}`,
         {
           headers: {
-            'ngrok-skip-browser-warning': 'true',
             ...(this._apiKey ? { 'X-API-Key': this._apiKey } : {}),
           },
         }
