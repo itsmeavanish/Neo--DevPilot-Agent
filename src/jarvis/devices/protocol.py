@@ -12,6 +12,7 @@ real handler.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 #: Protocol this Backend speaks. `register` negotiates the version; only the
 #: versions in SUPPORTED_PROTOCOL_VERSIONS are accepted, and the denial is
@@ -87,6 +88,17 @@ AGENT_REPLACED = "agent_replaced"
 AGENT_DISCONNECTED = "agent_disconnected"
 
 
+def failure(error_type: str, error: str, **extra: Any) -> dict:
+    """A typed error value — the only shape the Backend fails in."""
+    return {"success": False, "error_type": error_type, "error": error, **extra}
+
+
+def stream_end(error_type: str, error: str) -> dict:
+    """The last item of a stream that ends in a typed error: no process
+    output was produced."""
+    return {"type": "end", **failure(error_type, error), "exit_code": -1, "stderr": ""}
+
+
 def cwd_error(cwd: object) -> dict | None:
     """The typed error for a `cwd` the Backend must not put on the wire, or
     None when it may be sent (including `None` itself: no cwd asked for).
@@ -101,11 +113,10 @@ def cwd_error(cwd: object) -> dict | None:
         or not cwd.strip()
         or any(ord(ch) < 32 or ch == "\x7f" for ch in cwd)
     ):
-        return {
-            "success": False,
-            "error_type": INVALID_CWD,
-            "error": f"cwd must be a non-empty path without control characters, got {cwd!r}",
-        }
+        return failure(
+            INVALID_CWD,
+            f"cwd must be a non-empty path without control characters, got {cwd!r}",
+        )
     return None
 
 
@@ -251,6 +262,8 @@ __all__ = [
     "INVALID_CWD",
     "AGENT_REPLACED",
     "AGENT_DISCONNECTED",
+    "failure",
+    "stream_end",
     "cwd_error",
     "RegistrationAccepted",
     "RegistrationDenied",

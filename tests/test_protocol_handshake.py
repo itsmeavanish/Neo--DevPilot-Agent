@@ -366,6 +366,26 @@ class TestCwdOnTheWire:
         assert result["error_type"] == "invalid_cwd"
         assert ws.sent == []
 
+    async def test_a_typed_stream_end_from_the_laptop_keeps_its_type(self):
+        """The agent answers a bad cwd on execute_stream with one typed
+        stream_end; the relay must not strip the type on its way to the phone."""
+        reg, ws = await _registered(capabilities=("ping", "execute_stream"))
+        stream = reg.stream_command_from_agent("CAP0001", "npm test", cwd="C:/work")
+        pending = asyncio.ensure_future(anext(stream))
+        await _until_sent(ws)
+
+        reg.handle_stream_message("CAP0001", {
+            "type": "stream_end", "request_id": ws.sent[0]["request_id"],
+            "success": False, "error_type": "invalid_cwd",
+            "error": "Invalid cwd: not an existing directory: C:/work",
+            "exit_code": -1, "stderr": "",
+        })
+        item = await asyncio.wait_for(pending, timeout=5)
+
+        assert item["type"] == "end"
+        assert item["error_type"] == "invalid_cwd"
+        assert item["error"].startswith("Invalid cwd")
+
     def test_execute_endpoint_forwards_cwd_to_the_laptop(self, live_client):
         """The human terminal path: the phone's cwd reaches the agent's
         execute frame, and the reply comes back unchanged."""
@@ -761,7 +781,7 @@ class TestAgentSpeaksProtocol3:
         agent = _agent_with_replies(
             mod, monkeypatch,
             [[{"type": "registration_denied", "reason": "device-token-mismatch"}]]
-            + [[{"type": "registered", "message": "ok"}]] * 50,
+            + [[{"type": "registered", "message": "ok", "session_token": "sess"}]] * 50,
             connect_log=attempts,
         )
         delays: list = []
@@ -784,9 +804,9 @@ class TestAgentSpeaksProtocol3:
             with pytest.raises(asyncio.CancelledError):
                 await run
 
-        assert len(attempts) >= 2
         assert delays[0] == 300.0
-        assert agent.session_token is None or agent.registration_denied is False
+        # The retry went through.
+        assert agent.session_token == "sess"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
