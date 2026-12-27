@@ -17,19 +17,19 @@ from jarvis.config import get_settings
 
 
 class SigningSecretNotConfigured(RuntimeError):
-    """The server has no API key configured, so there is no secret to sign with."""
+    """The server has no Admin key configured, so there is no secret to sign with."""
 
 
 def _signing_key() -> bytes:
-    """HMAC key derived from the server's API key.
+    """HMAC key derived from the Admin key.
 
     Raises instead of falling back to a shipped constant: a default that is
     public knowledge would let anyone forge a session token (#18).
     """
-    secret = get_settings().api_key
+    secret = get_settings().api_key.strip()
     if not secret:
         raise SigningSecretNotConfigured(
-            "Session signing is not configured: set JARVIS_API_KEY on the server."
+            "No Admin key is configured: set JARVIS_API_KEY on the server."
         )
     return hashlib.sha256((secret + ":jarvis-session").encode()).digest()
 

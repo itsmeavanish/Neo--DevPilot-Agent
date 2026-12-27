@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 
-# `fresh_data_dir`, `no_api_key` and `with_api_key` live in conftest.py.
+# `fresh_data_dir`, `no_admin_key` and `with_admin_key` live in conftest.py.
 
 
 @pytest.fixture()
@@ -66,13 +66,13 @@ def _register_msg(token=None):
 
 
 class TestAgentWebSocketAuth:
-    def test_missing_api_key_rejected_when_configured(self, client, with_api_key, fresh_data_dir):
+    def test_missing_api_key_rejected_when_configured(self, client, with_admin_key, fresh_data_dir):
         with client.websocket_connect("/api/v1/ws/agents/AA11BB") as ws:
             ws.send_text(json.dumps(_register_msg()))
             with pytest.raises(Exception):
                 ws.receive_text()
 
-    def test_wrong_api_key_rejected(self, client, with_api_key, fresh_data_dir):
+    def test_wrong_api_key_rejected(self, client, with_admin_key, fresh_data_dir):
         with client.websocket_connect(
             "/api/v1/ws/agents/AA11BB?api_key=not-the-key"
         ) as ws:
@@ -80,7 +80,7 @@ class TestAgentWebSocketAuth:
             with pytest.raises(Exception):
                 ws.receive_text()
 
-    def test_correct_api_key_registers(self, client, with_api_key, fresh_data_dir):
+    def test_correct_api_key_registers(self, client, with_admin_key, fresh_data_dir):
         with client.websocket_connect(
             "/api/v1/ws/agents/AA11BB?api_key=test-secret-key-123"
         ) as ws:
@@ -91,7 +91,7 @@ class TestAgentWebSocketAuth:
 
 
 class TestAgentDeviceTokenGate:
-    def test_known_device_without_token_denied(self, client, no_api_key, fresh_data_dir):
+    def test_known_device_without_token_denied(self, client, no_admin_key, fresh_data_dir):
         from jarvis.devices import device_credentials as dc
         token = dc.enroll("CC22DD", "LAPTOP-A")
         with client.websocket_connect("/api/v1/ws/agents/CC22DD") as ws:
@@ -100,7 +100,7 @@ class TestAgentDeviceTokenGate:
             assert resp["type"] == "registration_denied"
             assert resp["reason"] == "device-token-mismatch"
 
-    def test_known_device_with_wrong_token_denied(self, client, no_api_key, fresh_data_dir):
+    def test_known_device_with_wrong_token_denied(self, client, no_admin_key, fresh_data_dir):
         from jarvis.devices import device_credentials as dc
         dc.enroll("CC22DD", "LAPTOP-A")
         with client.websocket_connect("/api/v1/ws/agents/CC22DD") as ws:
@@ -109,7 +109,7 @@ class TestAgentDeviceTokenGate:
             assert resp["type"] == "registration_denied"
 
     def test_known_device_with_right_token_registers_no_new_token(
-        self, client, no_api_key, fresh_data_dir
+        self, client, no_admin_key, fresh_data_dir
     ):
         from jarvis.devices import device_credentials as dc
         token = dc.enroll("CC22DD", "LAPTOP-A")
@@ -119,7 +119,7 @@ class TestAgentDeviceTokenGate:
             assert resp["type"] == "registered"
             assert "device_token" not in resp  # never reissued
 
-    def test_unknown_device_enrolls_and_gets_token(self, client, no_api_key, fresh_data_dir):
+    def test_unknown_device_enrolls_and_gets_token(self, client, no_admin_key, fresh_data_dir):
         from jarvis.devices import device_credentials as dc
         assert not dc.known("EE33FF")
         with client.websocket_connect("/api/v1/ws/agents/EE33FF") as ws:
@@ -128,7 +128,7 @@ class TestAgentDeviceTokenGate:
             assert resp["type"] == "registered"
             assert dc.verify("EE33FF", resp["device_token"])
 
-    def test_attacker_cannot_steal_established_session(self, client, no_api_key, fresh_data_dir):
+    def test_attacker_cannot_steal_established_session(self, client, no_admin_key, fresh_data_dir):
         """The killer scenario: legit laptop enrolled, attacker with the bare
         code tries to take over — denied."""
         from jarvis.devices import device_credentials as dc
@@ -151,7 +151,7 @@ class TestPhoneDeviceBinding:
         assert m.verify_pairing_code(code) == phone_id
         return m, phone_id, code
 
-    def test_execute_on_foreign_device_denied(self, client, no_api_key):
+    def test_execute_on_foreign_device_denied(self, client, no_admin_key):
         m, phone_id, own_code = self._verified_session()
         resp = client.post(
             f"/api/v1/pairing/devices/OTHER01/execute?phone_id={phone_id}",
@@ -159,7 +159,7 @@ class TestPhoneDeviceBinding:
         )
         assert resp.status_code == 403
 
-    def test_devices_list_only_shows_own_laptop(self, client, no_api_key):
+    def test_devices_list_only_shows_own_laptop(self, client, no_admin_key):
         from jarvis.devices.agent_registry import get_agent_registry
         m, phone_id, own_code = self._verified_session()
         # Two agents online: the phone's own + someone else's
@@ -191,7 +191,7 @@ def _route_paths(routes) -> set:
 
 
 class TestLockdown:
-    def test_rce_routes_gone(self, client, no_api_key):
+    def test_rce_routes_gone(self, client, no_admin_key):
         for path in [
             "/system/run", "/git/run",
             "/project/read", "/project/write", "/project/list",
@@ -201,7 +201,7 @@ class TestLockdown:
             resp = client.post(path, json={})
             assert resp.status_code == 404, f"{path} should not exist"
 
-    def test_docs_disabled_when_api_key_configured(self, with_api_key):
+    def test_docs_disabled_when_api_key_configured(self, with_admin_key):
         from jarvis.config import get_settings
         from jarvis.main import create_app
         app = create_app()
@@ -209,7 +209,7 @@ class TestLockdown:
         assert "/docs" not in paths
         assert "/openapi.json" not in paths
 
-    def test_docs_enabled_in_open_dev_mode(self, no_api_key):
+    def test_docs_enabled_in_open_dev_mode(self, no_admin_key):
         from jarvis.main import create_app
         app = create_app()
         paths = _route_paths(app.routes)

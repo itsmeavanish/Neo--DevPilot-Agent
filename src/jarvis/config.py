@@ -7,17 +7,18 @@ Loads settings from environment variables and .env file.
 from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, field_validator
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment."""
 
-    # API Settings
-    api_key: str = Field(default="", description="API key for authentication")
+    # Admin key: the owner's credential (sent as X-API-Key). The env var keeps
+    # its historical name JARVIS_API_KEY for deployed configs and the Laptop Agent.
+    api_key: str = Field(default="", description="Admin key — the owner's credential")
     require_api_key: bool = Field(
         default=False,
-        description="Fail closed (503) when no API key is configured",
+        description="Fail closed (503) when no Admin key is configured",
     )
     api_host: str = Field(default="0.0.0.0", description="API host")
     api_port: int = Field(default=8000, description="API port")
@@ -95,6 +96,14 @@ class Settings(BaseSettings):
         "env_file_encoding": "utf-8",
         "extra": "ignore",
     }
+
+    @field_validator("api_key", mode="after")
+    @classmethod
+    def _trim_admin_key(cls, value: str) -> str:
+        """Whitespace is never part of the Admin key. A value that is only
+        whitespace is "not configured" — not a secret that only a blank header
+        would match — and a pasted value with padding still authenticates."""
+        return value.strip()
 
 
 @lru_cache

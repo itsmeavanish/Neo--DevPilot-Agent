@@ -38,11 +38,14 @@ def event_loop():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Auth-mode fixtures (shared by the security suites)
+# Admin-key fixtures (shared by the security suites)
 #
 # Settings are pydantic BaseSettings: drive them via env vars + cache_clear().
 # Monkeypatching class attrs on the settings object does nothing.
 # ─────────────────────────────────────────────────────────────────────────────
+
+ADMIN_KEY = "test-secret-key-123"
+
 
 @pytest.fixture()
 def fresh_data_dir(tmp_path, monkeypatch):
@@ -57,8 +60,8 @@ def fresh_data_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
-def no_api_key(monkeypatch, fresh_data_dir):
-    """Server has no API key configured (open-dev mode)."""
+def no_admin_key(monkeypatch, fresh_data_dir):
+    """Server has no Admin key configured (open-dev mode)."""
     from jarvis.config import get_settings
 
     monkeypatch.delenv("JARVIS_API_KEY", raising=False)
@@ -68,11 +71,17 @@ def no_api_key(monkeypatch, fresh_data_dir):
 
 
 @pytest.fixture()
-def with_api_key(monkeypatch, fresh_data_dir):
-    """Server requires the API key `test-secret-key-123`."""
+def admin_key():
+    """The Admin key that `with_admin_key` configures on the server."""
+    return ADMIN_KEY
+
+
+@pytest.fixture()
+def with_admin_key(monkeypatch, fresh_data_dir):
+    """Server requires the Admin key (see the `admin_key` fixture)."""
     from jarvis.config import get_settings
 
-    monkeypatch.setenv("JARVIS_API_KEY", "test-secret-key-123")
+    monkeypatch.setenv("JARVIS_API_KEY", ADMIN_KEY)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
