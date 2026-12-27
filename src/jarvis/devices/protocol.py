@@ -19,12 +19,20 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from jarvis.core.constants import MAX_COMMAND_TIMEOUT, MIN_COMMAND_TIMEOUT
+
 #: Protocol this Backend speaks. `register` negotiates the version; only the
 #: versions in SUPPORTED_PROTOCOL_VERSIONS are accepted, and the denial is
 #: sent before any side effect (enrollment, socket registration) so an old
 #: agent is never locked out by a handshake that failed.
-PROTOCOL_VERSION = 3
-SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (3,)
+#:
+#: 4 — every command names its origin (#25): the agent channel carries an
+#:     allow-listed `argv` (plus optional `cwd` / `stdin`), the manual
+#:     terminal carries the user's `command` string. A protocol-3 agent would
+#:     run an argv frame as an empty shell line and report success, so it is
+#:     refused at register and told to update.
+PROTOCOL_VERSION = 4
+SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (4,)
 
 #: Where an agent refused for `unsupported_protocol` should get a newer build.
 #: The repo's releases page until the installer pipeline serves one.
@@ -43,6 +51,14 @@ MAX_CAPABILITIES = 64
 _CAPABILITY_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 #: A `cwd` is a path the laptop will have to resolve; bound it like the rest.
 _CWD_MAX_CHARS = 4096
+#: Bounds on a command's `stdin` (free text for an allow-listed program).
+_STDIN_MAX_CHARS = 256_000
+
+#: Which channel a command travels on. The Laptop Agent enforces a different
+#: policy per channel, and refuses a command that does not say.
+ORIGIN_AGENT = "agent"   # an agent path: allow-listed argv, no shell, approved cwd
+ORIGIN_HUMAN = "human"   # the phone's manual terminal: the user's own shell line
+ORIGINS: frozenset[str] = frozenset({ORIGIN_AGENT, ORIGIN_HUMAN})
 
 #: Machine-readable `reason` values on a `registration_denied` frame.
 UNSUPPORTED_PROTOCOL = "unsupported_protocol"
@@ -101,6 +117,12 @@ SEND_FAILED = "send_failed"                  # the socket would not take the fra
 UNSUPPORTED_CAPABILITY = "unsupported_capability"  # message type not declared
 INVALID_REQUEST = "invalid_request"
 INVALID_CWD = "invalid_cwd"
+REJECTED_COMMAND = "rejected_command"        # the command policy said no
+#: Raised by the Laptop Agent and forwarded to the phone unchanged: the path
+#: or cwd is outside every approved root, or the laptop user has not granted
+#: the action (`jarvis_agent.py --allow` / `--grant`).
+WORKSPACE_NOT_APPROVED = "workspace_not_approved"
+GRANT_REQUIRED = "grant_required"
 #: The connection a waiter was talking to is gone: superseded by a newer
 #: registration of the same device, or disconnected.
 AGENT_REPLACED = "agent_replaced"
@@ -116,6 +138,16 @@ def stream_end(error_type: str, error: str) -> dict:
     """The last item of a stream that ends in a typed error: no process
     output was produced."""
     return {"type": "end", **failure(error_type, error), "exit_code": -1, "stderr": ""}
+
+
+def clamp_timeout(value: object, default: int) -> int:
+    """The timeout a command actually gets: an integer within
+    [MIN_COMMAND_TIMEOUT, MAX_COMMAND_TIMEOUT]. What a request gets wrong —
+    missing, not a number, out of range — becomes the default or the nearest
+    bound, never a hang. The Laptop Agent clamps the same way before it runs."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        value = default
+    return int(max(MIN_COMMAND_TIMEOUT, min(MAX_COMMAND_TIMEOUT, value)))
 
 
 def cwd_error(cwd: object) -> dict | None:
@@ -142,6 +174,18 @@ def cwd_error(cwd: object) -> dict | None:
             INVALID_CWD,
             "cwd must be an absolute path (or start with ~, which the laptop expands): "
             "a relative one resolves against wherever the agent was started",
+        )
+    return None
+
+
+def stdin_error(stdin: object) -> dict | None:
+    """The typed error for `stdin` the Backend must not put on the wire, or
+    None when it may be sent (including `None` itself: nothing to feed)."""
+    if stdin is None:
+        return None
+    if not isinstance(stdin, str) or "\x00" in stdin or len(stdin) > _STDIN_MAX_CHARS:
+        return failure(
+            INVALID_REQUEST, f"stdin must be text of at most {_STDIN_MAX_CHARS} characters, without NUL",
         )
     return None
 
@@ -357,11 +401,19 @@ __all__ = [
     "UNSUPPORTED_CAPABILITY",
     "INVALID_REQUEST",
     "INVALID_CWD",
+    "REJECTED_COMMAND",
+    "WORKSPACE_NOT_APPROVED",
+    "GRANT_REQUIRED",
     "AGENT_REPLACED",
     "AGENT_DISCONNECTED",
+    "ORIGIN_AGENT",
+    "ORIGIN_HUMAN",
+    "ORIGINS",
     "failure",
     "stream_end",
     "cwd_error",
+    "stdin_error",
+    "clamp_timeout",
     "RegistrationAccepted",
     "RegistrationDenied",
     "RegistrationOutcome",

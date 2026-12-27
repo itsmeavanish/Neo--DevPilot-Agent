@@ -6,31 +6,40 @@ blocklist of "dangerous patterns", while the raw string was handed to a
 shell. Any `git status & whoami` sailed through.
 
 New approach: a command from the LLM is UNTRUSTED INPUT. We parse it into
-an argv, validate the parsed structure, and only ever execute either the
-argv directly (no shell) or a canonical string WE rebuilt from the parsed
-parts. Anything we cannot represent safely is rejected with a reason the
-model can act on.
+an argv, validate the parsed structure, and the laptop executes the argv
+directly — no shell. Anything we cannot represent safely is rejected with
+a reason the model can act on.
 
 Two trust levels:
 
-    assess_agent_command  LLM-generated  -> strict: argv-only, allowlist,
-                                            shell metacharacters rejected
-    assess_human_command  human-typed    -> terminal semantics kept, only
-                                            catastrophic patterns blocked
+    assess_agent_command  LLM-generated string -> strict: argv-only, allowlist,
+                                                 shell metacharacters rejected
+    assess_agent_argv     an argv a sender built itself -> the same strict rules
+    assess_human_command  human-typed            -> terminal semantics kept, only
+                                                 catastrophic patterns blocked
 
-Supported compound form (both levels): a single leading
+Supported compound form (string input): a single leading
 ``cd <dir> && cmd`` / ``cd <dir> ; cmd`` is extracted into a structured
 cwd instead of being passed through to a shell.
+
+The Laptop Agent re-applies the agent-channel rules on the laptop
+(``agent-installer/jarvis_agent.py``): it carries a copy of the allowlist,
+the denied interpreters and the metacharacter sets, and
+``tests/test_agent_enforcement.py`` keeps the two in step. This module is
+the first line of defence; the laptop is the second.
 """
 
 from __future__ import annotations
 
 import re
 import shlex
-import subprocess
 from dataclasses import dataclass, field
 
-from jarvis.core.constants import COMMAND_ALLOWLIST
+from jarvis.core.constants import (
+    COMMAND_ALLOWLIST,
+    MAX_ARGV_ELEMENTS,
+    MAX_COMMAND_CHARS,
+)
 from jarvis.core.logging import get_logger
 
 logger = get_logger("jarvis.security.command_policy")
@@ -38,9 +47,13 @@ logger = get_logger("jarvis.security.command_policy")
 __all__ = [
     "CommandDecision",
     "AgentCommand",
+    "AGENT_ALLOWED_COMMANDS",
+    "AGENT_DENIED_INTERPRETERS",
+    "LAPTOP_GRANT_GATED",
     "assess_agent_command",
+    "assess_agent_argv",
     "assess_human_command",
-    "canonicalize_for_shell",
+    "shell_metacharacters",
 ]
 
 
@@ -59,18 +72,33 @@ AGENT_ALLOWED_COMMANDS = frozenset(
 
 # Interpreters are deliberately NOT allowlisted for agent commands: a
 # shell for the model is a bypass of this entire policy.
-_AGENT_DENIED_INTERPRETERS = {
+AGENT_DENIED_INTERPRETERS = frozenset({
     "powershell", "pwsh", "powershell_ise", "cmd", "bash", "sh", "zsh",
     "fish", "csh", "ksh", "wsl", "wmic", "schtasks", "at",
-}
+})
+
+# Programs this allowlist lets through that run only after the LAPTOP user
+# grants them (`jarvis_agent.py --grant <name>`): an external coding agent,
+# and a CLI that carries the user's GitHub login. The Backend cannot see the
+# grants, so it passes them and the laptop refuses with `grant_required`.
+LAPTOP_GRANT_GATED = {"claude": "claude_code", "gh": "github_cli"}
 
 # Characters that enable injection in cmd.exe or POSIX shells. Quotes are
 # NOT in this set: they are consumed as token delimiters by the parser and
-# re-emitted only by our own canonicalizer.
+# re-emitted only by our own canonicalizer. The laptop carries the same sets.
 _METACHARS_COMMON = set("&|;<>()\n\r\x00")
 _METACHARS_WINDOWS = _METACHARS_COMMON | set("%!^")
 _METACHARS_POSIX = _METACHARS_COMMON | set("$`")
-_BACKSLASH = "\\"
+
+
+def shell_metacharacters(platform: str) -> frozenset:
+    """The shell syntax refused in agent-channel commands, for a laptop
+    running `platform` ("windows" or "posix")."""
+    return frozenset(_METACHARS_WINDOWS if _normalize_platform(platform) == "windows" else _METACHARS_POSIX)
+
+
+def _normalize_platform(platform: str) -> str:
+    return "windows" if (platform or "").startswith("win") else "posix"
 
 
 # Catastrophic patterns a human should get a typo-guard on (kept from the
@@ -117,24 +145,13 @@ class AgentCommand:
         return name
 
 
-def canonicalize_for_shell(command: AgentCommand) -> str:
-    """Rebuild a shell string from a PARSED command — the only string we
-    ever send to a remote shell. Every part came through the parser, so
-    no untrusted characters survive unquoted."""
-    if command.platform == "windows":
-        line = subprocess.list2cmdline(list(command.argv))
-        if command.cwd:
-            line = f'cd /d {subprocess.list2cmdline([command.cwd])} && {line}'
-        return line
-    line = shlex.join(list(command.argv))
-    if command.cwd:
-        line = f"cd {shlex.join([command.cwd])} && {line}"
-    return line
+def _platform_metachars(platform: str) -> set:
+    return _METACHARS_WINDOWS if _normalize_platform(platform) == "windows" else _METACHARS_POSIX
 
 
 def _screen_characters(text: str, platform: str) -> str | None:
     """Return a rejection reason if the text contains shell metacharacters."""
-    banned = _METACHARS_WINDOWS if platform == "windows" else _METACHARS_POSIX
+    banned = _platform_metachars(platform)
     for ch in banned:
         if ch in text:
             friendly = {
@@ -203,27 +220,26 @@ def _extract_cd(command: str) -> tuple[str | None, str]:
 
 
 def assess_agent_command(command: str, platform: str = "windows") -> tuple[CommandDecision, AgentCommand | None]:
-    """Strict assessment for LLM-generated commands.
+    """Strict assessment for an LLM-generated command STRING.
 
-    Returns (decision, parsed). parsed is set iff allowed; the caller
-    executes either `parsed.argv` directly or `canonicalize_for_shell(parsed)`.
+    Returns (decision, parsed). parsed is set iff allowed, and its `argv`
+    is what the laptop executes (as argv — never through a shell).
     """
     raw = (command or "").strip()
     if not raw:
         return CommandDecision(False, "low", "Empty command"), None
 
-    platform = "windows" if platform.startswith("win") else "posix"
+    platform = _normalize_platform(platform)
 
     cwd, rest = _extract_cd(raw)
     if rest.strip().lower() in ("cd", "cd ."):
         # bare cd with nothing else — nothing to execute
         return CommandDecision(False, "low", "Nothing to run after cd"), None
 
-    # The cwd is spliced into a `cd ... && cmd` prefix by the
-    # canonicalizer — it must be screened too, or `cd a&b` injects.
+    # The cwd travels as its own field — it must be screened too, or a
+    # `cd a&b` would carry shell syntax onto the wire.
     if cwd:
-        banned = _METACHARS_WINDOWS if platform == "windows" else _METACHARS_POSIX
-        hit = sorted(set(cwd) & banned)
+        hit = sorted(set(cwd) & _platform_metachars(platform))
         if hit:
             return CommandDecision(
                 False, "high",
@@ -241,17 +257,54 @@ def assess_agent_command(command: str, platform: str = "windows") -> tuple[Comma
             "Command could not be parsed into arguments (check quoting).",
         ), None
 
-    parsed = AgentCommand(argv=argv, cwd=cwd, platform=platform)
+    return assess_agent_argv(argv, platform, cwd=cwd)
+
+
+def assess_agent_argv(
+    argv: object, platform: str = "windows", *, cwd: str | None = None
+) -> tuple[CommandDecision, AgentCommand | None]:
+    """Strict assessment for an argv a sender built itself (the external
+    agent routes, the IDE quick actions) — the same rules the string form
+    ends in, so nothing reaches the agent channel without passing them:
+    a non-empty array of non-empty strings, no shell syntax anywhere, no
+    interpreter shell, an allow-listed program (or one the laptop gates).
+    """
+    platform = _normalize_platform(platform)
+    if (
+        not isinstance(argv, (list, tuple))
+        or not argv
+        or len(argv) > MAX_ARGV_ELEMENTS
+        or not all(isinstance(item, str) and item.strip() for item in argv)
+        or sum(len(item) for item in argv) > MAX_COMMAND_CHARS
+    ):
+        return CommandDecision(
+            False, "high", "argv must be a non-empty array of non-empty strings.",
+        ), None
+
+    for item in argv:
+        reason = _screen_characters(item, platform)
+        if reason:
+            return CommandDecision(False, "high", reason), None
+
+    if cwd:
+        hit = sorted(set(cwd) & _platform_metachars(platform))
+        if hit:
+            return CommandDecision(
+                False, "high",
+                f"working directory contains shell metacharacters: {' '.join(hit)}",
+            ), None
+
+    parsed = AgentCommand(argv=tuple(argv), cwd=cwd, platform=platform)
     base = parsed.base_command
 
-    if base in _AGENT_DENIED_INTERPRETERS:
+    if base in AGENT_DENIED_INTERPRETERS:
         return CommandDecision(
             False, "critical",
             f"'{base}' runs an interpreter shell and is not allowed for agent "
             "commands. Use the dedicated tools or an allowlisted program.",
         ), None
 
-    if base not in AGENT_ALLOWED_COMMANDS:
+    if base not in AGENT_ALLOWED_COMMANDS and base not in LAPTOP_GRANT_GATED:
         return CommandDecision(
             False, "high",
             f"Command '{base}' is not in the allowlist. Allowed: "

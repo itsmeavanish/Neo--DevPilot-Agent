@@ -3,18 +3,20 @@ Tests for the parse-based command policy (security/command_policy.py).
 
 The security contract under test:
   - agent commands must parse to argv; shell metacharacters are rejected
+  - an argv a sender built itself is judged by exactly the same rules
   - interpreters (powershell/bash/cmd/wmic) are never allowlisted
-  - the ONLY string sent to a remote shell is rebuilt by our canonicalizer
   - `cd X && cmd` is extracted into a structured cwd
+  - the laptop mirrors the allowlist, the interpreters and the shell syntax
   - humans keep shell semantics, minus catastrophic typo patterns
 """
 
 import pytest
+from jarvis.security import command_policy
 from jarvis.security.command_policy import (  # noqa: E402
     AgentCommand,
+    assess_agent_argv,
     assess_agent_command,
     assess_human_command,
-    canonicalize_for_shell,
 )
 
 
@@ -106,36 +108,84 @@ class TestAgentCommandAcceptance:
         assert decision_readonly.risk == "low"
 
 
-class TestCanonicalization:
-    def test_windows_canonical_quotes_spaces(self):
-        _, parsed, _ = allowed(r'code "C:\My Folder"')
-        line = canonicalize_for_shell(parsed)
-        assert line == 'code "C:\\My Folder"'
-
-    def test_windows_canonical_cd_prefix(self):
-        _, parsed, _ = allowed(r"cd C:\repo && npm test")
-        line = canonicalize_for_shell(parsed)
-        assert line == 'cd /d C:\\repo && npm test'
-
-    def test_windows_canonical_cd_quoted_when_spaces(self):
-        _, parsed, _ = allowed(r"cd C:\My Repo && npm test")
-        line = canonicalize_for_shell(parsed)
-        assert line == 'cd /d "C:\\My Repo" && npm test'
-
+class TestWorkingDirectory:
     def test_injection_via_cwd_rejected(self):
         ok, _, reason = allowed(r"cd C:\repo&whoami && npm test")
         assert not ok
         assert "metacharacter" in reason or "metacharacters" in reason
 
-    def test_posix_canonical(self):
-        _, parsed, _ = allowed("npm test -- --runInBand", platform="posix")
-        assert canonicalize_for_shell(parsed) == "npm test -- --runInBand"
+    def test_an_argv_cwd_is_screened_the_same_way(self):
+        decision, parsed = assess_agent_argv(["npm", "test"], cwd="C:\\repo&whoami")
+        assert not decision.allowed and parsed is None
+        assert "metacharacter" in decision.reason
 
-    def test_canonical_never_contains_raw_metacharacters(self):
-        # Args with spaces are re-quoted by US; no metachar survives bare.
-        _, parsed, _ = allowed('git commit -m "fix the thing"')
-        line = canonicalize_for_shell(parsed)
-        assert line == 'git commit -m "fix the thing"'
+
+class TestArgvIsJudgedLikeACommandString:
+    """A sender that builds its own argv (the external agent routes, the IDE
+    quick actions) goes through the same policy as the LLM's command string."""
+
+    def test_an_allow_listed_argv_passes_through_as_given(self):
+        decision, parsed = assess_agent_argv(["git", "status", "-sb"], "windows")
+        assert decision.allowed and parsed.argv == ("git", "status", "-sb")
+
+    def test_string_and_argv_forms_of_one_command_agree(self):
+        for command, argv in [
+            ("git status", ["git", "status"]),
+            ('code "C:\\My Folder"', ["code", "C:\\My Folder"]),
+            ("powershell -Command x", ["powershell", "-Command", "x"]),
+            ("git status & whoami", ["git", "status", "&", "whoami"]),
+            ("notarealcommand --flag", ["notarealcommand", "--flag"]),
+        ]:
+            decision_string, _ = assess_agent_command(command)
+            decision_argv, _ = assess_agent_argv(argv)
+            assert decision_string.allowed == decision_argv.allowed, command
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "x.ps1"], id="powershell"),
+            pytest.param(["cmd", "/c", "echo hi"], id="cmd"),
+            pytest.param(["bash", "-c", "ls"], id="bash"),
+            pytest.param(["C:\\Windows\\System32\\cmd.exe", "/c", "x"], id="cmd-by-path"),
+            pytest.param(["git", "status", "&", "whoami"], id="chaining"),
+            pytest.param(["git", "commit", "-m", "fix (x)"], id="parentheses"),
+            pytest.param(["npm", "test", "--define=a%b"], id="windows-expansion"),
+            pytest.param(["format", "D:"], id="format"),
+            pytest.param(["del", "/s", "/q", "C:\\"], id="del"),
+        ],
+    )
+    def test_refused(self, argv):
+        decision, parsed = assess_agent_argv(argv, "windows")
+        assert not decision.allowed and parsed is None
+        assert decision.reason
+
+    def test_posix_shell_syntax_is_judged_for_a_posix_laptop(self):
+        assert not assess_agent_argv(["echo", "$HOME"], "posix")[0].allowed
+        assert assess_agent_argv(["echo", "$HOME"], "windows")[0].allowed
+
+    @pytest.mark.parametrize(
+        "argv", [[], "git status", {"0": "git"}, ["git", 3], ["git", ""], [None], ["git"] * 500],
+        ids=["empty", "string", "object", "int", "blank", "none", "too-many"],
+    )
+    def test_an_argv_that_is_not_an_argv_is_refused(self, argv):
+        decision, parsed = assess_agent_argv(argv)
+        assert not decision.allowed and parsed is None
+
+    @pytest.mark.parametrize("program", ["gh", "claude"])
+    def test_the_external_agent_clis_pass_here_and_are_gated_on_the_laptop(self, program):
+        """The Backend lets `gh` and `claude` through its allow-list; whether
+        they run is the laptop user's grant (jarvis_agent.py --grant)."""
+        decision, parsed = assess_agent_argv([program, "--version"])
+        assert decision.allowed and parsed.argv == (program, "--version")
+        assert program in command_policy.LAPTOP_GRANT_GATED
+
+    def test_the_denied_interpreters_and_shell_syntax_are_exported_for_the_laptop_to_mirror(self):
+        assert "powershell" in command_policy.AGENT_DENIED_INTERPRETERS
+        windows = command_policy.shell_metacharacters("windows")
+        posix = command_policy.shell_metacharacters("posix")
+        assert {"%", "!", "^"} <= windows and "&" in windows
+        assert {"$", "`"} <= posix and "&" in posix
+        assert not ({"%", "!"} & posix)
 
 
 class TestHumanCommands:

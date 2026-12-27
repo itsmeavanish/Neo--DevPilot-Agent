@@ -85,8 +85,18 @@ class EventType(str, Enum):
 
 # Default timeouts (in seconds)
 DEFAULT_COMMAND_TIMEOUT = 60
+DEFAULT_STREAM_TIMEOUT = 300
 DEFAULT_LLM_TIMEOUT = 120
 DEFAULT_TOOL_TIMEOUT = 30
+# Bounds on a command's timeout, applied by the Backend before a command is
+# sent and again by the Laptop Agent before it runs: a request can neither
+# hang the laptop nor be cut off before the phone stops waiting.
+MIN_COMMAND_TIMEOUT = 1
+MAX_COMMAND_TIMEOUT = 600
+# Bounds on an agent-channel command (argv) and on free text sent to its stdin.
+MAX_ARGV_ELEMENTS = 128
+MAX_COMMAND_CHARS = 32_000
+MAX_STDIN_CHARS = 256_000
 
 # Limits
 MAX_PLAN_STEPS = 20
@@ -135,8 +145,14 @@ __all__ = [
     "DeviceType",
     "EventType",
     "DEFAULT_COMMAND_TIMEOUT",
+    "DEFAULT_STREAM_TIMEOUT",
     "DEFAULT_LLM_TIMEOUT",
     "DEFAULT_TOOL_TIMEOUT",
+    "MIN_COMMAND_TIMEOUT",
+    "MAX_COMMAND_TIMEOUT",
+    "MAX_ARGV_ELEMENTS",
+    "MAX_COMMAND_CHARS",
+    "MAX_STDIN_CHARS",
     "MAX_PLAN_STEPS",
     "MAX_RETRY_ATTEMPTS",
     "MAX_CONTEXT_TOKENS",

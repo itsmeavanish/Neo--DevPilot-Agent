@@ -3,10 +3,10 @@ Execute shell commands on the WebSocket-paired laptop agent.
 
 Security model: the command is LLM-generated, therefore untrusted. It is
 parsed and allowlisted by `assess_agent_command` (platform-aware, using
-the registered agent's OS). Only a CANONICAL string rebuilt from the
-parsed argv is ever sent over the WebSocket — the laptop agent may still
-run it through a shell, but every character it receives was emitted by
-our canonicalizer, not by the model.
+the registered agent's OS) and what goes over the WebSocket is the parsed
+ARGV with origin "agent" — never a shell string. The laptop agent runs it
+without a shell, after applying the same allow-list again and checking
+that the working directory is inside one of its approved roots.
 """
 
 from __future__ import annotations
@@ -17,13 +17,12 @@ from jarvis.tools.base import BaseTool, ToolResult
 from jarvis.tools.registry import tool_registry
 from jarvis.core.constants import RiskLevel, DEFAULT_COMMAND_TIMEOUT
 from jarvis.core.logging import get_logger
-from jarvis.execution_context import get_pairing_code, get_capabilities
+from jarvis.devices.protocol import clamp_timeout, cwd_error
+from jarvis.execution_context import get_pairing_code, get_capabilities, get_workspace_root
 from jarvis.devices.agent_registry import get_agent_registry
-from jarvis.security.command_policy import (
-    assess_agent_command,
-    canonicalize_for_shell,
-)
+from jarvis.security.command_policy import assess_agent_command
 from jarvis.security.audit import audit_log
+from jarvis.tools.builtin.paired_path import resolve_paired_path
 
 logger = get_logger("jarvis.tools.paired_shell")
 
@@ -34,10 +33,10 @@ class RunPairedCommandTool(BaseTool):
 
     name: ClassVar[str] = "run_paired_command"
     description: ClassVar[str] = (
-        "Execute a shell command on the paired remote machine. One command per "
-        "call — chaining (&, |, ;, &&) is rejected; cd into a directory first "
-        "with `cd <dir> && <cmd>` (parsed into a working directory) or use "
-        "absolute paths. Commands are parsed and allowlisted before execution."
+        "Execute one command on the paired remote laptop. No shell: chaining "
+        "(&, |, ;, &&), pipes and redirection are rejected. The command runs in "
+        "the workspace, or in the directory given as `cwd`, or as "
+        "`cd <dir> && <cmd>`. Commands are parsed and allowlisted before execution."
     )
     risk_level: ClassVar[RiskLevel] = RiskLevel.HIGH
     timeout: ClassVar[int] = DEFAULT_COMMAND_TIMEOUT
@@ -49,6 +48,10 @@ class RunPairedCommandTool(BaseTool):
                 "type": "string",
                 "description": "Command to run on the paired laptop, e.g. \"npm test\"",
             },
+            "cwd": {
+                "type": "string",
+                "description": "Working directory on the laptop (optional; defaults to the workspace)",
+            },
             "timeout": {"type": "integer", "minimum": 1, "maximum": 600},
         },
         "required": ["command"],
@@ -56,7 +59,7 @@ class RunPairedCommandTool(BaseTool):
 
     async def execute(self, params: dict[str, Any]) -> ToolResult:
         command = (params.get("command") or "").strip()
-        timeout = int(params.get("timeout") or self.timeout)
+        timeout = clamp_timeout(params.get("timeout"), self.timeout)
         code = get_pairing_code()
         if not code:
             return ToolResult.failure(
@@ -105,15 +108,26 @@ class RunPairedCommandTool(BaseTool):
         if parsed.base_command in ("curl", "wget") and "network" not in caps:
             return ToolResult.failure("Network commands require the network capability")
 
-        canonical = canonicalize_for_shell(parsed)
+        cwd, cwd_error = self._working_directory(parsed.cwd or params.get("cwd"))
+        if cwd_error:
+            audit_log(
+                "paired_shell_blocked",
+                pairing_code=code,
+                detail={"command": command, "reason": cwd_error},
+                success=False,
+            )
+            return ToolResult.failure(cwd_error)
+
         audit_log(
             "paired_shell_exec",
             pairing_code=code,
-            detail={"command": canonical[:500], "risk": decision.risk},
+            detail={"argv": list(parsed.argv)[:32], "cwd": cwd, "risk": decision.risk, "origin": "agent"},
             success=None,
         )
         try:
-            raw = await registry.send_command_to_agent(code, canonical, timeout=timeout)
+            raw = await registry.send_argv_to_agent(
+                code, parsed.argv, cwd=cwd, timeout=timeout,
+            )
         except Exception as e:
             logger.exception("Paired command failed")
             audit_log("paired_shell_exec", pairing_code=code, detail={"error": str(e)}, success=False)
@@ -133,6 +147,39 @@ class RunPairedCommandTool(BaseTool):
             return ToolResult.success(out)
         err = raw.get("error") or raw.get("stderr") or "Command failed"
         return ToolResult.failure(f"{err} (exit {out['exit_code']})")
+
+    @staticmethod
+    def _working_directory(cwd: object) -> tuple[str | None, str | None]:
+        """The directory the command runs in, or the reason it cannot.
+
+        An agent-channel command always runs inside an approved root on the
+        laptop, so it always needs a working directory: the `cd <dir> &&`
+        prefix, else the `cwd` parameter, else the session's workspace.
+        A relative one resolves against the workspace and may not leave it
+        (the server's own check, the same as for a file path). An absolute
+        one is sent as given: which folders are approved is the laptop's
+        to judge, and it answers `workspace_not_approved` for the rest.
+        """
+        workspace = get_workspace_root()
+        if cwd is None or not str(cwd).strip():
+            if workspace:
+                return workspace, None
+            return None, (
+                "No working directory: an agent command runs inside a folder on the laptop. "
+                "Open a workspace, pass `cwd`, or write the command as `cd <dir> && <cmd>`."
+            )
+        wanted = str(cwd).strip()
+        if not cwd_error(wanted):
+            return wanted, None
+        if workspace:
+            resolved, err = resolve_paired_path(wanted, workspace)
+            if err:
+                return None, f"Working directory: {err}"
+            return resolved, None
+        return None, (
+            "Working directory must be an absolute path on the laptop (or start with ~), "
+            "or open a workspace and use a path relative to it."
+        )
 
 
 __all__ = ["RunPairedCommandTool"]

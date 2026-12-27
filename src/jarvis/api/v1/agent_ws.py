@@ -267,12 +267,14 @@ async def get_agent_status(device_id: str):
 
 @router.post("/agents/{device_id}/execute")
 async def execute_on_agent(device_id: str, request: dict):
-    """Execute a HUMAN-typed command on a specific agent.
+    """The phone's MANUAL TERMINAL: execute a human-typed command on the agent.
 
-    Trust model: the command comes from the user's own phone terminal,
-    so shell semantics are allowed — we only guard against catastrophic,
-    almost-certainly-unintended patterns. (Agent/LLM-generated commands
-    go through the strict parser in run_paired_command instead.)
+    Trust model: the command comes from the user's own phone terminal, so
+    shell semantics are kept and the line is sent as typed — labelled
+    origin "human" — after the catastrophic-typo guard. The laptop then
+    requires its `manual_terminal` grant and logs it as human.
+    (Agent/LLM-generated commands go through the strict argv policy in
+    run_paired_command instead.)
     """
     from jarvis.security.command_policy import assess_human_command
     from jarvis.security.audit import audit_log
@@ -280,24 +282,21 @@ async def execute_on_agent(device_id: str, request: dict):
     registry = get_agent_registry()
 
     command = request.get("command")
-    timeout = request.get("timeout", 60)
+    timeout = protocol.clamp_timeout(request.get("timeout"), 60)
     cwd = request.get("cwd")
 
     if not command or not isinstance(command, str):
-        return {
-            "success": False,
-            "error": "command is required"
-        }
+        return protocol.failure(protocol.INVALID_REQUEST, "command is required")
 
     decision = assess_human_command(command)
     if not decision.allowed:
         audit_log(
             "direct_execute_blocked",
             pairing_code=device_id,
-            detail={"command": command, "reason": decision.reason},
+            detail={"command": command, "reason": decision.reason, "origin": protocol.ORIGIN_HUMAN},
             success=False,
         )
-        return {"success": False, "error": decision.reason}
+        return protocol.failure(protocol.REJECTED_COMMAND, decision.reason or "Command not allowed")
 
     result = await registry.send_command_to_agent(
         device_id.strip().upper(),
@@ -309,7 +308,7 @@ async def execute_on_agent(device_id: str, request: dict):
     audit_log(
         "direct_execute",
         pairing_code=device_id,
-        detail={"command": command, "timeout": timeout, "cwd": cwd},
+        detail={"command": command, "timeout": timeout, "cwd": cwd, "origin": protocol.ORIGIN_HUMAN},
         success=bool(result.get("success")),
     )
     return result
