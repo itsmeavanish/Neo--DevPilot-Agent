@@ -31,8 +31,15 @@ router = APIRouter()
 
 
 @router.get("/github/auth/status", response_model=GitHubAuthStatus)
-async def get_github_auth_status():
-    """Get GitHub authentication status."""
+async def get_github_auth_status(workspace_root: str | None = None):
+    """Get GitHub authentication status.
+
+    With no token in Settings, the paired laptop's `gh` is asked for its
+    login — on the agent channel, as argv, inside the workspace given (an
+    agent-channel command needs an approved cwd). The laptop gates `gh` on
+    its `github_cli` grant; a refusal there is reported as not
+    authenticated, with the command that fixes it.
+    """
     token = get_stored_github_token()
     if token:
         return GitHubAuthStatus(
@@ -46,22 +53,31 @@ async def get_github_auth_status():
     agents = reg.list_agents()
     if agents:
         agent = agents[0]
-        try:
-            res = await reg.send_command_to_agent(agent.device_id, "gh auth token", timeout=10)
-            if res.get("success") and res.get("stdout"):
-                tok = res["stdout"].strip()
-                if tok:
-                    user_res = await reg.send_command_to_agent(agent.device_id, "gh api user --jq .login", timeout=10)
-                    username = user_res.get("stdout", "").strip() if user_res.get("success") else "Copilot User"
-                    save_github_token(tok, username)
-                    return GitHubAuthStatus(
-                        authenticated=True,
-                        username=username,
-                        message="Authenticated using token synced from paired laptop",
-                        has_token=True,
-                    )
-        except Exception as e:
-            logger.debug("Failed to retrieve gh auth token from laptop: %s", e)
+        cwd = (workspace_root or "").strip() or None
+        res = await reg.send_argv_to_agent(agent.device_id, ["gh", "auth", "token"], cwd=cwd, timeout=10)
+        if res.get("error_type") == "grant_required":
+            return GitHubAuthStatus(
+                authenticated=False,
+                message=(
+                    "The GitHub CLI on the paired laptop is not granted. On that laptop run: "
+                    "python jarvis_agent.py --grant github_cli"
+                ),
+                has_token=False,
+            )
+        if res.get("success") and res.get("stdout"):
+            tok = res["stdout"].strip()
+            if tok:
+                user_res = await reg.send_argv_to_agent(
+                    agent.device_id, ["gh", "api", "user", "--jq", ".login"], cwd=cwd, timeout=10,
+                )
+                username = user_res.get("stdout", "").strip() if user_res.get("success") else "Copilot User"
+                save_github_token(tok, username)
+                return GitHubAuthStatus(
+                    authenticated=True,
+                    username=username,
+                    message="Authenticated using token synced from paired laptop",
+                    has_token=True,
+                )
 
     return GitHubAuthStatus(
         authenticated=False,

@@ -1,28 +1,55 @@
 """
 External agent endpoints — Claude Code and Jules.
 
-Claude Code: Runs `claude -p <prompt>` on the paired laptop via WebSocket shell.
-Jules: Creates a GitHub issue assigned to Jules via `gh issue create`.
+Both act on the paired laptop, on the agent channel: an allow-listed argv
+with origin "agent", run there without a shell, inside the workspace
+(`cwd`). Free text — the prompt, the issue title and body — reaches the
+program through `stdin`, never as part of a command line.
+
+`claude` and `gh` pass the Backend's allow-list but run only after the
+laptop user grants them (`jarvis_agent.py --grant claude_code` /
+`--grant github_cli`), and only inside a folder the user approved
+(`--allow`). A refusal from the laptop is typed, and is relayed to the
+phone as it came.
 """
 
 import json
-import asyncio
-import base64
-from typing import AsyncIterator
+import re
+from typing import AsyncIterator, Optional
 
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Optional
 
 from jarvis.core.logging import get_logger
 
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.external_agents")
 
+#: `owner/repo`, strictly: it becomes a path segment of a GitHub API call.
+_REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+#: The laptop's refusals — the ones it answers before running anything.
+_LAPTOP_REFUSALS = ("grant_required", "workspace_not_approved", "rejected_command", "invalid_cwd")
+
 
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data, default=str, ensure_ascii=False)}\n\n"
+
+
+def _laptop_refusal(result: dict) -> Optional[str]:
+    """What the laptop said when it refused to run a command, else None."""
+    if result.get("error_type") in _LAPTOP_REFUSALS:
+        return result.get("error") or "The laptop refused this command."
+    return None
+
+
+def _not_installed(result: dict) -> bool:
+    """The program is not on the laptop at all."""
+    if result.get("error_type") == "spawn_failed":
+        return "not found on PATH" in (result.get("error") or "")
+    stderr = (result.get("stderr") or "").lower()
+    return result.get("exit_code", 1) != 0 and ("not found" in stderr or "not recognized" in stderr)
 
 
 class ClaudeCodeRequest(BaseModel):
@@ -52,12 +79,12 @@ class JulesResponse(BaseModel):
 @router.post("/project/ai/claude-code-stream")
 async def claude_code_stream(request: ClaudeCodeRequest):
     """
-    Run Claude Code CLI on paired laptop, stream output back via SSE.
+    Run Claude Code CLI on the paired laptop, stream output back via SSE.
 
-    Strategy:
-    1. Write the user prompt to a temp file on the laptop (avoids shell escaping)
-    2. cd into workspace, then run `claude -p <prompt> --output-format stream-json`
-    3. Parse the stream-json output and relay as SSE events
+    1. `claude --version` — is it there, and did the laptop grant it?
+    2. `claude -p --output-format stream-json --verbose` in the workspace,
+       with the prompt on stdin (so a prompt may contain anything at all)
+    3. Parse the stream-json output and relay it as SSE events
     """
 
     async def event_generator() -> AsyncIterator[str]:
@@ -78,78 +105,38 @@ async def claude_code_stream(request: ClaudeCodeRequest):
             yield "data: [DONE]\n\n"
             return
 
+        workspace = (request.workspace_root or "").strip()
+        if not workspace:
+            yield _sse({"type": "error", "content": "Open a folder on the laptop first — Claude Code works inside a workspace."})
+            yield "data: [DONE]\n\n"
+            return
+
         try:
             all_caps = [c.value for c in Capability]
-            pairing_tokens = set_pairing_context(code, capabilities=all_caps, workspace_root=request.workspace_root)
+            pairing_tokens = set_pairing_context(code, capabilities=all_caps, workspace_root=workspace)
 
             registry = get_agent_registry()
 
             yield _sse({"type": "thinking", "content": "Connecting to Claude Code on your laptop..."})
 
-            # Step 1: Check if Claude Code CLI is available
-            check_result = await registry.send_command_to_agent(code, "claude --version", timeout=15)
-            if not check_result.get("success") and check_result.get("exit_code", 1) != 0:
-                stderr = check_result.get("stderr", "")
-                if "not found" in stderr.lower() or "not recognized" in stderr.lower():
-                    yield _sse({"type": "error", "content": "Claude Code CLI is not installed on your laptop. Install it with: npm install -g @anthropic-ai/claude-code"})
-                    yield "data: [DONE]\n\n"
-                    return
+            # Step 1: the CLI is there — and the laptop is willing to run it.
+            check = await registry.send_argv_to_agent(code, ["claude", "--version"], cwd=workspace, timeout=15)
+            refusal = _laptop_refusal(check)
+            if refusal:
+                yield _sse({"type": "error", "content": refusal})
+                yield "data: [DONE]\n\n"
+                return
+            if _not_installed(check):
+                yield _sse({"type": "error", "content": "Claude Code CLI is not installed on your laptop. Install it with: npm install -g @anthropic-ai/claude-code"})
+                yield "data: [DONE]\n\n"
+                return
 
             yield _sse({"type": "thinking", "content": "Claude Code is ready. Preparing your request..."})
 
-            # Step 2: Detect OS
-            os_check = await registry.send_command_to_agent(code, "uname 2>nul || echo Windows", timeout=5)
-            os_output = os_check.get("stdout", "").strip()
-            is_windows = "Windows" in os_output or os_output == ""
-
-            # Step 3: Build the claude command
-            workspace = request.workspace_root or "."
-
-            # Build CLI flags
-            continue_flag = " --continue" if request.continue_session else ""
-
-            if is_windows:
-                # Use the agent's native file_write to write a .ps1 script,
-                # then execute it. This bypasses cmd.exe's 8191-char limit entirely.
-                prompt_b64 = base64.b64encode(request.message.encode('utf-8')).decode('ascii')
-                workspace_ps = workspace.replace("'", "''")
-                script_content = "\n".join([
-                    "$ErrorActionPreference = 'Stop'",
-                    f"Set-Location -Path '{workspace_ps}'",
-                    f"$bytes = [Convert]::FromBase64String('{prompt_b64}')",
-                    "$prompt = [System.Text.Encoding]::UTF8.GetString($bytes)",
-                    f"claude -p $prompt --output-format stream-json --verbose{continue_flag}",
-                ])
-
-                # Write script via WebSocket file_write (no cmd.exe involved)
-                script_path = "~/_jarvis_claude_run.ps1"
-                write_result = await registry.send_agent_request(
-                    code,
-                    {"type": "file_write", "path": script_path, "content": script_content},
-                    wait_timeout=10,
-                )
-                if not write_result.get("success", False):
-                    yield _sse({"type": "error", "content": f"Failed to prepare script: {write_result.get('error', 'unknown')}"})
-                    yield "data: [DONE]\n\n"
-                    return
-
-                # Get the resolved path from the write result
-                resolved_path = write_result.get("path", script_path)
-                claude_cmd = f'powershell -NoProfile -ExecutionPolicy Bypass -File "{resolved_path}"'
-                cleanup_cmd = f'del "{resolved_path}" 2>nul'
-            else:
-                prompt_b64 = base64.b64encode(request.message.encode('utf-8')).decode('ascii')
-                tmp_file = "/tmp/.jarvis_claude_prompt.txt"
-                write_cmd = f'printf "%s" "{prompt_b64}" | base64 -d > {tmp_file}'
-                cleanup_cmd = f'rm -f {tmp_file}'
-
-                write_result = await registry.send_command_to_agent(code, write_cmd, timeout=10)
-                if write_result.get("exit_code", 0) != 0:
-                    yield _sse({"type": "error", "content": "Failed to prepare prompt on laptop. Please try again."})
-                    yield "data: [DONE]\n\n"
-                    return
-
-                claude_cmd = f'cd "{workspace}" && claude -p "$(cat {tmp_file})" --output-format stream-json --verbose{continue_flag}'
+            # Step 2: the run. The prompt is stdin: data, not a command line.
+            argv = ["claude", "-p", "--output-format", "stream-json", "--verbose"]
+            if request.continue_session:
+                argv.append("--continue")
 
             yield _sse({"type": "tool_call", "tool": "claude_code", "args": {"workspace": workspace, "prompt_preview": request.message[:100]}})
 
@@ -158,7 +145,9 @@ async def claude_code_stream(request: ClaudeCodeRequest):
             last_text = ""
             stream_error = None
 
-            async for item in registry.stream_command_from_agent(code, claude_cmd, timeout=300):
+            async for item in registry.stream_argv_to_agent(
+                code, argv, cwd=workspace, stdin=request.message, timeout=300,
+            ):
                 if item["type"] == "chunk":
                     line = item["data"].strip()
                     if not line:
@@ -252,10 +241,6 @@ async def claude_code_stream(request: ClaudeCodeRequest):
                             error_msg = "Claude Code needs permissions. Run `claude` interactively on your laptop once to accept the trust prompt, then retry."
                         stream_error = error_msg
 
-            # Cleanup temp file
-            if cleanup_cmd:
-                asyncio.create_task(_cleanup_temp(registry, code, cleanup_cmd))
-
             if stream_error:
                 yield _sse({"type": "error", "content": stream_error})
                 yield "data: [DONE]\n\n"
@@ -283,38 +268,6 @@ async def claude_code_stream(request: ClaudeCodeRequest):
     )
 
 
-async def _cleanup_temp(registry, code: str, cmd: str):
-    """Fire-and-forget cleanup of temp prompt file."""
-    try:
-        await registry.send_command_to_agent(code, cmd, timeout=5)
-    except Exception:
-        pass
-
-
-def _build_jules_issue_cmd(
-    repo: str, title_b64: str, body_b64: str, assignee: Optional[str], is_windows: bool
-) -> str:
-    """Build an OS-specific `gh issue create` command with an optional assignee.
-
-    Title/body are passed base64-encoded and decoded on the laptop to avoid any
-    shell-escaping issues. The assignee is omitted when None or empty.
-    """
-    if is_windows:
-        assignee_part = f" --assignee '{assignee}'" if assignee else ""
-        return (
-            "powershell -Command \""
-            f"$title = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{title_b64}')); "
-            f"$body = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{body_b64}')); "
-            f"gh issue create --repo '{repo}' --title $title --body $body{assignee_part}\""
-        )
-    assignee_part = f' --assignee "{assignee}"' if assignee else ""
-    return (
-        f'gh issue create --repo "{repo}" '
-        f'--title "$(echo {title_b64} | base64 -d)" '
-        f'--body "$(echo {body_b64} | base64 -d)"{assignee_part}'
-    )
-
-
 def _is_assignee_error(stderr: str) -> bool:
     """Return True if stderr indicates an assignment/permission problem."""
     low = (stderr or "").lower()
@@ -326,6 +279,10 @@ async def run_jules_agent(request: JulesRequest):
     """
     Dispatch a task to Jules by creating a GitHub issue in the repo.
     Jules picks up issues assigned to it and works autonomously.
+
+    Everything runs on the paired laptop's `gh` (it holds the login), as
+    argv inside the workspace; the issue's title and body go to `gh api`
+    as JSON on stdin.
     """
     from jarvis.execution_context import set_pairing_context, clear_pairing_context
     from jarvis.devices.agent_registry import get_agent_registry
@@ -335,115 +292,120 @@ async def run_jules_agent(request: JulesRequest):
     if not code:
         return JulesResponse(success=False, message="No pairing code. Connect to your laptop first.")
 
+    workspace = (request.workspace_root or "").strip()
+    if not workspace:
+        return JulesResponse(
+            success=False,
+            message="Open a folder on the laptop first — Jules dispatch works inside a workspace.",
+        )
+
+    tokens = None
     try:
         all_caps = [c.value for c in Capability]
-        tokens = set_pairing_context(code, capabilities=all_caps, workspace_root=request.workspace_root)
+        tokens = set_pairing_context(code, capabilities=all_caps, workspace_root=workspace)
 
         registry = get_agent_registry()
 
-        # Check if gh CLI is installed
-        try:
-            gh_check = await registry.send_command_to_agent(code, "gh --version", timeout=10)
-            if gh_check.get("exit_code", 1) != 0:
-                clear_pairing_context(tokens)
-                return JulesResponse(
-                    success=False,
-                    message="GitHub CLI (gh) is not installed on your laptop. Install it from https://cli.github.com/"
-                )
-        except Exception:
-            clear_pairing_context(tokens)
+        # Is the GitHub CLI there — and is the laptop willing to run it?
+        gh_check = await registry.send_argv_to_agent(code, ["gh", "--version"], cwd=workspace, timeout=15)
+        refusal = _laptop_refusal(gh_check)
+        if refusal:
+            return JulesResponse(success=False, message=refusal)
+        if _not_installed(gh_check) or gh_check.get("exit_code", 1) != 0:
             return JulesResponse(
                 success=False,
-                message="Could not connect to laptop or GitHub CLI not found."
+                message="GitHub CLI (gh) is not installed on your laptop. Install it from https://cli.github.com/",
             )
 
-        # Detect OS for command construction
-        os_check = await registry.send_command_to_agent(code, "uname 2>nul || echo Windows", timeout=5)
-        is_windows = "Windows" in os_check.get("stdout", "").strip() or os_check.get("stdout", "").strip() == ""
-
-        # Detect repo from workspace or use provided
-        repo = request.repo
-        if not repo and request.workspace_root:
-            try:
-                if is_windows:
-                    ws_escaped = request.workspace_root.replace("'", "''")
-                    repo_cmd = f"powershell -Command \"cd '{ws_escaped}'; gh repo view --json nameWithOwner -q .nameWithOwner\""
-                else:
-                    repo_cmd = f'cd "{request.workspace_root}" && gh repo view --json nameWithOwner -q .nameWithOwner'
-
-                result = await registry.send_command_to_agent(code, repo_cmd, timeout=15)
-                if result.get("stdout", "").strip():
-                    repo = result["stdout"].strip()
-            except Exception:
-                pass
-
+        # Which repo? Given, or the one the workspace belongs to.
+        repo = (request.repo or "").strip()
         if not repo:
-            clear_pairing_context(tokens)
-            return JulesResponse(success=False, message="Could not detect GitHub repo. Ensure the workspace is a git repo with a remote.")
+            view = await registry.send_argv_to_agent(
+                code, ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+                cwd=workspace, timeout=15,
+            )
+            refusal = _laptop_refusal(view)
+            if refusal:
+                return JulesResponse(success=False, message=refusal)
+            repo = (view.get("stdout") or "").strip()
+        if not _REPO_NAME.fullmatch(repo):
+            return JulesResponse(
+                success=False,
+                message="Could not detect GitHub repo. Ensure the workspace is a git repo with a remote.",
+            )
 
-        # Create issue assigned to Jules
         title = request.intent[:80]
         body = f"## Task\n\n{request.intent}\n\n---\n*Created from DevPilot mobile app*"
-
-        # Use base64 encoding to avoid shell escaping issues
-        title_b64 = base64.b64encode(title.encode('utf-8')).decode('ascii')
-        body_b64 = base64.b64encode(body.encode('utf-8')).decode('ascii')
-
-        assignee = (request.assignee or "jules").strip() or "jules"
 
         # Try with the assignee first. GitHub only allows assigning collaborators,
         # so if 'jules' isn't a collaborator (common), retry as a plain issue so the
         # task is still captured instead of failing outright.
-        cmd = _build_jules_issue_cmd(repo, title_b64, body_b64, assignee, is_windows)
-        try:
-            result = await registry.send_command_to_agent(code, cmd, timeout=30)
-        except Exception as e:
-            clear_pairing_context(tokens)
-            return JulesResponse(success=False, message=f"Failed to create issue: {e}")
-
-        stdout = result.get("stdout", "").strip()
-        stderr = result.get("stderr", "").strip()
-        exit_code = result.get("exit_code", 1)
-
+        assignee = (request.assignee or "").strip()
         fallback_note = ""
-        if exit_code != 0 and _is_assignee_error(stderr):
-            logger.warning("Jules assignee '%s' failed (%s); retrying without assignee", assignee, stderr[:160])
-            cmd_plain = _build_jules_issue_cmd(repo, title_b64, body_b64, None, is_windows)
-            try:
-                result = await registry.send_command_to_agent(code, cmd_plain, timeout=30)
-            except Exception as e:
-                clear_pairing_context(tokens)
-                return JulesResponse(success=False, message=f"Failed to create issue: {e}")
+        result = await _create_issue(registry, code, workspace, repo, title, body, assignee)
+        refusal = _laptop_refusal(result)
+        if refusal:
+            return JulesResponse(success=False, message=refusal)
 
-            stdout = result.get("stdout", "").strip()
-            stderr = result.get("stderr", "").strip()
+        exit_code = result.get("exit_code", 1)
+        stderr = (result.get("stderr") or "").strip()
+        if exit_code != 0 and assignee and _is_assignee_error(stderr):
+            logger.warning("Jules assignee '%s' failed (%s); retrying without assignee", assignee, stderr[:160])
+            result = await _create_issue(registry, code, workspace, repo, title, body, "")
+            refusal = _laptop_refusal(result)
+            if refusal:
+                return JulesResponse(success=False, message=refusal)
             exit_code = result.get("exit_code", 1)
+            stderr = (result.get("stderr") or "").strip()
             if exit_code == 0:
                 fallback_note = (
                     f" (could not assign to '{assignee}' — created without assignee. "
                     f"Install the Jules GitHub App or invite '{assignee}' as a collaborator.)"
                 )
 
-        clear_pairing_context(tokens)
-
         if exit_code != 0:
             return JulesResponse(success=False, message=stderr or "Failed to create GitHub issue for Jules")
-
-        issue_url = ""
-        for line in stdout.split('\n'):
-            if 'github.com' in line and '/issues/' in line:
-                issue_url = line.strip()
-                break
-
-        if not issue_url:
-            issue_url = stdout
 
         return JulesResponse(
             success=True,
             message=f"Task dispatched to Jules{fallback_note}",
-            issue_url=issue_url,
+            issue_url=_issue_url(result.get("stdout") or ""),
         )
 
     except Exception as e:
         logger.exception("Jules agent error")
         return JulesResponse(success=False, message=str(e))
+    finally:
+        if tokens:
+            clear_pairing_context(tokens)
+
+
+async def _create_issue(
+    registry, code: str, workspace: str, repo: str, title: str, body: str, assignee: str,
+) -> dict:
+    """`gh api repos/<repo>/issues` with the issue as JSON on stdin — the
+    title and the body are the user's text and never touch the command line."""
+    issue: dict = {"title": title, "body": body}
+    if assignee:
+        issue["assignees"] = [assignee]
+    return await registry.send_argv_to_agent(
+        code,
+        ["gh", "api", f"repos/{repo}/issues", "--method", "POST", "--input", "-"],
+        cwd=workspace,
+        stdin=json.dumps(issue),
+        timeout=30,
+    )
+
+
+def _issue_url(stdout: str) -> str:
+    """The API answers with the issue as JSON; fall back to scanning lines."""
+    try:
+        url = json.loads(stdout).get("html_url")
+        if url:
+            return url
+    except (ValueError, AttributeError):
+        pass
+    for line in stdout.splitlines():
+        if "github.com" in line and "/issues/" in line:
+            return line.strip()
+    return stdout

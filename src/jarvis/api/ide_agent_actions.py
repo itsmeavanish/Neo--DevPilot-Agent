@@ -1,7 +1,11 @@
 """
-Deterministic IDE agent actions (git / shell) for reliable demos.
+Deterministic IDE agent actions (git) for reliable demos.
 
-Parses natural-language intents and runs commands on the paired laptop or API host.
+Parses natural-language intents into git argv and runs them on the paired
+laptop — on the agent channel: argv with origin "agent", no shell, inside
+the workspace. A commit message is the program's stdin, not a quoted shell
+argument. Anything the command policy would refuse is refused in the spec,
+before anything reaches the laptop.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ import re
 from typing import Any, Optional
 
 from jarvis.core.logging import get_logger
+from jarvis.security.command_policy import assess_agent_argv, assess_agent_command
 
 logger = get_logger("jarvis.api.ide_agent")
 
@@ -41,66 +46,72 @@ def _extract_branch(intent: str) -> str:
     return "main"
 
 
-def _shell_prefix(workspace: Optional[str]) -> str:
-    if not workspace or not str(workspace).strip():
-        return ""
-    w = str(workspace).strip().replace('"', "")
-    # Windows vs Unix
-    if len(w) > 1 and w[1] == ":":
-        return f'cd /d "{w}" && '
-    return f'cd "{w}" && '
+def _display(argv: list) -> str:
+    """An argv as a person reads it (for the UI and the summary only — it
+    is never executed)."""
+    return " ".join(f'"{part}"' if " " in part else part for part in argv)
+
+
+def _spec(steps: list, refused: str | None = None) -> dict[str, Any]:
+    """`steps` is a list of (argv, stdin); `argv` is what runs, `stdin` what
+    the program reads. A refused spec carries nothing that could run."""
+    argv = [list(one) for one, _ in steps]
+    stdin = [text for _, text in steps]
+    summary = " -> ".join(_display(one) for one, _ in steps)
+    if refused:
+        return {"argv": [], "stdin": [], "summary": summary, "refused": refused}
+    return {"argv": argv, "stdin": stdin, "summary": summary, "refused": None}
 
 
 def parse_agent_intent(intent: str) -> Optional[dict[str, Any]]:
     """
-    Return action spec if intent is a known workflow, else None.
+    Return the action for an intent if it is a known workflow, else None.
     """
-    t = intent.lower().strip()
+    t = (intent or "").lower().strip()
     if not t:
         return None
 
+    steps: list[tuple[list, str | None]] = []
+
     # git status
-    if re.search(r"\bgit\s+status\b", t) or t in ("status", "git status"):
-        return {"kind": "git_commands", "commands": ["git status -sb"], "summary": "Git status"}
-
+    if re.search(r"\bgit\s+status\b", t) or t == "status":
+        steps.append((["git", "status", "-sb"], None))
     # pull
-    if "pull" in t and ("git" in t or "sync" in t or "update" in t):
-        return {"kind": "git_commands", "commands": ["git pull"], "summary": "Git pull"}
+    elif "pull" in t and ("git" in t or "sync" in t or "update" in t):
+        steps.append((["git", "pull"], None))
+    else:
+        # add + commit + push patterns
+        wants_add = any(x in t for x in ("add", "stage", "git add"))
+        wants_commit = "commit" in t
+        wants_push = "push" in t
 
-    # add + commit + push patterns
-    wants_add = any(x in t for x in ("add", "stage", "git add"))
-    wants_commit = "commit" in t
-    wants_push = "push" in t
+        if wants_commit or (wants_add and wants_push) or (wants_add and wants_commit):
+            if wants_add or wants_commit:
+                steps.append((["git", "add", "-A"], None))
+            if wants_commit:
+                # The message is read from stdin: it is the user's own text.
+                steps.append((["git", "commit", "-F", "-"], _extract_commit_message(intent)))
+            if wants_push:
+                steps.append((["git", "push", "-u", "origin", _extract_branch(intent)], None))
+        else:
+            # generic git command passthrough: "run git log"
+            m = re.search(r"(?:run\s+)?git\s+(.+)", intent, re.I)
+            if not m or len(m.group(1)) >= 200:
+                return None
+            sub = m.group(1).strip()
+            if not sub or sub.lower() == "add":
+                return None
+            decision, parsed = assess_agent_command(f"git {sub}", "windows")
+            if not decision.allowed or parsed is None:
+                return _spec([], refused=decision.reason or "Command not allowed")
+            steps.append((list(parsed.argv), None))
 
-    if wants_commit or (wants_add and wants_push) or (wants_add and wants_commit):
-        cmds: list[str] = []
-        if wants_add or wants_commit:
-            cmds.append("git add -A")
-        if wants_commit:
-            msg = _extract_commit_message(intent).replace('"', '\\"')
-            cmds.append(f'git commit -m "{msg}"')
-        if wants_push:
-            branch = _extract_branch(intent)
-            cmds.append(f"git push -u origin {branch}")
-        if cmds:
-            return {
-                "kind": "git_commands",
-                "commands": cmds,
-                "summary": " -> ".join(cmds),
-            }
-
-    # generic git command passthrough: "run git log"
-    m = re.search(r"(?:run\s+)?git\s+(.+)", intent, re.I)
-    if m and len(m.group(1)) < 200:
-        sub = m.group(1).strip()
-        if sub and sub.lower() not in ("add",):
-            return {
-                "kind": "git_commands",
-                "commands": [f"git {sub}"],
-                "summary": f"git {sub}",
-            }
-
-    return None
+    # The command policy has the last word over every step.
+    for argv, _ in steps:
+        decision, _ = assess_agent_argv(argv, "windows")
+        if not decision.allowed:
+            return _spec(steps, refused=decision.reason or "Command not allowed")
+    return _spec(steps)
 
 
 async def run_agent_action(
@@ -120,37 +131,56 @@ async def run_agent_action(
             "message": "No built-in action matched. Try Agent mode with a clearer git request, or use chat.",
             "steps": [],
         }
+    if spec["refused"]:
+        return {
+            "handled": True,
+            "success": False,
+            "message": f"**{spec['summary']}**\n[refused] {spec['refused']}",
+            "steps": [],
+            "summary": spec["summary"],
+        }
+    if not pairing_code:
+        return {
+            "handled": True,
+            "success": False,
+            "message": "Pair with a laptop first — git actions run on the paired laptop.",
+            "steps": [],
+            "summary": spec["summary"],
+        }
+    workspace = (workspace_root or "").strip()
+    if not workspace:
+        return {
+            "handled": True,
+            "success": False,
+            "message": "Open a folder on the laptop first — git actions run inside a workspace.",
+            "steps": [],
+            "summary": spec["summary"],
+        }
 
-    prefix = _shell_prefix(workspace_root)
+    from jarvis.devices.agent_registry import get_agent_registry
+
+    reg = get_agent_registry()
     steps: list[dict[str, Any]] = []
     all_ok = True
 
-    for cmd in spec["commands"]:
-        full = f"{prefix}{cmd}" if prefix else cmd
-        step_out: dict[str, Any] = {"command": full, "success": False}
+    for argv, stdin in zip(spec["argv"], spec["stdin"]):
+        step_out: dict[str, Any] = {
+            "command": _display(argv) + (' <<"message"' if stdin else ""),
+            "success": False,
+        }
 
         try:
-            if pairing_code:
-                from jarvis.devices.agent_registry import get_agent_registry
-
-                reg = get_agent_registry()
-                raw = await reg.send_command_to_agent(
-                    pairing_code.strip().upper(),
-                    full,
-                    timeout=180,
+            raw = await reg.send_argv_to_agent(
+                pairing_code.strip().upper(), argv, cwd=workspace, stdin=stdin, timeout=180,
+            )
+            step_out["stdout"] = raw.get("stdout", "")
+            step_out["stderr"] = raw.get("stderr", "")
+            step_out["exit_code"] = raw.get("exit_code", -1)
+            step_out["success"] = bool(raw.get("success")) and int(raw.get("exit_code", -1)) == 0
+            if not step_out["success"]:
+                step_out["error"] = (
+                    raw.get("error") or raw.get("stderr") or f"git exited with code {step_out['exit_code']}"
                 )
-                step_out["stdout"] = raw.get("stdout", "")
-                step_out["stderr"] = raw.get("stderr", "")
-                step_out["exit_code"] = raw.get("exit_code", -1)
-                step_out["success"] = bool(raw.get("success")) and int(raw.get("exit_code", -1)) == 0
-            else:
-                from jarvis.api.v1.mobile import run_command
-
-                result = await run_command(full, timeout=180)
-                step_out["stdout"] = result.stdout or ""
-                step_out["stderr"] = result.stderr or ""
-                step_out["exit_code"] = result.exit_code
-                step_out["success"] = result.status == "success"
         except Exception as e:
             step_out["error"] = str(e)
             step_out["success"] = False
