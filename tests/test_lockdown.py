@@ -82,3 +82,75 @@ class TestAIKeysAdminGate:
 
         assert resp.status_code == 200
         assert resp.json()["providers"]["freellm"]["available"] is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Session-token signer — no secret, no signature
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestSessionTokenSigner:
+    def test_refuses_to_mint_without_a_configured_secret(self, no_api_key):
+        from jarvis.security.session_token import SigningSecretNotConfigured, mint_session_token
+
+        with pytest.raises(SigningSecretNotConfigured) as excinfo:
+            mint_session_token("ABC123")
+
+        assert "JARVIS_API_KEY" in str(excinfo.value)
+
+    def test_token_only_verifies_under_the_secret_it_was_minted_with(self, monkeypatch, with_api_key):
+        """There is no public default: a signature is worth nothing unless the
+        server holds the exact secret it was made with."""
+        from jarvis.security.session_token import mint_session_token, verify_session_token
+
+        token = mint_session_token("ABC123")
+        assert verify_session_token(token) == {"pairing_code": "ABC123"}
+
+        monkeypatch.delenv("JARVIS_API_KEY")
+        get_settings.cache_clear()
+        assert verify_session_token(token) is None
+
+        monkeypatch.setenv("JARVIS_API_KEY", "a-different-owner-key")
+        get_settings.cache_clear()
+        assert verify_session_token(token) is None
+
+    def test_replayed_signature_over_a_different_payload_is_rejected(self, with_api_key):
+        """The signature covers the payload, so a real token cannot be
+        re-targeted at another device."""
+        import base64
+        import time
+
+        from jarvis.security.session_token import mint_session_token, verify_session_token
+
+        token = mint_session_token("ABC123")
+        body, sig = token.rsplit(".", 1)
+        forged_payload = json.dumps({"p": "OTHER1", "exp": int(time.time()) + 600}, separators=(",", ":"))
+        other_body = base64.urlsafe_b64encode(forged_payload.encode()).decode().rstrip("=")
+
+        assert verify_session_token(f"{other_body}.{sig}") is None
+
+
+class TestSessionRoute:
+    def _agent_online(self, code):
+        from jarvis.devices.agent_registry import get_agent_registry
+        get_agent_registry().register_agent(code, "MY-LAPTOP", "Windows", websocket=object())
+
+    def test_mint_refused_with_503_when_no_secret_is_configured(self, client, no_api_key):
+        self._agent_online("ABC123")
+
+        resp = client.post("/api/v1/autonomous/session", json={"pairing_code": "ABC123"})
+
+        assert resp.status_code == 503
+        assert "JARVIS_API_KEY" in resp.json()["detail"]
+
+    def test_owner_gets_a_verifiable_token(self, client, with_api_key):
+        self._agent_online("ABC123")
+        headers = {"X-API-Key": "test-secret-key-123"}
+
+        minted = client.post("/api/v1/autonomous/session", json={"pairing_code": "ABC123"}, headers=headers)
+
+        assert minted.status_code == 200
+        verified = client.post(
+            "/api/v1/autonomous/session/verify", json={"token": minted.json()["token"]}, headers=headers
+        )
+        assert verified.status_code == 200
+        assert verified.json()["pairing_code"] == "ABC123"
