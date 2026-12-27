@@ -11,7 +11,20 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 
-__all__ = ["as_utc", "hash_token", "utcnow", "encode_timestamp", "decode_timestamp"]
+__all__ = ["as_hostname", "as_utc", "hash_token", "utcnow", "encode_timestamp", "decode_timestamp"]
+
+
+def as_hostname(value: object) -> str:
+    """
+    A device hostname as the text its column holds.
+
+    A hostname arrives in a registration message — or in the legacy JSON — in
+    whatever shape the sender put there: a number, a list, null. All of them
+    are accepted and none is recorded as "no hostname".
+    """
+    if value is None or value == "":
+        return "unknown"
+    return value if isinstance(value, str) else str(value)
 
 
 def hash_token(token: str) -> str:

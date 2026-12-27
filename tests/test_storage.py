@@ -21,6 +21,7 @@ import pytest
 from jarvis.config import get_settings
 from jarvis.storage import (
     Database,
+    DeviceAlreadyEnrolledError,
     DeviceCredentialRepository,
     Migration,
     MigrationError,
@@ -249,13 +250,28 @@ class TestDeviceCredentialStore:
     def test_touch_refreshes_the_device_metadata(self, tmp_path):
         store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
         store.enroll("b2c3d4", "OLD-NAME")
-        enrolled_at = store.list_devices()[0]["last_seen"]
+        enrolled_at = datetime.fromisoformat(store.list_devices()[0]["last_seen"])
+        later = enrolled_at + timedelta(minutes=5)
 
-        store.touch("b2c3d4", "NEW-NAME")
+        store.touch("b2c3d4", "NEW-NAME", now=later)
 
         [device] = store.list_devices()
         assert device["hostname"] == "NEW-NAME"
-        assert device["last_seen"] >= enrolled_at
+        # Strictly advanced — to the injected instant, not merely "not earlier".
+        assert datetime.fromisoformat(device["last_seen"]) == later
+
+    def test_a_hostname_that_is_not_text_is_coerced_not_rejected(self, tmp_path):
+        """`hostname` arrives in a registration message. Whatever shape it
+        comes in, the store accepts it — as text."""
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+
+        store.enroll("e5f6a7", 12345)
+        store.touch("E5F6A7", ["not", "a", "string"])
+        store.touch("E5F6A7", None)  # no hostname given: leave it alone
+        store.enroll("0a1b2c", None)
+
+        hostnames = {d["device_id"]: d["hostname"] for d in store.list_devices()}
+        assert hostnames == {"E5F6A7": "['not', 'a', 'string']", "0A1B2C": "unknown"}
 
     def test_verify_refuses_anything_that_is_not_a_non_empty_string(self, tmp_path):
         """The token arrives in a registration message from the network. A
@@ -285,25 +301,28 @@ class TestDeviceCredentialStore:
         assert [d["device_id"] for d in devices] == ["AA0001", "ZZ0002"]
         assert set(devices[0]) == {"device_id", "hostname", "first_seen", "last_seen"}
 
-    def test_enrolling_a_known_device_keeps_first_seen_and_replaces_the_token(
-        self, tmp_path
-    ):
-        """Characterization of the semantics carried over from the JSON store
-        (#20 keeps them; the pairing handshake reworks enrolment separately)."""
+    def test_enrolling_a_known_device_is_refused_and_keeps_its_token(self, tmp_path):
+        """Enrollment happens once per device. It must never be the side
+        effect of a call: to re-enroll, evict the device explicitly first."""
         store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
         first = store.enroll("c3d4e5", "LAPTOP")
-        first_seen = store.list_devices()[0]["first_seen"]
+        enrolled = store.list_devices()[0]
 
-        second = store.enroll("c3d4e5", "LAPTOP")
+        with pytest.raises(DeviceAlreadyEnrolledError, match="C3D4E5"):
+            store.enroll("c3d4e5", "IMPOSTOR")
 
-        assert store.verify("C3D4E5", second)
-        assert not store.verify("C3D4E5", first)
-        assert store.list_devices()[0]["first_seen"] == first_seen
+        assert store.verify("C3D4E5", first)
+        assert store.list_devices() == [enrolled]  # hostname, first_seen: untouched
 
 
 def _sha(token: str) -> str:
     """The store's on-disk form of a token, computed independently of it."""
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _instant(stamp: str) -> datetime:
+    """What `list_devices()` reports as a timestamp, as a datetime."""
+    return datetime.fromisoformat(stamp)
 
 
 def _legacy_entry(token: str, hostname: str, first_seen: str, last_seen: str) -> dict:
@@ -336,12 +355,12 @@ class TestLegacyCredentialImport:
         assert store.known("abc123")
         assert store.verify("ABC123", old_token)
         assert not store.verify("ABC123", "wrong-token")
-        assert store.list_devices() == [
-            {"device_id": "ABC123", "hostname": "OLD-LAPTOP",
-             "first_seen": "2026-07-01T10:00:00+00:00", "last_seen": "2026-07-02T11:30:00+00:00"},
-            {"device_id": "DEF456", "hostname": "SECOND",
-             "first_seen": "2026-07-03T00:00:00+00:00", "last_seen": "2026-07-03T00:00:00+00:00"},
-        ]
+        devices = {d["device_id"]: d for d in store.list_devices()}
+        assert set(devices) == {"ABC123", "DEF456"}
+        assert devices["ABC123"]["hostname"] == "OLD-LAPTOP"
+        assert _instant(devices["ABC123"]["first_seen"]) == datetime(2026, 7, 1, 10, tzinfo=timezone.utc)
+        assert _instant(devices["ABC123"]["last_seen"]) == datetime(2026, 7, 2, 11, 30, tzinfo=timezone.utc)
+        assert _instant(devices["DEF456"]["first_seen"]) == datetime(2026, 7, 3, tzinfo=timezone.utc)
 
         # Later starts never read the file again: an eviction stands, and a
         # device written to the file afterwards does not appear.
@@ -370,6 +389,33 @@ class TestLegacyCredentialImport:
         [device] = store.list_devices()
         assert device["hostname"] == "unknown"
         assert device["first_seen"] == device["last_seen"]  # stamped at import
+
+    def test_malformed_metadata_is_parsed_or_defaulted_never_copied(self, tmp_path):
+        """The old file was free-form JSON. A timestamp is kept only if it is
+        one (and then as UTC); anything else becomes the import time. A
+        hostname of any shape becomes text."""
+        (tmp_path / "device_credentials.json").write_text(
+            json.dumps(
+                {
+                    "ABC123": {
+                        "token_hash": _sha("kept"),
+                        "hostname": 12345,
+                        "first_seen": "yesterday",
+                        "last_seen": "2026-07-02T11:30:00+05:30",  # real, but not UTC
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+
+        assert store.verify("ABC123", "kept")
+        [device] = store.list_devices()
+        assert device["hostname"] == "12345"
+        assert _instant(device["last_seen"]) == datetime(2026, 7, 2, 6, 0, tzinfo=timezone.utc)
+        first_seen = _instant(device["first_seen"])
+        assert first_seen.utcoffset() == timedelta(0)
+        assert abs(first_seen - datetime.now(timezone.utc)) < timedelta(minutes=1)
 
     @pytest.mark.parametrize(
         "broken",

@@ -39,10 +39,11 @@ def verify(device_id: str, token: str) -> bool:
 
 def enroll(device_id: str, hostname: str = "unknown") -> str:
     """
-    Register a device and return its NEW plaintext device token (shown once).
+    Register a device that is not enrolled yet, and return its NEW plaintext
+    device token (shown once).
 
-    Only for a device that is not `known()` yet — see
-    `DeviceCredentialRepository.enroll` for what happens otherwise.
+    Raises `DeviceAlreadyEnrolledError` if the device is already `known()` —
+    to re-enroll a device, evict it with `remove` first, as a deliberate act.
     """
     return _store().enroll(device_id, hostname)
 

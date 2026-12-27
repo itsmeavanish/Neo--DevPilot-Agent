@@ -13,7 +13,10 @@ persistent disk to keep the state across deploys.
 """
 
 from jarvis.storage.columns import hash_token
-from jarvis.storage.credentials import DeviceCredentialRepository
+from jarvis.storage.credentials import (
+    DeviceAlreadyEnrolledError,
+    DeviceCredentialRepository,
+)
 from jarvis.storage.database import Database, default_database, default_database_path
 from jarvis.storage.migrations import MIGRATIONS, Migration, MigrationError, run_migrations
 from jarvis.storage.phone_sessions import PhoneSession, PhoneSessionRepository
@@ -26,6 +29,7 @@ __all__ = [
     "MigrationError",
     "MIGRATIONS",
     "run_migrations",
+    "DeviceAlreadyEnrolledError",
     "DeviceCredentialRepository",
     "PhoneSession",
     "PhoneSessionRepository",

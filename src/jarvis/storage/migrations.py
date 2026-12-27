@@ -27,11 +27,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 from jarvis.core.logging import get_logger
-from jarvis.storage.columns import encode_timestamp, utcnow
+from jarvis.storage.columns import as_hostname, as_utc, encode_timestamp, utcnow
 from jarvis.storage.transactions import write_transaction
 
 logger = get_logger("jarvis.storage.migrations")
@@ -82,7 +83,7 @@ def _import_legacy_device_credentials(conn: sqlite3.Connection, data_dir: Path) 
     legacy = data_dir / LEGACY_DEVICE_CREDENTIALS_FILE
     if not legacy.is_file():
         return
-    rows = _parse_legacy_store(legacy)
+    rows = _parse_legacy_store(legacy, now=utcnow())
     conn.executemany(
         """
         INSERT INTO device_credentials (device_id, token_hash, hostname, first_seen, last_seen)
@@ -93,11 +94,15 @@ def _import_legacy_device_credentials(conn: sqlite3.Connection, data_dir: Path) 
     logger.info("Imported %d device credential(s) from %s", len(rows), legacy)
 
 
-def _parse_legacy_store(legacy: Path) -> list[tuple[str, str, str, str, str]]:
-    """The legacy JSON as table rows: (device_id, token_hash, hostname, first_seen, last_seen).
+def _parse_legacy_store(legacy: Path, *, now: datetime) -> list[tuple[str, str, str, str, str]]:
+    """
+    The legacy JSON as table rows:
+    ``(device_id, token_hash, hostname, first_seen, last_seen)``.
 
-    Only `token_hash` is required — without it an entry can never verify.
-    Metadata that is missing gets the same defaults a fresh enrollment would.
+    `token_hash` is the one field an entry cannot do without — without it the
+    device could never verify. Everything else is parsed rather than trusted:
+    a timestamp counts only if it is one (kept as UTC), a hostname of any shape
+    becomes text, and whatever is missing gets what a fresh enrollment would.
     """
     try:
         raw = json.loads(legacy.read_text(encoding="utf-8"))
@@ -110,7 +115,6 @@ def _parse_legacy_store(legacy: Path) -> list[tuple[str, str, str, str, str]]:
             f"{legacy} is not a device-credential store (expected a JSON object). "
             "Fix or remove the file, then start again."
         )
-    now = encode_timestamp(utcnow())
     rows: list[tuple[str, str, str, str, str]] = []
     for device_id, entry in raw.items():
         token_hash = entry.get("token_hash") if isinstance(entry, dict) else None
@@ -123,12 +127,22 @@ def _parse_legacy_store(legacy: Path) -> list[tuple[str, str, str, str, str]]:
             (
                 device_id.upper(),
                 token_hash,
-                str(entry.get("hostname") or "unknown"),
-                str(entry.get("first_seen") or now),
-                str(entry.get("last_seen") or now),
+                as_hostname(entry.get("hostname")),
+                encode_timestamp(_legacy_instant(entry.get("first_seen"), now)),
+                encode_timestamp(_legacy_instant(entry.get("last_seen"), now)),
             )
         )
     return rows
+
+
+def _legacy_instant(value: object, default: datetime) -> datetime:
+    """A legacy timestamp as a timezone-aware UTC datetime — `default` unless it parses."""
+    if isinstance(value, str):
+        try:
+            return as_utc(datetime.fromisoformat(value))
+        except ValueError:
+            pass
+    return default
 
 
 def _retire_legacy_device_credentials(data_dir: Path) -> None:

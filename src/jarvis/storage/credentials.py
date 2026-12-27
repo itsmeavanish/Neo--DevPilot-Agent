@@ -11,17 +11,24 @@ holds no state and is safe to share between threads.
 from __future__ import annotations
 
 import secrets
+import sqlite3
+from datetime import datetime
 from typing import Any
 
 from jarvis.core.logging import get_logger
-from jarvis.storage.columns import encode_timestamp, hash_token, utcnow
+from jarvis.storage.columns import as_hostname, encode_timestamp, hash_token, utcnow
 from jarvis.storage.database import Database
 
 logger = get_logger("jarvis.storage.credentials")
 
-__all__ = ["DeviceCredentialRepository"]
+__all__ = ["DeviceAlreadyEnrolledError", "DeviceCredentialRepository"]
 
 _COLUMNS = "device_id, hostname, first_seen, last_seen"
+
+
+class DeviceAlreadyEnrolledError(ValueError):
+    """`enroll` was called for a device that already has a credential. Evict it
+    (`remove`) first if it really must enroll again."""
 
 
 class DeviceCredentialRepository:
@@ -58,36 +65,40 @@ class DeviceCredentialRepository:
 
     def enroll(self, device_id: str, hostname: str = "unknown") -> str:
         """
-        Register a device and return its NEW plaintext device token (shown once).
+        Register a device that is not enrolled yet, and return its NEW plaintext
+        device token (shown once).
 
-        `first_seen` is kept if the device was enrolled before. Note that the
-        stored token hash is replaced too, so the previous token stops working:
-        callers decide whether a device may (re-)enroll — `agent_ws` only calls
-        this for a device that is not `known()` yet.
+        Raises `DeviceAlreadyEnrolledError` if the device already has a
+        credential — nothing changes and the existing token keeps working.
         """
         did = device_id.upper()
         token = secrets.token_hex(32)
         now = encode_timestamp(utcnow())
+        name = as_hostname(hostname)
         with self._db.transaction() as conn:
-            row = conn.execute(
-                "SELECT first_seen FROM device_credentials WHERE device_id = ?", (did,)
-            ).fetchone()
-            conn.execute(
-                """
-                INSERT INTO device_credentials (device_id, token_hash, hostname, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(device_id) DO UPDATE SET
-                    token_hash = excluded.token_hash,
-                    hostname   = excluded.hostname,
-                    last_seen  = excluded.last_seen
-                """,
-                (did, hash_token(token), hostname, row["first_seen"] if row else now, now),
-            )
-        logger.info("Enrolled device credential for %s (%s)", did, hostname)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO device_credentials (device_id, token_hash, hostname, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (did, hash_token(token), name, now, now),
+                )
+            except sqlite3.IntegrityError as e:
+                raise DeviceAlreadyEnrolledError(
+                    f"Device {did} is already enrolled. Evict it (remove) first if it "
+                    "must enroll again; its current token keeps working until then."
+                ) from e
+        logger.info("Enrolled device credential for %s (%s)", did, name)
         return token
 
-    def touch(self, device_id: str, hostname: str | None = None) -> None:
-        """Refresh last_seen for a known device (no credential change)."""
+    def touch(
+        self, device_id: str, hostname: str | None = None, *, now: datetime | None = None
+    ) -> None:
+        """
+        Refresh last_seen for a known device (no credential change), and its
+        hostname when one is given.
+        """
         with self._db.transaction() as conn:
             conn.execute(
                 """
@@ -96,7 +107,11 @@ class DeviceCredentialRepository:
                        hostname  = COALESCE(?, hostname)
                  WHERE device_id = ?
                 """,
-                (encode_timestamp(utcnow()), hostname, device_id.upper()),
+                (
+                    encode_timestamp(now or utcnow()),
+                    as_hostname(hostname) if hostname else None,
+                    device_id.upper(),
+                ),
             )
 
     def remove(self, device_id: str) -> bool:
