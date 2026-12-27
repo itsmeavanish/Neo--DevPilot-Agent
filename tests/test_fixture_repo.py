@@ -9,24 +9,17 @@ on Windows and Linux alike.
 """
 
 import re
-import subprocess
 
 import pytest
 
 from jarvis.security.command_policy import assess_agent_command
-from tests.fixture_repo import apply_fix, make_fixture, run_tests
+from tests.fixture_repo import IntendedFix, apply_fix, git, make_fixture, run_tests
 
 
-def _git(fixture, *args: str) -> str:
-    """Run git in the fixture repo without a shell and return its stdout."""
-    return subprocess.run(
-        ["git", *args],
-        cwd=fixture.path,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    ).stdout
+def _status(fixture) -> list[str]:
+    """`git status --porcelain` entries, untracked files included: a caller's
+    `status.showUntrackedFiles=no` must not make a clean tree vacuous."""
+    return git(fixture.path, "status", "--porcelain", "--untracked-files=all").splitlines()
 
 
 def _tally(output: str) -> dict[str, int]:
@@ -45,8 +38,8 @@ class TestMakeFixture:
         fixture = make_fixture(tmp_path)
 
         assert fixture.path == tmp_path
-        assert _git(fixture, "status", "--porcelain") == ""
-        assert _git(fixture, "rev-list", "--count", "HEAD").strip() == "1"
+        assert _status(fixture) == []
+        assert git(fixture.path, "rev-list", "--count", "HEAD").strip() == "1"
 
     def test_refuses_a_directory_that_is_already_a_repository(self, tmp_path):
         make_fixture(tmp_path)
@@ -66,12 +59,43 @@ class TestMakeFixture:
 
         assert not outer.exists()
         assert (repo_dir / ".git").is_dir()
-        monkeypatch.delenv("GIT_DIR")
-        monkeypatch.delenv("GIT_INDEX_FILE")
-        assert _git(fixture, "rev-list", "--count", "HEAD").strip() == "1"
+        assert git(fixture.path, "rev-list", "--count", "HEAD").strip() == "1"
+        assert _status(fixture) == []
+
+    def test_ignores_a_failing_global_pre_commit_hook(self, tmp_path, monkeypatch):
+        # A dev machine may route every repository through a global
+        # core.hooksPath (say, a corporate pre-commit). The fixture must not
+        # depend on that hook existing, let alone passing.
+        home = tmp_path / "home"
+        hooks = home / "hooks"
+        hooks.mkdir(parents=True)
+        home.joinpath(".gitconfig").write_text(
+            f'[core]\n\thooksPath = "{hooks.as_posix()}"\n', encoding="utf-8"
+        )
+        (hooks / "pre-commit").write_bytes(b"#!/bin/sh\nexit 1\n")
+        (hooks / "pre-commit").chmod(0o755)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
+
+        # Precondition: here the hook really blocks a commit in a plain
+        # repository, so the fixture's success below is not a vacuous pass.
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        git(plain, "init", "--quiet")
+        with pytest.raises(RuntimeError):
+            git(
+                plain, "-c", "user.name=T", "-c", "user.email=t@e.invalid",
+                "commit", "--allow-empty", "-m", "blocked by the hook",
+            )
+
+        fixture = make_fixture(tmp_path / "fixture")
+
+        assert git(fixture.path, "rev-list", "--count", "HEAD").strip() == "1"
+        assert _status(fixture) == []
 
 
-class TestTestCommand:
+class TestRunTests:
     def test_fails_with_exactly_the_delivery_test(self, tmp_path):
         fixture = make_fixture(tmp_path)
 
@@ -82,7 +106,7 @@ class TestTestCommand:
         assert _failed_ids(result.stdout) == [fixture.failing_test]
 
     def test_passes_the_command_policy_on_both_platforms(self, tmp_path):
-        # The Repair loop sends it down the paired command path, where the
+        # The Repair loop sends it down the Agent channel, where the
         # Command policy screens it as an agent command before anything runs.
         fixture = make_fixture(tmp_path)
 
@@ -97,7 +121,7 @@ class TestTestCommand:
 
         run_tests(fixture)
 
-        assert _git(fixture, "status", "--porcelain") == ""
+        assert _status(fixture) == []
 
 
 class TestIntendedFix:
@@ -115,16 +139,26 @@ class TestIntendedFix:
 
         apply_fix(fixture)
 
-        assert _git(fixture, "diff", "--numstat").splitlines() == [
+        assert git(fixture.path, "diff", "--numstat").splitlines() == [
             f"1\t1\t{fixture.intended_fix.file}"
         ]
+
+    @pytest.mark.parametrize("terminator", ["\r", "\n"])
+    def test_rejects_a_fragment_with_a_line_terminator(self, terminator):
+        # The byte-level replacement must hold on an LF or a CRLF tree alike.
+        with pytest.raises(ValueError, match="single-line"):
+            IntendedFix(
+                file="shop/delivery.py",
+                old="if order_total > FREE_DELIVERY_FROM:",
+                new="if order_total >= FREE_DELIVERY_FROM:" + terminator,
+            )
 
 
 class TestPortability:
     def test_tracked_files_are_ascii_with_lf_line_endings(self, tmp_path):
         fixture = make_fixture(tmp_path)
 
-        tracked = _git(fixture, "ls-files").splitlines()
+        tracked = git(fixture.path, "ls-files").splitlines()
 
         assert tracked, "the fixture must track its files"
         for name in tracked:
@@ -140,17 +174,11 @@ class TestPortability:
         assert fixture.file_to_change == tmp_path / "shop" / "delivery.py"
         assert fixture.file_to_change.is_file()
 
-    def test_fix_fragments_carry_no_line_terminator(self, tmp_path):
-        # Keeps the fix applicable to a working tree with LF or with CRLF.
-        fixture = make_fixture(tmp_path)
-
-        assert "\n" not in fixture.intended_fix.old + fixture.intended_fix.new
-
     def test_the_repo_does_not_give_the_fix_away(self, tmp_path):
         # A model under Repair has to derive the fix from the failing test.
         fixture = make_fixture(tmp_path)
 
-        for name in _git(fixture, "ls-files").splitlines():
+        for name in git(fixture.path, "ls-files").splitlines():
             content = (tmp_path / name).read_text(encoding="utf-8")
             assert fixture.intended_fix.new not in content, name
             assert ">=" not in content, name

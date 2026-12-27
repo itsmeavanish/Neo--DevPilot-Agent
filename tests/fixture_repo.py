@@ -32,7 +32,7 @@ from pathlib import Path
 _GIT_TIMEOUT_S = 60
 _TEST_TIMEOUT_S = 120
 
-# What the Repair loop sends down the paired command path, as argv (no shell).
+# What the Repair loop sends down the Agent channel, as argv (no shell).
 # `python` is on the Command policy allowlist, so it passes unchanged.
 TEST_COMMAND = ("python", "-m", "pytest", "-q")
 # The one test that fails before the fix, as a pytest node id.
@@ -48,18 +48,21 @@ class IntendedFix:
     file: str
     old: str
     new: str
-    summary: str
+
+    def __post_init__(self) -> None:
+        for fragment in (self.old, self.new):
+            if "\r" in fragment or "\n" in fragment:
+                raise ValueError(f"fix fragments must be single-line: {fragment!r}")
 
 
 INTENDED_FIX = IntendedFix(
     file="shop/delivery.py",
     old="if order_total > FREE_DELIVERY_FROM:",
     new="if order_total >= FREE_DELIVERY_FROM:",
-    summary="Free delivery starts AT Rs. 500, not above it: `>` becomes `>=`.",
 )
 
 # Every tracked file of the fixture repo, keyed by its repo-relative POSIX path.
-_FILES: dict[str, str] = {
+_REPO_FILES: dict[str, str] = {
     ".gitignore": "__pycache__/\n.pytest_cache/\n",
     "pyproject.toml": (
         "[project]\n"
@@ -121,13 +124,17 @@ def _run(
     )
 
 
-def _git(root: Path, *args: str) -> None:
-    """Run git in ``root`` without a shell, failing loudly on a non-zero exit."""
+def git(repo: Path, *args: str) -> str:
+    """Run git in ``repo`` without a shell, return its stdout, fail loudly.
+
+    The tests use this same helper for their read-only checks: under a hook
+    context a bare `git status` would silently report on the OUTER repository.
+    """
     # Drop the caller's git context: inside a hook GIT_DIR / GIT_INDEX_FILE
     # point at the OUTER repository, and `git add` would stage into it.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        _run(["git", *args], root, env, _GIT_TIMEOUT_S, check=True)
+        return _run(["git", *args], repo, env, _GIT_TIMEOUT_S, check=True).stdout
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"git {' '.join(args)} failed:\n{exc.stderr}") from exc
 
@@ -156,22 +163,25 @@ def make_fixture(root: Path) -> FixtureRepo:
     """
     if (root / ".git").exists():
         raise FileExistsError(f"make_fixture needs a fresh directory, not a repository: {root}")
-    for name, content in _FILES.items():
+    for name, content in _REPO_FILES.items():
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         # Bytes, not write_text: text mode would turn LF into CRLF on Windows.
         target.write_bytes(content.encode("utf-8"))
 
-    _git(root, "-c", "init.defaultBranch=main", "init", "--quiet")
-    # Local config: a CI runner has no global identity, and a dev machine may
-    # have a global signing key or line-ending setting that the fixture must
-    # neither depend on nor be blocked by.
-    _git(root, "config", "user.name", "Jarvis Fixture")
-    _git(root, "config", "user.email", "jarvis-fixture@example.invalid")
-    _git(root, "config", "commit.gpgsign", "false")
-    _git(root, "config", "core.autocrlf", "false")
-    _git(root, "add", "--", *_FILES)
-    _git(root, "commit", "--quiet", "-m", "Add the shop package with a delivery-fee rule and tests")
+    git(root, "-c", "init.defaultBranch=main", "init", "--quiet")
+    # Local config. A CI runner has no global identity, and a dev machine may
+    # have a global signing key, line-ending setting, or hooks path that the
+    # fixture must neither depend on nor be blocked by.
+    git(root, "config", "user.name", "Jarvis Fixture")
+    git(root, "config", "user.email", "jarvis-fixture@example.invalid")
+    git(root, "config", "commit.gpgsign", "false")
+    git(root, "config", "core.autocrlf", "false")
+    # Hooks live in an empty directory of the fixture's own: none run here.
+    (root / ".git" / "no-hooks").mkdir()
+    git(root, "config", "core.hooksPath", ".git/no-hooks")
+    git(root, "add", "--", *_REPO_FILES)
+    git(root, "commit", "--quiet", "-m", "Add the shop package with a delivery-fee rule and tests")
     return FixtureRepo(
         path=root, test_command=TEST_COMMAND, failing_test=FAILING_TEST, intended_fix=INTENDED_FIX
     )
@@ -184,19 +194,13 @@ def run_tests(fixture: FixtureRepo) -> subprocess.CompletedProcess[str]:
     interpreter running this process, so the fixture is exercised by the same
     pytest — ``python`` on PATH may be a different install.
     """
-    program, *args = fixture.test_command
     # The fixture's own run must be hermetic: a caller's PYTEST_ADDOPTS (say,
     # --junitxml from CI) would change its output and dirty its tree, and any
     # third-party plugin installed in the caller's interpreter would run its
     # session hooks inside it. The fixture needs no plugins at all.
     env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-    return _run(
-        [sys.executable if program == "python" else program, *args],
-        fixture.path,
-        env,
-        _TEST_TIMEOUT_S,
-    )
+    return _run([sys.executable, *fixture.test_command[1:]], fixture.path, env, _TEST_TIMEOUT_S)
 
 
 def apply_fix(fixture: FixtureRepo) -> None:
