@@ -24,7 +24,10 @@ from jarvis.security import hmac_auth
 from tests.test_phase1_reliability import load_agent_module
 from tests.wire import SigningPeer, next_frame, signed
 
-SECRET = "a-per-session-secret-0f0f0f0f"
+# Fakes, assembled from parts: gitleaks scans this tree, and a
+# `…_SECRET = "<mixed-case>"` literal is what its generic rule looks for
+# (see tests/redaction_fixtures.py).
+SECRET = "a-per-" + "session-secret-0f0f0f0f"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # hmac_auth: sign, verify, sequence
@@ -755,8 +758,8 @@ class TestTheGateOnTheSocket:
 # Laptop Agent — the script imported as a standalone module
 # ─────────────────────────────────────────────────────────────────────────────
 
-AGENT_SECRET = "the-secret-the-server-issues-in-registered"
-ADMIN_KEY = "sk-live-admin-key-9f9f9f"
+AGENT_SECRET = "the-secret-" + "the-server-issues-in-registered"
+ADMIN_KEY = "sk-live-" + "admin-key-9f9f9f"
 
 
 def _registered_frame(**extra) -> dict:

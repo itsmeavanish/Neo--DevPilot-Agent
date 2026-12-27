@@ -385,6 +385,8 @@ class AgentRegistry:
             "(Windows: w32tm /resync)."
         )
         request_id = message.get("request_id")
+        # Settled on this connection's own waiters, not via a registry lookup:
+        # the frame arrived here, and a superseded agent's are already settled.
         future = agent.pending_responses.pop(request_id, None)
         if future is not None and not future.done():
             future.set_result(protocol.failure(protocol.CLOCK_SKEW, error, request_id=request_id))

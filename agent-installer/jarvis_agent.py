@@ -284,17 +284,17 @@ class _RequestLedger:
         # Read at construction, so the module constants are the single source.
         self._capacity = DEDUPE_LEDGER_SIZE if capacity is None else capacity
         self._max_outcome_chars = DEDUPE_MAX_OUTCOME_CHARS if max_outcome_chars is None else max_outcome_chars
-        self._entries: "OrderedDict[str, dict]" = OrderedDict()
+        self._entries: "OrderedDict[str, _Run]" = OrderedDict()
 
     def begin(self, request_id):
         """Start `request_id`: None if it is new (the caller runs it), or the
-        entry of the run that already happened or is still going."""
+        run that already happened or is still going."""
         if not request_id:
             return None
-        entry = self._entries.get(request_id)
-        if entry is not None:
-            return entry
-        self._entries[request_id] = {"done": asyncio.Event(), "last": None, "outcome": None}
+        run = self._entries.get(request_id)
+        if run is not None:
+            return run
+        self._entries[request_id] = _Run()
         while len(self._entries) > self._capacity:
             self._entries.popitem(last=False)
         return None
@@ -304,9 +304,9 @@ class _RequestLedger:
         for a stream its end, for everything else its one reply."""
         if not request_id:
             return
-        entry = self._entries.get(request_id)
-        if entry is not None and not entry["done"].is_set():
-            entry["last"] = frame
+        run = self._entries.get(request_id)
+        if run is not None and not run.done.is_set():
+            run.last = frame
 
     def finish(self, request_id) -> None:
         """The handler for `request_id` is done: freeze what it answered and
@@ -314,14 +314,23 @@ class _RequestLedger:
         a frame with no id) are a no-op."""
         if not request_id:
             return
-        entry = self._entries.get(request_id)
-        if entry is None or entry["done"].is_set():
+        run = self._entries.get(request_id)
+        if run is None or run.done.is_set():
             return
-        last = entry["last"]
-        if last is not None and len(json.dumps(last)) <= self._max_outcome_chars:
-            entry["outcome"] = last
-        entry["last"] = None
-        entry["done"].set()
+        if run.last is not None and len(json.dumps(run.last)) <= self._max_outcome_chars:
+            run.outcome = run.last
+        run.last = None
+        run.done.set()
+
+
+class _Run:
+    """One request id's handling: whether it is over (`done`), the last frame
+    it sent while it ran, and — once over — the outcome kept for duplicates."""
+
+    def __init__(self):
+        self.done = asyncio.Event()
+        self.last = None
+        self.outcome = None
 
 
 # ── Transport security (#24) ────────────────────────────────────────────────
@@ -611,6 +620,10 @@ def _spawn_error_type(error: Exception, cwd) -> str:
 
 
 class JarvisAgent:
+    # The Admin key, when one is configured. A class-level default so `log()`
+    # can redact it on any instance, however it was built.
+    _api_key = None
+
     def __init__(self):
         # The server URL is judged before anything is dialled: a clear-text
         # remote server is refused outright (see websocket_url).
@@ -659,10 +672,10 @@ class JarvisAgent:
 
     def log(self, msg, level="INFO"):
         # The Admin key is never printed, whatever ends up in a message — a
-        # library's exception may repeat the header it rejected.
-        key = getattr(self, "_api_key", None)
-        if key:
-            msg = str(msg).replace(key, "<api-key>")
+        # library's exception may repeat the header it rejected. Whatever is
+        # left still goes through the URL sanitiser (#53).
+        if self._api_key:
+            msg = str(msg).replace(self._api_key, "<api-key>")
         ts = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts}] [{level}] {_redact_urls(msg)}")
     async def connect(self):
@@ -1321,14 +1334,16 @@ class JarvisAgent:
         gets nothing, so the original request is not answered twice.
         """
         reason, offset = refusal
-        self._rejected[reason] = self._rejected.get(reason, 0) + 1
+        count = self._rejected.get(reason, 0) + 1
+        self._rejected[reason] = count
         if not isinstance(frame, dict):
-            self.log(f"Refused a frame from the server that is not a JSON object", "WARN")
+            self.log(f"Refused a frame from the server that is not a JSON object "
+                     f"[{count} this session]", "WARN")
             return
         kind = frame.get("type")
         request_id = frame.get("request_id")
         if reason == "clock_skew":
-            self._log_clock_skew(offset, frame)
+            self._log_clock_skew(offset, frame, count)
             if request_id:
                 seconds = int(round(offset))
                 await self._send(_reply_failure(
@@ -1339,16 +1354,18 @@ class JarvisAgent:
                     clock_offset_seconds=seconds,
                 ))
         elif reason == "bad_sequence":
-            self.log(f"Refused a replayed or out-of-order frame from the server ({kind})", "WARN")
+            self.log(f"Refused a replayed or out-of-order frame from the server ({kind}) "
+                     f"[{count} this session]", "WARN")
         else:
-            self.log(f"Refused {reason} frame from the server ({kind}); not acting on it", "WARN")
+            self.log(f"Refused {reason} frame from the server ({kind}); not acting on it "
+                     f"[{count} this session]", "WARN")
             if request_id:
                 await self._send(_reply_failure(
                     "error", request_id, ERR_UNAUTHORIZED,
                     f"Unauthorized: the message is {reason.replace('_', ' ')}",
                 ))
 
-    def _log_clock_skew(self, offset, frame: dict) -> None:
+    def _log_clock_skew(self, offset, frame: dict, count: int) -> None:
         """Say it once, with the number; then once per interval. Until the
         clock is synced every frame from the server is refused, so this is
         the one line that explains a laptop that looks dead."""
@@ -1362,13 +1379,14 @@ class JarvisAgent:
         self.log(
             f"CLOCK SKEW: this laptop's clock is {abs(seconds)} s "
             f"{'behind' if seconds > 0 else 'ahead of'} the server's; its frames cannot be "
-            f"verified until it is synced (Windows: w32tm /resync).{said}", "ERROR")
+            f"verified until it is synced (Windows: w32tm /resync). "
+            f"[{count} frames refused this session]{said}", "ERROR")
 
-    async def _answer_duplicate(self, data: dict, request_id, prior: dict) -> None:
+    async def _answer_duplicate(self, data: dict, request_id, run: "_Run") -> None:
         """A request id that has run before: answer with that outcome — once
         it exists — instead of running the command again."""
-        await prior["done"].wait()
-        outcome = prior["outcome"]
+        await run.done.wait()
+        outcome = run.outcome
         if outcome is None:
             reply_type = "stream_end" if data.get("type") == "execute_stream" else "error"
             outcome = _reply_failure(

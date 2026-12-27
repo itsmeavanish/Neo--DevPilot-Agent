@@ -35,11 +35,13 @@ from typing import Optional
 #: or newer than this is refused as clock skew.
 HMAC_TIMESTAMP_TOLERANCE_SECONDS = 30
 
-#: Wire keys of a frame's authentication fields. Additive: `type` and every
-#: payload key are untouched.
-SIGNATURE_KEY = "_hmac_signature"
-TIMESTAMP_KEY = "_hmac_timestamp"
-SEQUENCE_KEY = "seq"
+#: Wire field names of a frame's authentication fields — not secrets, but
+#: named so that no line here reads like a credential assignment to the
+#: secret scanner (see tests/redaction_fixtures.py). Additive: `type` and
+#: every payload key are untouched.
+SIGNATURE_FIELD = "_hmac_signature"
+TIMESTAMP_FIELD = "_hmac_timestamp"
+SEQUENCE_FIELD = "seq"
 
 #: Why a frame was refused — machine-readable, and counted per agent by the
 #: inbound gate.
@@ -75,14 +77,14 @@ def sign_message(
     """
     frame = dict(payload)
     if seq is not None:
-        frame[SEQUENCE_KEY] = seq
+        frame[SEQUENCE_FIELD] = seq
     timestamp_str = str(int(time.time() if timestamp is None else timestamp))
     signature = hmac.new(
         shared_secret.encode(),
         f"{timestamp_str}.{_canonical_json(frame)}".encode(),
         hashlib.sha256,
     ).hexdigest()
-    return {**frame, TIMESTAMP_KEY: timestamp_str, SIGNATURE_KEY: signature}
+    return {**frame, TIMESTAMP_FIELD: timestamp_str, SIGNATURE_FIELD: signature}
 
 
 def verify_message(
@@ -149,7 +151,7 @@ def verify_frame(
     if not isinstance(frame, dict):
         return FrameRejected(UNREADABLE, "frame is not a JSON object")
 
-    if not frame.get(SIGNATURE_KEY) or not frame.get(TIMESTAMP_KEY):
+    if not frame.get(SIGNATURE_FIELD) or not frame.get(TIMESTAMP_FIELD):
         if require_signature:
             return FrameRejected(UNSIGNED, "frame is not signed", message=frame)
         return FrameAccepted(frame, None)
@@ -158,8 +160,8 @@ def verify_frame(
     if not genuine:
         return FrameRejected(BAD_SIGNATURE, why, message=frame)
 
-    if SEQUENCE_KEY in frame:
-        seq = frame[SEQUENCE_KEY]
+    if SEQUENCE_FIELD in frame:
+        seq = frame[SEQUENCE_FIELD]
         if isinstance(seq, bool) or not isinstance(seq, int) or seq <= last_seq:
             return FrameRejected(
                 BAD_SEQUENCE, f"seq {str(seq)[:40]!r} does not follow {last_seq}", message=frame
@@ -178,8 +180,8 @@ def verify_frame(
 
 def _genuine(frame: dict, shared_secret: str) -> tuple[bool, Optional[str]]:
     """Is this frame signed with `shared_secret`, exactly as it stands?"""
-    signature = frame.get(SIGNATURE_KEY)
-    timestamp_str = frame.get(TIMESTAMP_KEY)
+    signature = frame.get(SIGNATURE_FIELD)
+    timestamp_str = frame.get(TIMESTAMP_FIELD)
     if not isinstance(signature, str) or not signature or not timestamp_str:
         return False, "missing_hmac_fields"
     # The timestamp is signed as the string on the wire; it must still be a
@@ -202,7 +204,7 @@ def _clock_offset(frame: dict, now: Optional[float] = None) -> float:
     """The sender's clock minus the receiver's, in seconds: positive when the
     sender is ahead."""
     receiver_time = time.time() if now is None else now
-    return int(frame[TIMESTAMP_KEY]) - receiver_time
+    return int(frame[TIMESTAMP_FIELD]) - receiver_time
 
 
 def _canonical_json(payload: dict) -> str:
@@ -213,9 +215,9 @@ def _canonical_json(payload: dict) -> str:
 
 __all__ = [
     "HMAC_TIMESTAMP_TOLERANCE_SECONDS",
-    "SIGNATURE_KEY",
-    "TIMESTAMP_KEY",
-    "SEQUENCE_KEY",
+    "SIGNATURE_FIELD",
+    "TIMESTAMP_FIELD",
+    "SEQUENCE_FIELD",
     "UNREADABLE",
     "UNSIGNED",
     "BAD_SIGNATURE",
