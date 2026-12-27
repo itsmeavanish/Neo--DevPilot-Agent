@@ -27,12 +27,14 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   issued after a successful pairing. Stored hashed on the Backend, in SecureStore on the
   phone.
 - **Admin key** — the owner's credential, and the only thing that authorizes owner-only
-  actions (changing the Backend's LLM key, reading or rotating the FreeLLM key). On the
-  Backend it is the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key`
-  header; on the Router it is the env var `FREELLM_ADMIN_KEY`, sent by its dashboard as a
-  bearer token. Surrounding whitespace is never part of it: a whitespace-only value is
-  "not configured", and owner-only routes then fail closed (503) rather than run open.
-  It is never the FreeLLM key.
+  actions (changing the Backend's LLM key; on the Router, every admin API route and the
+  dashboard — reading or rotating the FreeLLM key, provider keys, the fallback chain,
+  analytics, key health; only the `/api/ping` liveness probe is public). On the Backend it is
+  the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key` header; on the
+  Router it is the env var `FREELLM_ADMIN_KEY`, sent by its dashboard as a bearer token.
+  Surrounding whitespace is never part of it: a whitespace-only value is "not configured",
+  and owner-only routes then fail closed (503) rather than run open. It is never the FreeLLM
+  key, and it is not a proxy credential: `/v1/*` does not accept it.
 - **FreeLLM key** — the Router's own `freellmapi-…` bearer key, which the Backend presents
   to the Router (`JARVIS_FREELLM_API_KEY`). A secret the owner protects, not a credential
   for owner-only routes: it unlocks nothing by itself.
