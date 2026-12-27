@@ -65,7 +65,7 @@ export class OpenAICompatProvider extends BaseProvider {
 
     if (!res.ok) throw await this.httpError(res);
 
-    const data = await res.json() as ChatCompletionResponse;
+    const data = await this.readJson<ChatCompletionResponse>(res);
     normalizeChoices(data);
     data._routed_via = { platform: this.platform, model: modelId };
     return data;
@@ -99,31 +99,9 @@ export class OpenAICompatProvider extends BaseProvider {
 
     if (!res.ok) throw await this.httpError(res);
 
-    const reader = res.body?.getReader();
-    if (!reader) throw new Error('No response body');
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await this.readChunk(reader);
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-        const data = trimmed.slice(6);
-        if (data === '[DONE]') return;
-        try {
-          yield JSON.parse(data) as ChatCompletionChunk;
-        } catch {
-          // Skip malformed chunks
-        }
-      }
+    for await (const frame of this.readSse<ChatCompletionChunk>(res)) {
+      if (frame.done) return;
+      yield frame.json;
     }
   }
 
