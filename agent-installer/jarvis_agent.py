@@ -5,15 +5,21 @@ Connect your laptop to JARVIS mobile app.
 """
 import asyncio
 import json
+import ntpath
 import os
 import platform
+import posixpath
+import re
+import secrets
+import shutil
+import signal
 import subprocess
 import sys
-import secrets
-import signal
-from datetime import datetime
+from datetime import datetime, timezone
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Optional
 # Auto-install dependencies
 for pkg in ["websockets", "psutil"]:
     try:
@@ -34,6 +40,10 @@ PAIRING_CODE_FILE = CONFIG_DIR / "pairing_code"
 # Knowing the pairing code alone can no longer steal this laptop's session.
 DEVICE_TOKEN_FILE = CONFIG_DIR / "device_token"
 API_KEY_FILE = CONFIG_DIR / "api_key"
+# The laptop user's own policy (approved roots + grants) and the local audit
+# trail — see "On-laptop enforcement" at the bottom of this file.
+POLICY_FILE = CONFIG_DIR / "approved_roots.json"
+AUDIT_FILE = CONFIG_DIR / "audit.log"
 
 
 def get_api_key():
@@ -71,12 +81,13 @@ PAIRING_CODE = get_pairing_code()
 # but its own and only sends the message types declared below. Bump the
 # version with every incompatible change, together with the server's
 # `jarvis.devices.protocol`.
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 # Shown to the phone/ops in the device list — bump with each agent release.
-AGENT_VERSION = "3.0.0"
-# Every message type this agent handles — sent as its capabilities at
-# `register`. The server sends nothing else. Keep in step with the dispatch
-# table in handle_message(): tests/test_protocol_handshake.py checks both.
+AGENT_VERSION = "4.0.0"
+# Every message type this agent CAN handle. What it declares at `register`
+# is the granted subset of these (see `granted_types`): the server sends
+# nothing else. Keep in step with the dispatch table in handle_message():
+# tests/test_protocol_handshake.py checks both.
 CAPABILITIES = [
     "ping",
     "execute",
@@ -117,7 +128,9 @@ def build_register_message(hostname, platform_name, device_id, device_token=None
         "pairing_code": device_id,
         "protocol_version": PROTOCOL_VERSION,
         "agent_version": AGENT_VERSION,
-        "capabilities": list(CAPABILITIES),
+        # Only what the laptop user has granted: the server's capability gate
+        # then refuses to send the rest without a round trip.
+        "capabilities": sorted(granted_types()),
     }
     if device_token:
         msg["device_token"] = device_token
@@ -280,6 +293,8 @@ ERR_TIMEOUT = "timeout"
 ERR_SPAWN_FAILED = "spawn_failed"
 ERR_UNAUTHORIZED = "unauthorized"
 ERR_UNSUPPORTED_CAPABILITY = "unsupported_capability"
+ERR_WORKSPACE_NOT_APPROVED = "workspace_not_approved"  # outside every approved root
+ERR_GRANT_REQUIRED = "grant_required"  # the laptop user has not granted this
 
 
 def _failure(error_type: str, error: str, **extra) -> dict:
@@ -314,35 +329,54 @@ class _InvalidCwd(ValueError):
     """The server named a working directory that is not one on this laptop."""
 
 
-def _working_dir(cwd) -> "str | None":
+class _Refused(Exception):
+    """The laptop's policy refuses a request. Carries the typed error the
+    server gets (`error_type`) and the human-readable `message`."""
+
+    def __init__(self, error_type: str, message: str):
+        super().__init__(message)
+        self.error_type = error_type
+        self.message = message
+
+
+class _ExecutableNotFound(Exception):
+    """Nothing on this laptop answers to the program the agent channel asked for."""
+
+
+def _working_dir(cwd, required: bool = False) -> "str | None":
     """The directory a command must run in, or None for the agent's own.
 
-    Only this laptop can see its own filesystem, so this is where a `cwd` is
-    judged. It has to be absolute — a relative one would resolve against
-    wherever the agent happened to be started, and the autostart task and a
-    manual launch do not start in the same place — and it has to name an
-    existing directory. `~` is expanded here, not on the server. Anything
-    else raises _InvalidCwd: a cwd the server should not have sent is
-    answered, never left to time out.
-    """
-    if cwd is None:
+    Only this laptop can see its own filesystem and its own approved roots,
+    so this is where a `cwd` is judged. It has to be absolute — a relative
+    one would resolve against wherever the agent happened to be started, and
+    the autostart task and a manual launch do not start in the same place —
+    it has to sit inside an approved root (`resolve_in_approved_root`), and
+    it has to name an existing directory. `~` is expanded here, not on the
+    server. Anything else raises: _InvalidCwd for a cwd the server should
+    never have sent, _Refused for one the laptop user has not approved.
+
+    `required` is the agent channel: an agent-channel command always runs
+    inside an approved root, so a missing cwd is refused rather than run in
+    whatever directory the agent itself was started from. The manual
+    terminal may omit it (the phone app never sends one)."""
+    if cwd is None or (isinstance(cwd, str) and not cwd.strip()):
+        if required:
+            raise _Refused(ERR_WORKSPACE_NOT_APPROVED, _cwd_required_message())
         return None
-    if not isinstance(cwd, str) or not cwd.strip():
-        raise _InvalidCwd("must be a non-empty path")
-    if any(ord(ch) < 32 or ch == "\x7f" for ch in cwd):
-        raise _InvalidCwd("contains control characters")
+    if not isinstance(cwd, str):
+        raise _InvalidCwd("must be a path")
+    resolved, failure = resolve_in_approved_root(cwd)
+    if failure:
+        error_type, message = failure
+        if error_type == ERR_INVALID_REQUEST:
+            raise _InvalidCwd(message)
+        raise _Refused(error_type, message)
     try:
-        path = Path(cwd).expanduser()
-        if not path.is_absolute():
-            raise _InvalidCwd("must be an absolute path")
-        if not path.is_dir():
+        if not Path(resolved).is_dir():
             raise _InvalidCwd(f"not an existing directory: {cwd[:256]}")
-    except _InvalidCwd:
-        raise
-    except (RuntimeError, OSError, ValueError) as e:
-        # `~nobody` (no such home), a path the OS rejects outright.
+    except OSError as e:
         raise _InvalidCwd(f"cannot be used as a directory ({e})") from e
-    return str(path)
+    return resolved
 
 
 def _spawn_error_type(error: Exception, cwd) -> str:
@@ -461,30 +495,29 @@ class JarvisAgent:
                 f"The server refused this agent ({AGENT_VERSION}) as it is. "
                 "Update the agent and restart it.", "ERROR")
 
-    async def execute(self, cmd, timeout=120, cwd=None):
-        """Run a shell command, optionally inside `cwd` (a directory on this
-        laptop). Failures are typed: `error_type` says which kind."""
-        self.log(f"Running: {cmd[:60]}...")
-        # Defense in depth: the server canonicalizes agent commands, but
-        # this agent never trusts the channel blindly. Embedded control
-        # characters are refused outright.
-        if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
-            return _failure(ERR_REJECTED_COMMAND, "Rejected: control characters in command")
+    async def execute(self, data: dict, request_id=None):
+        """`execute`: one command on the laptop, on one of two channels.
+
+        origin "agent" — an allow-listed argv, run without a shell, inside an
+                         approved root (the Backend's policy is the first
+                         line; `check_agent_argv` is the second)
+        origin "human" — the phone's manual terminal: a shell string, kept
+                         as typed, needs the `manual_terminal` grant, and is
+                         logged as origin: human
+        Failures are typed: `error_type` says which kind."""
+        timeout = _clamp_timeout(data.get("timeout"), DEFAULT_EXECUTE_TIMEOUT)
         try:
-            workdir = _working_dir(cwd)
-        except _InvalidCwd as e:
-            return _failure(ERR_INVALID_CWD, f"Invalid cwd: {e}")
+            spec = _authorise_command(data)
+        except (_Refused, _InvalidCwd) as e:
+            self._audit_refusal(data, request_id, e)
+            return _command_failure(e)
+        self.log(f"Running [{spec.origin}]: {spec.summary()}")
+        self._audit_command(spec, request_id)
         proc = None
         try:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                shell=True,
-                cwd=workdir,
-                **_OWN_SESSION,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+            proc = await self._spawn(spec)
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(spec.stdin_bytes), timeout)
             return {
                 "success": proc.returncode == 0,
                 "stdout": _decode_output(stdout),
@@ -494,34 +527,44 @@ class JarvisAgent:
         except asyncio.TimeoutError:
             error = await _timeout_report(proc, timeout)
             return _failure(ERR_TIMEOUT, error)
+        except _ExecutableNotFound as e:
+            return _failure(ERR_SPAWN_FAILED, str(e))
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 await _kill_and_reap(proc)
-            return _failure(_spawn_error_type(e, cwd), str(e))
+            return _failure(_spawn_error_type(e, spec.cwd), str(e))
 
-    async def execute_stream(self, cmd, timeout=300, request_id=None, cwd=None):
-        """Streaming variant of execute: emit stream_chunk per stdout line and
-        a final stream_end. Used by the Claude Code relay for live output."""
-        if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
-            await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure(ERR_REJECTED_COMMAND, "Rejected: control characters")})
-            return
+    async def execute_stream(self, data: dict, request_id=None):
+        """Streaming variant of execute (same two channels, same policy):
+        emit stream_chunk per stdout line and a final stream_end. Used for
+        live output from a long-running agent-channel program."""
+        timeout = _clamp_timeout(data.get("timeout"), DEFAULT_STREAM_TIMEOUT)
         try:
-            workdir = _working_dir(cwd)
-        except _InvalidCwd as e:
+            spec = _authorise_command(data)
+        except (_Refused, _InvalidCwd) as e:
+            self._audit_refusal(data, request_id, e)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure(ERR_INVALID_CWD, f"Invalid cwd: {e}")})
+                              **_command_failure(e)})
             return
+        self.log(f"Running [{spec.origin}]: {spec.summary()}")
+        self._audit_command(spec, request_id)
+
+        async def emit(line: str) -> None:
+            await self._send({
+                "type": "stream_chunk",
+                "request_id": request_id,
+                "data": line,
+            })
+
+        result = await self._stream(spec, timeout, emit)
+        await self._send({"type": "stream_end", "request_id": request_id, **result})
+
+    async def _stream(self, spec: "_Command", timeout: float, emit) -> dict:
+        """Run `spec`, handing every stdout line to `emit`; the body of the
+        final stream_end (a success, or a typed failure)."""
         proc = None
         try:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                shell=True,
-                cwd=workdir,
-                **_OWN_SESSION,
-            )
+            proc = await self._spawn(spec)
             stderr_task = asyncio.create_task(proc.stderr.read())
             # Deadline caps EVERY readline, so a silent process (output
             # redirected to a file) can't stream unbounded — the timeout
@@ -537,42 +580,81 @@ class JarvisAgent:
                     raise asyncio.TimeoutError
                 if not line:
                     break
-                await self._send({
-                    "type": "stream_chunk",
-                    "request_id": request_id,
-                    "data": _decode_output(line).rstrip("\r\n"),
-                })
+                await emit(_decode_output(line).rstrip("\r\n"))
             await proc.wait()
-            await self._send({
-                "type": "stream_end",
-                "request_id": request_id,
+            return {
                 "success": proc.returncode == 0,
                 "stderr": _decode_output(await stderr_task),
                 "exit_code": proc.returncode,
-            })
+            }
         except asyncio.TimeoutError:
             error = await _timeout_report(proc, timeout)
-            await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure(ERR_TIMEOUT, error)})
+            return _failure(ERR_TIMEOUT, error)
+        except _ExecutableNotFound as e:
+            return _failure(ERR_SPAWN_FAILED, str(e))
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 await _kill_and_reap(proc)
-            await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure(_spawn_error_type(e, cwd), str(e))})
+            return _failure(_spawn_error_type(e, spec.cwd), str(e))
+
+    async def _spawn(self, spec: "_Command"):
+        """Start an authorised command: argv, no shell, on the agent channel;
+        the human's own shell line on the manual terminal."""
+        if spec.origin == ORIGIN_AGENT:
+            # `shutil.which` finds the .cmd shims Windows keeps for npm,
+            # code, claude...; a bare name would not.
+            program = shutil.which(spec.argv[0])
+            if program is None:
+                raise _ExecutableNotFound(f"Executable not found on PATH: {spec.argv[0]}")
+            return await asyncio.create_subprocess_exec(
+                program,
+                *spec.argv[1:],
+                stdin=asyncio.subprocess.PIPE if spec.stdin_bytes is not None
+                else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=spec.cwd,
+                **_OWN_SESSION,
+            )
+        return await asyncio.create_subprocess_shell(
+            spec.command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            shell=True,
+            cwd=spec.cwd,
+            **_OWN_SESSION,
+        )
+
+    def _audit_command(self, spec: "_Command", request_id) -> None:
+        _audit("command", origin=spec.origin, request_id=request_id,
+               **spec.audit_fields())
+
+    def _audit_refusal(self, data: dict, request_id, refusal: Exception) -> None:
+        _audit(
+            "command_refused", origin=data.get("origin") if isinstance(data.get("origin"), str) else None,
+            request_id=request_id,
+            error_type=getattr(refusal, "error_type", ERR_INVALID_CWD),
+            error=str(refusal)[:500],
+            command=_bounded(data.get("command")), argv=data.get("argv") if isinstance(data.get("argv"), list) else None,
+            cwd=_bounded(data.get("cwd")),
+        )
 
     async def _reply_directory_list(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
         show_hidden = bool(data.get("show_hidden", False))
-        path = Path(raw).expanduser()
-        try:
-            path = path.resolve()
-        except OSError:
-            pass
+        path, failure = resolve_in_approved_root(raw)
+        if failure:
+            await self._send(_reply_failure(
+                "directory_listing", request_id, failure[0], failure[1],
+                path=_bounded(raw), files=[], count=0,
+            ))
+            return
+        path = Path(path)
 
         if not path.exists():
             await self._send(_reply_failure(
                 "directory_listing", request_id, ERR_NOT_FOUND, f"Path not found: {raw}",
-                path=raw, files=[], count=0,
+                path=_bounded(raw), files=[], count=0,
             ))
             return
         if not path.is_dir():
@@ -623,12 +705,19 @@ class JarvisAgent:
         raw = (data.get("path") or "").strip()
         max_lines = int(data.get("max_lines") or 500)
         max_lines = max(1, min(max_lines, 50_000))
-        path = Path(raw).expanduser()
+        path, failure = resolve_in_approved_root(raw)
+        if failure:
+            await self._send(_reply_failure(
+                "file_content", request_id, failure[0], failure[1],
+                path=_bounded(raw), content="", lines=0, language="text", size=0,
+            ))
+            return
+        path = Path(path)
 
         if not path.exists() or not path.is_file():
             await self._send(_reply_failure(
                 "file_content", request_id, ERR_NOT_FOUND, f"File not found: {raw}",
-                path=raw, content="", lines=0, language="text", size=0,
+                path=_bounded(raw), content="", lines=0, language="text", size=0,
             ))
             return
 
@@ -663,28 +752,12 @@ class JarvisAgent:
                     "type": "file_content",
                     "request_id": request_id,
                     "success": True,
-                    "path": str(path.resolve() if path.exists() else path),
+                    "path": str(path),
                     "content": content,
                     "lines": len(all_lines),
                     "language": _detect_language(str(path)),
                     "size": size,
                 })
-
-    def _path_write_blocked(self, path: Path) -> str | None:
-        norm = str(path).replace("/", "\\").lower()
-        blocked = [
-            "c:\\windows",
-            "c:\\program files",
-            "c:\\program files (x86)",
-            "/etc",
-            "/usr",
-            "/bin",
-            "/sbin",
-        ]
-        for prefix in blocked:
-            if norm.startswith(prefix.replace("/", "\\")):
-                return f"Cannot write to protected directory: {prefix}"
-        return None
 
     async def _reply_file_write(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
@@ -693,28 +766,23 @@ class JarvisAgent:
 
         if content is None:
             await self._send(_reply_failure(
-                "file_result", request_id, ERR_INVALID_REQUEST, "content is required", path=raw,
+                "file_result", request_id, ERR_INVALID_REQUEST, "content is required", path=_bounded(raw),
             ))
             return
 
-        path = Path(raw).expanduser()
-        try:
-            path = path.resolve()
-        except OSError:
-            pass
-
-        blocked = self._path_write_blocked(path)
-        if blocked:
+        # Writes are contained the same way as every other file operation:
+        # inside an approved root, never by a block-list of system folders.
+        resolved, failure = resolve_in_approved_root(raw)
+        if failure:
             await self._send(_reply_failure(
-                "file_result", request_id, ERR_PERMISSION_DENIED, blocked, path=raw,
+                "file_result", request_id, failure[0], failure[1], path=_bounded(raw),
             ))
             return
+        path = Path(resolved)
 
         backup_path = None
         try:
             if create_backup and path.is_file():
-                import shutil
-
                 backup_path = str(path) + ".backup"
                 shutil.copy2(path, backup_path)
 
@@ -736,19 +804,25 @@ class JarvisAgent:
                 "file_result", request_id, ERR_PERMISSION_DENIED, "Permission denied", path=str(path),
             ))
         except OSError as e:
-            await self._send(_reply_failure("file_result", request_id, ERR_IO_ERROR, str(e), path=raw))
+            await self._send(_reply_failure("file_result", request_id, ERR_IO_ERROR, str(e), path=_bounded(raw)))
 
     async def _reply_project_info(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
-        path = Path(raw).expanduser()
+        resolved, failure = resolve_in_approved_root(raw)
+        if failure:
+            await self._send(_reply_failure(
+                "project_info_result", request_id, failure[0], failure[1], path=_bounded(raw),
+            ))
+            return
+        path = Path(resolved)
         if not path.exists():
             await self._send(_reply_failure(
-                "project_info_result", request_id, ERR_NOT_FOUND, f"Path not found: {raw}", path=raw,
+                "project_info_result", request_id, ERR_NOT_FOUND, f"Path not found: {raw}", path=_bounded(raw),
             ))
             return
         if not path.is_dir():
             await self._send(_reply_failure(
-                "project_info_result", request_id, ERR_NOT_A_DIRECTORY, f"Not a directory: {raw}", path=raw,
+                "project_info_result", request_id, ERR_NOT_A_DIRECTORY, f"Not a directory: {raw}", path=_bounded(raw),
             ))
             return
 
@@ -794,7 +868,6 @@ class JarvisAgent:
     async def _reply_file_search(self, data: dict, request_id: str | None):
         """Search files for a text pattern using subprocess grep/findstr."""
         query = (data.get("query") or "").strip()
-        search_path = (data.get("path") or ".").strip()
         max_results = int(data.get("max_results") or 50)
         case_sensitive = bool(data.get("case_sensitive", False))
         file_pattern = data.get("file_pattern")  # e.g. "*.py"
@@ -806,7 +879,15 @@ class JarvisAgent:
             ))
             return
 
-        path = Path(search_path).expanduser()
+        search_path = (data.get("path") or "").strip()
+        resolved, failure = resolve_in_approved_root(search_path)
+        if failure:
+            await self._send(_reply_failure(
+                "search_result", request_id, failure[0], failure[1],
+                results=[], total_matches=0,
+            ))
+            return
+        path = Path(resolved)
         if not path.exists():
             await self._send(_reply_failure(
                 "search_result", request_id, ERR_NOT_FOUND, f"Path not found: {search_path}",
@@ -817,9 +898,8 @@ class JarvisAgent:
         results = []
         try:
             # Try ripgrep first, fall back to grep/findstr
-            import shutil as _shutil
-            rg_path = _shutil.which("rg")
-            grep_path = _shutil.which("grep")
+            rg_path = shutil.which("rg")
+            grep_path = shutil.which("grep")
 
             if rg_path:
                 cmd = [rg_path, "--line-number", "--no-heading", "--color=never",
@@ -838,39 +918,14 @@ class JarvisAgent:
                     cmd.extend(["--include", file_pattern])
                 cmd.extend([query, str(path)])
             elif platform.system() == "Windows":
-                # Fallback: findstr on Windows
-                flags = "/S /N"
+                # Fallback: findstr on Windows — as argv, never through a
+                # shell: the query is the caller's text.
+                cmd = ["findstr", "/S", "/N"]
                 if not case_sensitive:
-                    flags += " /I"
-                cmd_str = f'findstr {flags} "{query}" "{str(path)}\\*.*"'
-                proc = await asyncio.create_subprocess_shell(
-                    cmd_str,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-                output = stdout.decode("utf-8", errors="replace")
-                for line in output.splitlines()[:max_results]:
-                    # findstr: filename:linenum:content
-                    parts = line.split(":", 2)
-                    if len(parts) >= 3:
-                        results.append({
-                            "file": parts[0],
-                            "line": int(parts[1]) if parts[1].isdigit() else 0,
-                            "content": parts[2].strip(),
-                            "match_start": 0,
-                            "match_end": 0,
-                        })
-                await self._send({
-                    "type": "search_result",
-                    "request_id": request_id,
-                    "success": True,
-                    "results": results,
-                    "total_matches": len(results),
-                })
-                return
+                    cmd.append("/I")
+                cmd.extend([query, str(path) + "\\*.*"])
             else:
-                cmd = ["grep", "-rn", query, str(path)]
+                raise RuntimeError("no search tool on this laptop (rg, grep or findstr)")
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -878,16 +933,18 @@ class JarvisAgent:
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-            output = stdout.decode("utf-8", errors="replace")
+            output = _decode_output(stdout)
 
             for line in output.splitlines()[:max_results]:
-                # rg/grep: filename:linenum:content
-                parts = line.split(":", 2)
-                if len(parts) >= 3:
+                # rg / grep / findstr all print `file:line:content`. The file
+                # may itself hold a colon (a Windows drive letter), so the
+                # line number is what marks the boundary.
+                match = re.match(r"^(.*?):(\d+):(.*)$", line)
+                if match:
                     results.append({
-                        "file": parts[0],
-                        "line": int(parts[1]) if parts[1].isdigit() else 0,
-                        "content": parts[2].strip(),
+                        "file": match.group(1),
+                        "line": int(match.group(2)),
+                        "content": match.group(3).strip(),
                         "match_start": 0,
                         "match_end": 0,
                     })
@@ -915,12 +972,14 @@ class JarvisAgent:
     async def handle_message(self, msg):
         try:
             data = json.loads(msg)
+            if not isinstance(data, dict):
+                raise ValueError("a message must be a JSON object")
             msg_type = data.get("type")
             request_id = data.get("request_id")
 
             # Authenticate message
             if data.get("session_token") != self.session_token:
-                self.log(f"Unauthorized message received (invalid token): {msg_type}", "ERROR")
+                self.log(f"Unauthorized message received (invalid token): {_describe(msg_type)}", "ERROR")
                 # Still reply with an error if there's a request_id
                 if request_id:
                     await self._send(_reply_failure(
@@ -930,24 +989,31 @@ class JarvisAgent:
 
             if msg_type == "ping":
                 await self._send({"type": "pong", "request_id": request_id})
+                return
 
-            elif msg_type == "execute":
-                result = await self.execute(
-                    data.get("command", ""),
-                    data.get("timeout", 120),
-                    cwd=data.get("cwd"),
-                )
+            # Capabilities and grants hold on this end too: the server
+            # promised to send only what this agent declared at register, and
+            # what it declared is what the laptop user has granted. A type
+            # that is neither — never declared, or revoked since — gets a
+            # typed refusal rather than a handler.
+            if not (isinstance(msg_type, str) and msg_type in granted_types()):
+                self.log(f"Refusing message type this agent does not handle: {_describe(msg_type)}", "WARN")
+                if request_id:
+                    await self._send(_reply_failure(
+                        "error", request_id, ERR_UNSUPPORTED_CAPABILITY,
+                        f"Agent {AGENT_VERSION} does not handle '{_describe(msg_type)}' "
+                        "(not a granted capability on this laptop)",
+                    ))
+                return
+
+            if msg_type == "execute":
+                result = await self.execute(data, request_id)
                 result["type"] = "result"
                 result["request_id"] = request_id
                 await self._send(result)
 
             elif msg_type == "execute_stream":
-                await self.execute_stream(
-                    data.get("command", ""),
-                    data.get("timeout", 300),
-                    request_id=request_id,
-                    cwd=data.get("cwd"),
-                )
+                await self.execute_stream(data, request_id)
 
             elif msg_type == "directory_list":
                 await self._reply_directory_list(data, request_id)
@@ -968,13 +1034,13 @@ class JarvisAgent:
                 await self._reply_telemetry(request_id)
 
             else:
-                # Capabilities hold on this end too: the server promised to
-                # send only what this agent declared at register.
-                self.log(f"Refusing message type this agent does not handle: {msg_type}", "WARN")
+                # Granted at register but no handler below: keep the reply
+                # typed rather than letting the server wait out a timeout.
+                self.log(f"No handler for granted message type: {_describe(msg_type)}", "WARN")
                 if request_id:
                     await self._send(_reply_failure(
                         "error", request_id, ERR_UNSUPPORTED_CAPABILITY,
-                        f"Agent {AGENT_VERSION} does not handle '{msg_type}'",
+                        f"Agent {AGENT_VERSION} does not handle '{_describe(msg_type)}'",
                     ))
 
         except Exception as e:
@@ -1112,12 +1178,670 @@ class JarvisAgent:
                 except KeyboardInterrupt:
                     self.running = False
 
-def main():
+
+# ═════════════════════════════════════════════════════════════════════════════
+# On-laptop enforcement
+#
+# The agent does not trust the Backend's classification of a request; it
+# enforces the laptop user's own policy, kept in one small file:
+#
+#   ~/.jarvis/approved_roots.json
+#       {"version": 1, "roots": [...], "grants": [...]}
+#
+# The file is edited only through this script's flags —
+#
+#   python jarvis_agent.py --allow <dir>   | --disallow <dir> | --list-roots
+#   python jarvis_agent.py --grant <name>  | --revoke <name>
+#
+# which touch the file and exit (no connection is made), and it is re-read
+# on every request, so a change takes effect without restarting the agent.
+#
+# Three rules, applied here, on the laptop:
+#   1. A message type is handled only while it is granted (`granted_types`).
+#   2. Every file path and every command cwd resolves inside an approved
+#      root: lexically (..-collapsed, drive/UNC aware, Windows paths
+#      case-insensitive — a pure judgement of the string, so the Backend can
+#      make the same one and tests can run on any OS) and, because this IS
+#      the laptop, on the real filesystem too (a junction or symlink that
+#      leads out of a root is refused).
+#   3. Agent-channel commands run as argv with no shell, after a local copy
+#      of the Backend's allow-list (the Backend's check is the first line,
+#      this is the second). The manual terminal keeps shell semantics but
+#      needs the separate `manual_terminal` grant, and every command on
+#      either channel is written to ~/.jarvis/audit.log with its origin.
+# ═════════════════════════════════════════════════════════════════════════════
+
+ORIGIN_AGENT = "agent"
+ORIGIN_HUMAN = "human"
+
+# Grants the laptop user opts into with `--grant`; every message type in
+# CAPABILITIES is granted until it is revoked.
+GRANT_MANUAL_TERMINAL = "manual_terminal"
+GRANT_CLAUDE_CODE = "claude_code"
+GRANT_GITHUB_CLI = "github_cli"
+OPTIONAL_GRANTS = (GRANT_MANUAL_TERMINAL, GRANT_CLAUDE_CODE, GRANT_GITHUB_CLI)
+
+# Command timeouts are clamped here and on the server alike: a request can
+# neither hang the laptop nor be cut off before the phone stops waiting.
+MIN_COMMAND_TIMEOUT = 1
+MAX_COMMAND_TIMEOUT = 600
+DEFAULT_EXECUTE_TIMEOUT = 120
+DEFAULT_STREAM_TIMEOUT = 300
+MAX_COMMAND_CHARS = 32_000       # Windows' own limit on a command line
+MAX_STDIN_CHARS = 256_000
+MAX_ARGV_ELEMENTS = 128
+
+# The Backend's command policy (security/command_policy.py), mirrored. The
+# names must stay identical on both sides; tests/test_agent_enforcement.py
+# fails when they drift apart.
+AGENT_ALLOWED_COMMANDS = frozenset("""
+    npm npx yarn pnpm bun pip pip3 python python3 uv cargo rustc go dotnet
+    make cmake gradle mvn git docker docker-compose podman node ts-node tsx
+    cat ls dir pwd cd echo type where which head tail wc find grep
+    ping curl wget code cursor
+    tree env printenv test jest pytest mocha vitest eslint prettier tsc
+    esbuild vite webpack prisma drizzle
+""".split())
+# Interpreter shells: a shell for the model is a bypass of the whole policy.
+AGENT_DENIED_INTERPRETERS = frozenset("""
+    powershell pwsh powershell_ise cmd bash sh zsh fish csh ksh wsl wmic
+    schtasks at
+""".split())
+# Programs the Backend's allow-list lets through, but which run only after
+# the laptop user grants them: an external coding agent, and a CLI that
+# carries the user's GitHub login.
+AGENT_GRANT_GATED = {"claude": GRANT_CLAUDE_CODE, "gh": GRANT_GITHUB_CLI}
+
+# Shell syntax is refused on the agent channel even though no shell runs
+# there: Windows starts npm, code, claude... through .cmd shims, and cmd.exe
+# parses their arguments. Same sets as the Backend's.
+_METACHARS_COMMON = set("&|;<>()\n\r\x00")
+_METACHARS_WINDOWS = _METACHARS_COMMON | set("%!^")
+_METACHARS_POSIX = _METACHARS_COMMON | set("$`")
+METACHARS = _METACHARS_WINDOWS if _ON_WINDOWS else _METACHARS_POSIX
+
+
+# ── The policy file ─────────────────────────────────────────────────────────
+
+_warned: set = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        print(f"[POLICY] {message}", file=sys.stderr)
+
+
+def _default_policy() -> dict:
+    return {"version": 1, "roots": [], "grants": sorted(CAPABILITIES)}
+
+
+def _clean_policy(raw: dict) -> dict:
+    """Only what this agent understands survives a read: roots that
+    normalise, grants it knows. `ping` is always granted — the server cannot
+    register an agent it cannot ping. A file with no `grants` key is treated
+    as the default (every message type, no optional grant)."""
+    roots: list = []
+    for item in (raw.get("roots") if isinstance(raw.get("roots"), list) else []):
+        if isinstance(item, str):
+            norm = _normalise_path(item)
+            if norm is not None and not any(_same_path(norm, kept) for kept in roots):
+                roots.append(norm)
+    known = set(CAPABILITIES) | set(OPTIONAL_GRANTS)
+    grants = set(CAPABILITIES) if "grants" not in raw else {"ping"}
+    for item in (raw.get("grants") if isinstance(raw.get("grants"), list) else []):
+        if isinstance(item, str) and item in known:
+            grants.add(item)
+    return {"version": 1, "roots": roots, "grants": sorted(grants)}
+
+
+def load_policy() -> dict:
+    """The laptop user's policy, read fresh every time (it is a few hundred
+    bytes, and `--allow` must work without a restart). A file that is
+    missing is the default; one that cannot be read or parsed is reported
+    once and treated as the default too — which has no roots and no
+    optional grant, so nothing is opened by a broken file."""
+    try:
+        text = POLICY_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _default_policy()
+    except OSError as e:
+        _warn_once("read", f"cannot read {POLICY_FILE} ({e}); using defaults (no approved roots)")
+        return _default_policy()
+    try:
+        raw = json.loads(text)
+        if not isinstance(raw, dict):
+            raise ValueError("not an object")
+    except ValueError as e:
+        _warn_once("parse", f"{POLICY_FILE} is not a policy file ({e}); using defaults (no approved roots)")
+        return _default_policy()
+    return _clean_policy(raw)
+
+
+def save_policy(policy: dict) -> None:
+    """Replace the file atomically: the running agent re-reads it at any
+    moment and must never see a half-written policy."""
+    POLICY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = POLICY_FILE.with_name(POLICY_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(_clean_policy(policy), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, POLICY_FILE)
+
+
+def grants() -> frozenset:
+    return frozenset(load_policy()["grants"])
+
+
+def granted_types() -> frozenset:
+    """The message types this agent handles right now: what it can do, minus
+    what the laptop user revoked. Declared at `register` and re-checked on
+    every message, so a `--revoke` holds even before the next register."""
+    return frozenset(grants()) & set(CAPABILITIES) | {"ping"}
+
+
+# ── Paths: lexical grammar shared with the Backend ──────────────────────────
+
+_WIN_DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")   # C:\ or C:/ (but not C:rel)
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _is_windows_style(path: str) -> bool:
+    """The grammar a path is written in, judged by its shape: a drive letter
+    or a UNC head is Windows', a leading slash is POSIX'. A forward-slash UNC
+    (`//server/share`) is only a UNC on a Windows laptop."""
+    return bool(
+        _WIN_DRIVE_ABS.match(path)
+        or path.startswith("\\\\")
+        or (_ON_WINDOWS and path.startswith("//"))
+    )
+
+
+def _normalise_path(path: str) -> "str | None":
+    """Absolute, `..`-collapsed and canonical for its own grammar, or None
+    when the string is not an absolute path or holds a component Windows
+    would silently rewrite (see _normalise_windows). Pure string work: no
+    filesystem is touched, so this is the same judgement anywhere."""
+    if _is_windows_style(path):
+        return _normalise_windows(path)
+    if posixpath.isabs(path):
+        return posixpath.normpath(path)
+    return None
+
+
+def _normalise_windows(path: str) -> "str | None":
+    path = path.replace("/", "\\")
+    drive, rest = ntpath.splitdrive(path)
+    if not drive:
+        # Rooted but drive-less (`\foo`): Windows completes it with the
+        # current drive, so it is a relative path in disguise.
+        return None
+    parts: list = []
+    for component in rest.split("\\"):
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if parts:
+                parts.pop()
+            continue                 # `C:\..` stays on `C:\`, as on Windows
+        # Windows strips trailing dots and spaces from every name, so
+        # `.. ` or `...` would become `..` after this check, and `name.`
+        # would name a different file than the one checked. Refuse them all.
+        if component != component.rstrip(". "):
+            return None
+        parts.append(component)
+    return drive + "\\" + "\\".join(parts) if parts else drive + "\\"
+
+
+def _fold_lexical(path: str) -> str:
+    """Windows paths compare case-blind; POSIX paths are case-sensitive."""
+    return path.lower() if _is_windows_style(path) else path
+
+
+def _fold_canonical(path: str) -> str:
+    """The same, for names the filesystem itself reported (realpath): ASCII
+    only. Windows folds ASCII case for certain; beyond that, a non-ASCII
+    letter whose lowercase is an ASCII one (KELVIN SIGN -> k) would make two
+    different directories compare equal."""
+    return path.translate(_ASCII_LOWER) if _is_windows_style(path) else path
+
+
+def _inside(path: str, root: str, fold) -> bool:
+    """Is `path` `root` itself or below it? Compares on a separator boundary,
+    so `C:\\Work` does not contain `C:\\Work Secrets`."""
+    p, r = fold(path), fold(root)
+    sep = "\\" if _is_windows_style(root) else "/"
+    return p == r or p.startswith(r if r.endswith(sep) else r + sep)
+
+
+def _same_path(a: str, b: str) -> bool:
+    return _fold_lexical(a) == _fold_lexical(b)
+
+
+def _native_grammar(path: str) -> bool:
+    return _is_windows_style(path) == _ON_WINDOWS
+
+
+def _unprefix(path: str) -> str:
+    """`\\\\?\\C:\\x` and `C:\\x` are the same file; compare them as one."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _cli_command(*args: str) -> str:
+    return " ".join([f'python "{os.path.abspath(__file__)}"', *(_quote(a) for a in args)])
+
+
+def _quote(text: str) -> str:
+    """Quote what a shell would otherwise split: paths and anything with a
+    space. A plain word (`--grant manual_terminal`) reads better bare."""
+    if any(ch in text for ch in ' "\'\\'):
+        return '"' + text.replace('"', '\\"') + '"'
+    return text
+
+
+def _not_approved_message(path: str) -> str:
+    return (
+        f"Not an approved root: {path}\n"
+        "This laptop's agent works only inside folders its user has approved. "
+        "On this laptop run:\n\n    "
+        + _cli_command("--allow", path)
+        + "\n\n(see every approved root with: " + _cli_command("--list-roots") + ")"
+    )
+
+
+def _cwd_required_message() -> str:
+    roots = load_policy()["roots"]
+    listed = "\n".join(f"  {root}" for root in roots) or "  (none)"
+    return (
+        "An agent-channel command runs inside an approved root, and this request "
+        "named no working directory (cwd). Send an absolute cwd inside one.\n"
+        f"Approved roots on this laptop:\n{listed}\n"
+        "Add one with: " + _cli_command("--allow", "C:\\path\\to\\project")
+    )
+
+
+def _grant_message(grant: str) -> str:
+    what = {
+        GRANT_MANUAL_TERMINAL: ("the manual terminal (commands typed on the phone)"),
+        GRANT_CLAUDE_CODE: "the Claude Code CLI",
+        GRANT_GITHUB_CLI: "the GitHub CLI (gh)",
+    }.get(grant, grant)
+    return (
+        f"Not granted on this laptop: {what}. "
+        "The laptop user has to allow it once, on this laptop:\n\n    "
+        + _cli_command("--grant", grant)
+    )
+
+
+def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | None]":
+    """Judge one path against the approved roots — the containment boundary
+    for every file operation and every command cwd.
+
+    Returns (normalised_path, None) when the path may be used, else
+    (None, (error_type, message)) with the reason and, where a person can
+    fix it, the exact command to run.
+
+    Two passes, both of which have to agree. The first is lexical: absolute,
+    `..`-collapsed, drive/UNC aware, Windows case-insensitive — the same
+    judgement the Backend makes from the string alone. The second runs only
+    on this laptop's own grammar of path and asks the filesystem where the
+    path really leads, so a junction or symlink inside a root that points
+    out of it is refused as well.
+    """
+    raw = raw_path.strip() if isinstance(raw_path, str) else ""
+    if not raw:
+        return None, (ERR_INVALID_REQUEST, "path is required")
+    if any(ch in raw for ch in "\x00\r\n"):
+        return None, (ERR_INVALID_REQUEST, "path contains control characters")
+    if raw.startswith("~"):
+        try:
+            raw = os.path.expanduser(raw)
+        except RuntimeError:
+            return None, (ERR_INVALID_REQUEST, "cannot expand ~ (no such home on this laptop)")
+
+    normalised = _normalise_path(raw)
+    if normalised is None:
+        return None, (ERR_INVALID_REQUEST, (
+            f"Path must be absolute (or start with ~) and must not contain a "
+            f"trailing dot or space: {raw[:200]}"
+        ))
+
+    roots = load_policy()["roots"]
+    if not any(_inside(normalised, root, _fold_lexical) for root in roots):
+        return None, (ERR_WORKSPACE_NOT_APPROVED, _not_approved_message(normalised))
+    if not _native_grammar(normalised):
+        return normalised, None
+
+    try:
+        real = _unprefix(os.path.realpath(normalised))
+        real_roots = [(root, _unprefix(os.path.realpath(root))) for root in roots]
+    except (OSError, ValueError):
+        # The filesystem would not answer; the lexical judgement stands and
+        # the operation itself will meet whatever the problem was.
+        return normalised, None
+    for root, real_root in real_roots:
+        if _inside(real, real_root, _fold_canonical):
+            return normalised, None
+    return None, (ERR_WORKSPACE_NOT_APPROVED, (
+        f"{normalised} is inside an approved root by name, but resolves outside it "
+        f"on this laptop — a link or junction leads out of the root (it points to {real}). "
+        "Approve the real location instead:\n\n    " + _cli_command("--allow", real)
+    ))
+
+
+# ── Commands: the two channels ──────────────────────────────────────────────
+
+
+@dataclass
+class _Command:
+    """A command that passed the laptop's policy, ready to run."""
+    origin: str
+    cwd: Optional[str]
+    argv: Optional[list] = None     # agent channel: run as argv, no shell
+    command: Optional[str] = None   # manual terminal: the user's own shell line
+    stdin: Optional[str] = None     # agent channel: free text for the program's stdin
+
+    @property
+    def stdin_bytes(self) -> "bytes | None":
+        return self.stdin.encode("utf-8") if self.stdin is not None else None
+
+    def summary(self) -> str:
+        text = " ".join(self.argv) if self.argv is not None else (self.command or "")
+        return text[:80] + ("..." if len(text) > 80 else "")
+
+    def audit_fields(self) -> dict:
+        if self.argv is not None:
+            return {"argv": self.argv[:32], "stdin_chars": len(self.stdin or "")}
+        return {"command": (self.command or "")[:2000]}
+
+
+def _authorise_command(data: dict) -> _Command:
+    """Parse one `execute` / `execute_stream` frame into a command this
+    laptop will run, or raise _Refused / _InvalidCwd with the typed error.
+
+    The channel is whatever the frame says it is — and it has to say:
+    `origin: agent` carries `argv`, `origin: human` carries `command`. A
+    frame that carries both, or neither, is refused: one command, one
+    channel, never a guess.
+    """
+    origin = data.get("origin")
+    has_argv = "argv" in data
+    has_command = "command" in data
+    if has_argv and has_command:
+        raise _Refused(ERR_INVALID_REQUEST, "a command carries either argv (agent) or command (human), not both")
+    current = grants()
+    if origin == ORIGIN_AGENT:
+        if not has_argv:
+            raise _Refused(ERR_INVALID_REQUEST, (
+                "an agent-channel command carries argv (a JSON array of arguments); "
+                "a shell string is not accepted on this channel"
+            ))
+        return _Command(
+            origin=ORIGIN_AGENT,
+            cwd=_working_dir(data.get("cwd"), required=True),
+            argv=_check_agent_argv(data.get("argv"), current),
+            stdin=_check_stdin(data.get("stdin")),
+        )
+    if origin == ORIGIN_HUMAN:
+        if has_argv:
+            raise _Refused(ERR_INVALID_REQUEST, "the manual terminal sends a command string, not argv")
+        return _Command(
+            origin=ORIGIN_HUMAN,
+            cwd=_working_dir(data.get("cwd")),
+            command=_check_human_command(data.get("command"), current),
+        )
+    raise _Refused(ERR_INVALID_REQUEST, (
+        "every command names its origin: 'agent' (argv, allow-listed, no shell) "
+        "or 'human' (the manual terminal). This one did not."
+    ))
+
+
+def _base_command(name: str) -> str:
+    """`C:\\Tools\\GIT.EXE` -> `git`: the allow-list is keyed on the program."""
+    base = re.split(r"[\\/]", name)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if base.endswith(ext):
+            return base[: -len(ext)]
+    return base
+
+
+def _check_agent_argv(argv, current: frozenset) -> list:
+    """The Backend's command policy, re-applied here as the second line."""
+    if not isinstance(argv, list) or not argv:
+        raise _Refused(ERR_INVALID_REQUEST, "argv must be a non-empty JSON array of strings")
+    if len(argv) > MAX_ARGV_ELEMENTS:
+        raise _Refused(ERR_INVALID_REQUEST, f"argv has more than {MAX_ARGV_ELEMENTS} elements")
+    total = 0
+    for item in argv:
+        if not isinstance(item, str) or not item.strip():
+            raise _Refused(ERR_INVALID_REQUEST, "every argv element must be a non-empty string")
+        total += len(item)
+        if "\x00" in item:
+            raise _Refused(ERR_REJECTED_COMMAND, "Rejected: a NUL in argv")
+    if total > MAX_COMMAND_CHARS:
+        raise _Refused(ERR_INVALID_REQUEST, f"the command is longer than {MAX_COMMAND_CHARS} characters")
+    for item in argv:
+        hit = sorted(set(item) & METACHARS)
+        if hit:
+            raise _Refused(ERR_REJECTED_COMMAND, (
+                f"Rejected: shell syntax is not allowed in agent-channel commands: {' '.join(hit)}"
+            ))
+    base = _base_command(argv[0])
+    if base in AGENT_DENIED_INTERPRETERS:
+        raise _Refused(ERR_REJECTED_COMMAND, (
+            f"Rejected: '{base}' runs an interpreter shell and is not allowed on the agent channel"
+        ))
+    if base in AGENT_GRANT_GATED and AGENT_GRANT_GATED[base] not in current:
+        raise _Refused(ERR_GRANT_REQUIRED, _grant_message(AGENT_GRANT_GATED[base]))
+    if base not in AGENT_ALLOWED_COMMANDS and base not in AGENT_GRANT_GATED:
+        raise _Refused(ERR_REJECTED_COMMAND, (
+            f"Rejected: '{base}' is not in the agent command allow-list"
+        ))
+    return list(argv)
+
+
+def _check_stdin(value) -> "str | None":
+    """Free text for an allow-listed program's stdin — how a prompt or a
+    message reaches a CLI without ever being parsed as shell."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or "\x00" in value or len(value) > MAX_STDIN_CHARS:
+        raise _Refused(ERR_INVALID_REQUEST, (
+            f"stdin must be text of at most {MAX_STDIN_CHARS} characters, without NUL"
+        ))
+    return value
+
+
+def _check_human_command(command, current: frozenset) -> str:
+    """The manual terminal: the phone user's own shell line. Shell semantics
+    are theirs to use — but only once they have granted the terminal on
+    this laptop."""
+    if GRANT_MANUAL_TERMINAL not in current:
+        raise _Refused(ERR_GRANT_REQUIRED, _grant_message(GRANT_MANUAL_TERMINAL))
+    if not isinstance(command, str) or not command.strip():
+        raise _Refused(ERR_INVALID_REQUEST, "command is required")
+    if len(command) > MAX_COMMAND_CHARS:
+        raise _Refused(ERR_INVALID_REQUEST, f"the command is longer than {MAX_COMMAND_CHARS} characters")
+    if any(ch in command for ch in ("\x00", "\r", "\n")):
+        raise _Refused(ERR_REJECTED_COMMAND, "Rejected: control characters in command")
+    return command
+
+
+def _command_failure(refusal: Exception) -> dict:
+    if isinstance(refusal, _InvalidCwd):
+        return _failure(ERR_INVALID_CWD, f"Invalid cwd: {refusal}")
+    return _failure(refusal.error_type, refusal.message)
+
+
+def _clamp_timeout(value, default: int) -> int:
+    """A timeout this laptop will honour: an integer within the bounds.
+    What a request gets wrong — missing, not a number, out of range —
+    becomes the default or the nearest bound, never a hang."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return default
+    return int(max(MIN_COMMAND_TIMEOUT, min(MAX_COMMAND_TIMEOUT, value)))
+
+
+def _bounded(value, limit: int = 256):
+    """An untrusted value echoed back in an error frame: bounded, or None."""
+    if value is None:
+        return None
+    return (value if isinstance(value, str) else json.dumps(value))[:limit]
+
+
+def _describe(value, limit: int = 64) -> str:
+    """An untrusted value on its way into a log line: bounded, no control
+    characters (a newline in a message type would forge a line)."""
+    text = value if isinstance(value, str) else json.dumps(value)
+    return "".join(ch for ch in text if ord(ch) >= 32)[:limit]
+
+
+# ── The local audit trail ───────────────────────────────────────────────────
+
+def _audit(event: str, **fields) -> None:
+    """One JSON line in ~/.jarvis/audit.log. Best-effort: auditing must
+    never keep a command from being answered."""
+    row = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
+    try:
+        AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as e:
+        _warn_once("audit", f"cannot write {AUDIT_FILE} ({e})")
+
+
+# ── The policy flags: --allow / --disallow / --list-roots / --grant / --revoke ─
+
+def _native_path(path: str) -> "str | None":
+    """A path the laptop user typed, made absolute on this laptop."""
+    try:
+        expanded = os.path.expanduser((path or "").strip())
+    except RuntimeError:
+        return None
+    if not expanded or "\x00" in expanded:
+        return None
+    return _normalise_path(os.path.abspath(expanded))
+
+
+def allow_root(path: str) -> "tuple[bool, str]":
+    normalised = _native_path(path)
+    if normalised is None:
+        return False, f"Not a usable path on this laptop: {path[:200]}"
+    policy = load_policy()
+    if any(_same_path(normalised, root) for root in policy["roots"]):
+        return True, f"Already an approved root: {normalised}"
+    policy["roots"].append(normalised)
+    save_policy(policy)
+    return True, f"Approved root added: {normalised}"
+
+
+def disallow_root(path: str) -> "tuple[bool, str]":
+    normalised = _native_path(path)
+    policy = load_policy()
+    kept = [root for root in policy["roots"] if normalised is None or not _same_path(root, normalised)]
+    if len(kept) == len(policy["roots"]):
+        return False, f"Not an approved root: {path[:200]}"
+    policy["roots"] = kept
+    save_policy(policy)
+    return True, f"Approved root removed: {normalised}"
+
+
+def grant(name: str) -> "tuple[bool, str]":
+    if name not in OPTIONAL_GRANTS and name not in CAPABILITIES:
+        return False, (
+            f"Unknown grant: {name[:64]}. Grants are {', '.join(OPTIONAL_GRANTS)} "
+            f"and the message types {', '.join(CAPABILITIES)}"
+        )
+    policy = load_policy()
+    if name in policy["grants"]:
+        return True, f"Already granted: {name}"
+    policy["grants"] = sorted(set(policy["grants"]) | {name})
+    save_policy(policy)
+    note = "" if name in OPTIONAL_GRANTS else " (the agent must register again to tell the server: restart it)"
+    return True, f"Granted: {name}{note}"
+
+
+def revoke(name: str) -> "tuple[bool, str]":
+    if name == "ping":
+        return False, "ping cannot be revoked: the server cannot talk to an agent it cannot ping"
+    if name not in OPTIONAL_GRANTS and name not in CAPABILITIES:
+        return False, f"Unknown grant: {name[:64]}"
+    policy = load_policy()
+    if name not in policy["grants"]:
+        return True, f"Not granted: {name}"
+    policy["grants"] = sorted(set(policy["grants"]) - {name})
+    save_policy(policy)
+    note = "" if name in OPTIONAL_GRANTS else " (in force at once here; the server learns at the next register)"
+    return True, f"Revoked: {name}{note}"
+
+
+def _say(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(text.encode("ascii", "replace").decode("ascii"))
+
+
+def manage_policy(args: list) -> int:
+    """Run the policy flags against ~/.jarvis/approved_roots.json. Returns
+    the exit code; nothing here talks to the network."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="jarvis_agent.py",
+        description=(
+            "Manage what this laptop's JARVIS agent may do. These flags only edit "
+            "~/.jarvis/approved_roots.json — the agent itself is not started, and a "
+            "running agent picks the change up on its next request."
+        ),
+    )
+    parser.add_argument("--allow", metavar="DIR", help="approve a folder: file operations and command working directories inside it are allowed")
+    parser.add_argument("--disallow", metavar="DIR", help="remove a folder from the approved roots")
+    parser.add_argument("--list-roots", action="store_true", help="print the approved roots")
+    parser.add_argument("--grant", metavar="NAME", help="grant an optional action: " + ", ".join(OPTIONAL_GRANTS))
+    parser.add_argument("--revoke", metavar="NAME", help="revoke an optional action or a message type")
+    opts = parser.parse_args(args)
+
+    ok = True
+    outcomes = []
+    if opts.allow:
+        outcomes.append(("--allow", allow_root(opts.allow)))
+    if opts.disallow:
+        outcomes.append(("--disallow", disallow_root(opts.disallow)))
+    if opts.grant:
+        outcomes.append(("--grant", grant(opts.grant)))
+    if opts.revoke:
+        outcomes.append(("--revoke", revoke(opts.revoke)))
+    for flag, (done, message) in outcomes:
+        ok = ok and done
+        _say(("" if done else "FAILED ") + message)
+    if opts.list_roots:
+        roots = load_policy()["roots"]
+        _say("Approved roots on this laptop:" if roots else "No approved roots on this laptop yet.")
+        for root in roots:
+            _say(f"  {root}")
+        if not roots:
+            _say("Add one with: " + _cli_command("--allow", "C:\\path\\to\\project"))
+    if not outcomes and not opts.list_roots:
+        parser.print_help()
+        return 2
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args:
+        # Flags mean policy management only: touch the file, never connect.
+        return manage_policy(args)
     agent = JarvisAgent()
     try:
         asyncio.run(agent.run())
     except KeyboardInterrupt:
         print("\nStopping agent...")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
