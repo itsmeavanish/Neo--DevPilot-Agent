@@ -146,8 +146,11 @@ class TestAIKeysAdminGate:
         assert saved["freellm_api_key"] == OWNER_BODY["freellm_api_key"]
 
     def test_key_change_is_audited_without_the_key(
-        self, client, with_admin_key, fresh_data_dir, admin_key
+        self, client, with_admin_key, fresh_data_dir, isolated_home, admin_key
     ):
+        # `isolated_home`: without it this test wrote llm_runtime.json into the
+        # session home every test shares, so the key it saved was the key every
+        # later test booted with.
         client.post("/project/ai/keys", json=OWNER_BODY, headers={"X-API-Key": admin_key})
 
         audit_lines = (fresh_data_dir / "audit.log").read_text(encoding="utf-8").splitlines()
