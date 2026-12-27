@@ -12,6 +12,8 @@ the hosting plan, not of this store — point `JARVIS_DATA_DIR` at a mounted
 persistent disk to keep the state across deploys.
 """
 
+from jarvis.storage.columns import hash_token
+from jarvis.storage.credentials import DeviceCredentialRepository
 from jarvis.storage.database import Database, default_database, default_database_path
 from jarvis.storage.migrations import MIGRATIONS, Migration, MigrationError, run_migrations
 
@@ -23,4 +25,6 @@ __all__ = [
     "MigrationError",
     "MIGRATIONS",
     "run_migrations",
+    "DeviceCredentialRepository",
+    "hash_token",
 ]

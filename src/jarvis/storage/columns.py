@@ -8,9 +8,20 @@ on-disk form.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
 
-__all__ = ["utcnow", "encode_timestamp", "decode_timestamp"]
+__all__ = ["hash_token", "utcnow", "encode_timestamp", "decode_timestamp"]
+
+
+def hash_token(token: str) -> str:
+    """
+    What a secret is stored as: its SHA-256 hex digest. One-way, so a leaked
+    database file yields no usable credential. The same function serves device
+    tokens and phone-session tokens, so there is one hashing scheme to reason
+    about (a legacy JSON import verifies against the same hashes it wrote).
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def utcnow() -> datetime:

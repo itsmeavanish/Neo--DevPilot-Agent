@@ -61,7 +61,9 @@ class TestDeviceCredentials:
     def test_credentials_store_never_contains_plaintext(self, fresh_data_dir):
         from jarvis.devices import device_credentials as dc
         token = dc.enroll("deadbeef", "LAPTOP-2")
-        raw = (fresh_data_dir / "device_credentials.json").read_text()
+        # The store is the SQLite file (#20); read its raw bytes. latin-1 maps
+        # every byte 1:1 so the text assertions below are exact.
+        raw = (fresh_data_dir / "jarvis.db").read_bytes().decode("latin-1")
         assert token not in raw
         assert "token_hash" in raw
 

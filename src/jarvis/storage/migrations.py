@@ -51,7 +51,23 @@ class Migration:
 
 #: Every migration this build knows, oldest first. Append here — never edit or
 #: reorder an entry that has shipped.
-MIGRATIONS: tuple[Migration, ...] = ()
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        1,
+        "device_credentials",
+        statements=(
+            """
+            CREATE TABLE device_credentials (
+                device_id  TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                hostname   TEXT NOT NULL DEFAULT 'unknown',
+                first_seen TEXT NOT NULL,
+                last_seen  TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
+)
 
 
 def run_migrations(conn: sqlite3.Connection, migrations: tuple[Migration, ...]) -> list[Migration]:

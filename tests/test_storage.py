@@ -9,8 +9,10 @@ itself ("tokens are never stored in plaintext") they read the raw bytes.
 """
 
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator
 
+import hashlib
 import sqlite3
 
 import pytest
@@ -18,6 +20,7 @@ import pytest
 from jarvis.config import get_settings
 from jarvis.storage import (
     Database,
+    DeviceCredentialRepository,
     Migration,
     MigrationError,
     default_database,
@@ -189,3 +192,70 @@ class TestDefaultDatabase:
         monkeypatch.setenv("JARVIS_DATA_DIR", str(elsewhere))
         get_settings.cache_clear()
         assert default_database().path == elsewhere / "jarvis.db"
+
+
+def _store_bytes(data_dir: Path) -> bytes:
+    """Everything the store has on disk: the database file and any journal
+    or WAL beside it."""
+    return b"".join(p.read_bytes() for p in sorted(data_dir.glob("jarvis.db*")))
+
+
+class TestDeviceCredentialStore:
+    def test_database_file_holds_the_hash_and_no_plaintext(self, data_dir):
+        """Read the file, not the API: the token must exist nowhere on disk in
+        a form that could be replayed."""
+        from jarvis.devices import device_credentials as dc
+        token = dc.enroll("a1b2c3", "LAPTOP-DB")
+
+        raw = _store_bytes(data_dir)
+
+        assert token.encode() not in raw
+        # Not vacuous: what IS stored is the token's SHA-256, computed here
+        # independently of the store.
+        assert hashlib.sha256(token.encode()).hexdigest().encode() in raw
+        # One store, not two: nothing writes the pre-SQLite JSON any more.
+        assert not (data_dir / "device_credentials.json").exists()
+
+    def test_touch_refreshes_the_device_metadata(self, tmp_path):
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        store.enroll("b2c3d4", "OLD-NAME")
+        enrolled_at = store.list_devices()[0]["last_seen"]
+
+        store.touch("b2c3d4", "NEW-NAME")
+
+        [device] = store.list_devices()
+        assert device["hostname"] == "NEW-NAME"
+        assert device["last_seen"] >= enrolled_at
+
+    def test_touching_an_unknown_device_does_not_enrol_it(self, tmp_path):
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+
+        store.touch("b2c3d4", "GHOST")
+
+        assert not store.known("b2c3d4")
+        assert store.list_devices() == []
+
+    def test_lists_devices_by_id_without_hashes(self, tmp_path):
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        store.enroll("zz0002", "LAPTOP-Z")
+        store.enroll("aa0001", "LAPTOP-A")
+
+        devices = store.list_devices()
+
+        assert [d["device_id"] for d in devices] == ["AA0001", "ZZ0002"]
+        assert set(devices[0]) == {"device_id", "hostname", "first_seen", "last_seen"}
+
+    def test_enrolling_a_known_device_keeps_first_seen_and_replaces_the_token(
+        self, tmp_path
+    ):
+        """Characterisation of the semantics carried over from the JSON store
+        (#20 keeps them; the pairing handshake reworks enrolment separately)."""
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        first = store.enroll("c3d4e5", "LAPTOP")
+        first_seen = store.list_devices()[0]["first_seen"]
+
+        second = store.enroll("c3d4e5", "LAPTOP")
+
+        assert store.verify("C3D4E5", second)
+        assert not store.verify("C3D4E5", first)
+        assert store.list_devices()[0]["first_seen"] == first_seen
