@@ -3,6 +3,8 @@ import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../db/index.js';
 
+const realFetch = global.fetch;
+
 async function request(app: Express, method: string, path: string, body?: any, headers: Record<string, string> = {}) {
   const server = app.listen(0);
   const addr = server.address() as any;
@@ -27,6 +29,22 @@ function authHeaders() {
   return { Authorization: `Bearer ${getUnifiedApiKey()}` };
 }
 
+/** The upstream refuses the test key. Keeps the suite off the real network. */
+function refuseUpstream() {
+  return vi.spyOn(global, 'fetch').mockImplementation(async (url, init) => {
+    const urlStr = typeof url === 'string' ? url : url.toString();
+    if (urlStr.includes('api.groq.com')) {
+      return {
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        json: () => Promise.resolve({ error: { message: 'Invalid API Key' } }),
+      } as any;
+    }
+    return realFetch(url, init);
+  });
+}
+
 describe('OpenAI multimodal array content', () => {
   let app: Express;
 
@@ -47,6 +65,7 @@ describe('OpenAI multimodal array content', () => {
       label: 'array-content',
     });
     expect(addKey.status).toBe(201);
+    refuseUpstream();
   });
 
   afterEach(() => {
@@ -93,7 +112,6 @@ describe('OpenAI multimodal array content', () => {
   });
 
   it('successfully routes an array-content request and gets a 200 (mocked groq)', async () => {
-    const origFetch = global.fetch;
     vi.spyOn(global, 'fetch').mockImplementation(async (url, init) => {
       const urlStr = typeof url === 'string' ? url : url.toString();
       if (urlStr.includes('api.groq.com/openai/v1/chat/completions')) {
@@ -113,7 +131,7 @@ describe('OpenAI multimodal array content', () => {
           }),
         } as any;
       }
-      return origFetch(url, init);
+      return realFetch(url, init);
     });
 
     const { status, body } = await request(app, 'POST', '/v1/chat/completions', {
