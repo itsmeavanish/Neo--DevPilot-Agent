@@ -35,12 +35,12 @@ class AIModelsResponse(BaseModel):
 
 
 async def get_freellm_client() -> AsyncIterator[FreeLLMClient]:
-    """A FreeLLM client built from settings, closed when the request ends."""
+    """A FreeLLM client from the shared factory, built from settings, closed when the request ends."""
     from jarvis.config import get_settings
-    from jarvis.llm.providers.freellm import FreeLLMClient
+    from jarvis.llm.client import create_llm_client
 
     settings = get_settings()
-    client = FreeLLMClient(
+    client = create_llm_client(
         api_key=settings.freellm_api_key,
         base_url=getattr(settings, "freellm_api_url", "http://localhost:3001/v1"),
     )

@@ -100,6 +100,23 @@ class TestModelCatalogEndpoint:
         assert response.status_code == 502
         assert "Invalid API key" in response.json()["detail"]
 
+    def test_the_client_comes_from_the_shared_factory_built_from_settings(self, app, monkeypatch):
+        from jarvis.llm import client as llm_client
+        from jarvis.llm.providers.freellm import FreeLLMClient
+
+        built = []
+
+        def factory(**kwargs):
+            built.append(kwargs)
+            return FreeLLMClient(transport=_router_catalog(), **kwargs)
+
+        monkeypatch.setattr(llm_client, "create_llm_client", factory)
+
+        response = TestClient(app).get("/project/ai/models")
+
+        assert response.status_code == 200
+        assert built == [{"api_key": "test-key", "base_url": ROUTER}]
+
 
 class TestAgentStreamPinnedModel:
     def test_the_requested_model_is_what_the_agent_runs_on(self, app, monkeypatch):
