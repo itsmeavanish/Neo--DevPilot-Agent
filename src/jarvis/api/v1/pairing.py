@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
 from jarvis.devices.agent_registry import get_agent_registry, normalize_agent_device_id
 from jarvis.security.audit import audit_log
-from jarvis.security.redact import REDACTED, redact
+from jarvis.security.redact import REDACTED, register_secret, unregister_secret
 from jarvis.core.logging import get_logger
 
 logger = get_logger("jarvis.api.pairing")
@@ -101,14 +101,21 @@ class PairingManager:
         self.sessions[phone_id] = session
         self.code_to_phone[pairing_code] = phone_id
 
-        logger.info(redact(f"Generated pairing code {pairing_code} for phone {phone_id}"))
+        # Both are credentials on the legacy pairing routes (the phone id is
+        # what authorises them), so both become known values: a log line, an
+        # audit row or an SSE frame shows neither, shape or no shape.
+        register_secret(pairing_code)
+        register_secret(phone_id)
+        logger.info(f"Generated pairing code {pairing_code} for phone {phone_id}")
         return pairing_code, phone_id
 
     def verify_pairing_code(self, pairing_code: str) -> Optional[str]:
         """Verify a pairing code and return phone ID."""
         phone_id = self.code_to_phone.get(pairing_code)
         if not phone_id:
-            logger.warning(redact(f"Invalid pairing code: {pairing_code}"))
+            # Not a live code, so nothing masks it: say it was wrong, not what
+            # was typed.
+            logger.warning("Invalid pairing code attempt (%d characters)", len(pairing_code or ""))
             return None
 
         session = self.sessions.get(phone_id)
@@ -118,7 +125,7 @@ class PairingManager:
         # Check if code has expired
         expires_at = datetime.fromisoformat(session.expires_at)
         if datetime.now(timezone.utc) > expires_at:
-            logger.warning(redact(f"Pairing code expired: {pairing_code}"))
+            logger.warning(f"Pairing code expired: {pairing_code}")
             self.remove_session(phone_id)
             return None
 
@@ -140,7 +147,10 @@ class PairingManager:
         session = self.sessions.pop(phone_id, None)
         if session:
             self.code_to_phone.pop(session.pairing_code, None)
+            # Logged while both are still registered, so neither is printed.
             logger.info(f"Removed pairing session for phone {phone_id}")
+            unregister_secret(session.pairing_code)
+            unregister_secret(phone_id)
             return True
         return False
 

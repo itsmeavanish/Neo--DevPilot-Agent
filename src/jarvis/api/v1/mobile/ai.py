@@ -12,6 +12,7 @@ from .utils import detect_language, generate_diff
 from jarvis.api.middleware.auth import verify_admin_key
 from jarvis.runtime_llm import get_runtime_llm
 from jarvis.security.audit import audit_log
+from jarvis.security.redact import register_secret
 
 router = APIRouter()
 
@@ -55,6 +56,10 @@ async def save_ai_keys(body: AIKeysRequest):
     if body.freellm_api_key is not None:
         runtime["freellm_api_key"] = body.freellm_api_key.strip()
         changed.append("freellm_api_key")
+        # A known value from the moment it is set: never shown in a log line,
+        # audit row or SSE frame. (The previous key stays registered too —
+        # it may still be quoted in old output.)
+        register_secret(runtime["freellm_api_key"])
     if body.freellm_api_url is not None:
         runtime["freellm_api_url"] = body.freellm_api_url.strip()
         changed.append("freellm_api_url")

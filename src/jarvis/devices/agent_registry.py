@@ -14,9 +14,19 @@ from dataclasses import dataclass, field
 
 from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
-from jarvis.security.redact import redact
+from jarvis.security.redact import register_secret, unregister_secret
 
 logger = get_logger("jarvis.devices.agent_registry")
+
+
+def _forget_secrets(agent: "RegisteredAgent") -> None:
+    """An agent's session token and HMAC secret live as long as its connection.
+
+    They were registered as known values when it connected; dropping them keeps
+    the registry from growing with every reconnect.
+    """
+    for secret in (agent.session_token, agent.hmac_secret):
+        unregister_secret(secret)
 
 
 def normalize_agent_device_id(device_id: str) -> str:
@@ -82,18 +92,23 @@ class AgentRegistry:
         # If there is already an agent connection, proactively close the old websocket
         if did in self.agents:
             old_agent = self.agents[did]
-            logger.info(redact(f"Closing old agent connection for {did} before registering new one"))
+            _forget_secrets(old_agent)  # its per-connection secrets die with it
+            logger.info(f"Closing old agent connection for {did} before registering new one")
             try:
                 # websocket.close() is async, schedule it as a task on the running loop
                 asyncio.create_task(old_agent.websocket.close())
             except Exception as e:
-                logger.warning(redact(f"Error closing old connection for device {did}: {e}"))
+                logger.warning(f"Error closing old websocket for {did}: {e}")
 
         import secrets
         from jarvis.security.hmac_auth import generate_shared_secret
 
         token = secrets.token_hex(32)
         hmac_secret = generate_shared_secret()
+        # Known values from here on: neither may appear in a log line, an
+        # audit row or an SSE frame, whatever its shape.
+        for secret in (token, hmac_secret):
+            register_secret(secret)
         agent = RegisteredAgent(
             device_id=did,
             hostname=hostname,
@@ -105,7 +120,7 @@ class AgentRegistry:
             hmac_secret=hmac_secret,
         )
         self.agents[did] = agent
-        logger.info(redact(f"Agent registered: {did} ({hostname}) on {platform}"))
+        logger.info(f"Agent registered: {hostname} ({did}) on {platform}")
         return agent
 
     def get_agent(self, device_id: str) -> Optional[RegisteredAgent]:
@@ -124,7 +139,8 @@ class AgentRegistry:
                 if not future.done():
                     future.cancel()
             del self.agents[did]
-            logger.info(redact(f"Agent unregistered: {did}"))
+            _forget_secrets(agent)
+            logger.info(f"Agent unregistered: {did}")
             return True
         return False
 
@@ -148,7 +164,7 @@ class AgentRegistry:
             }))
             return True
         except Exception as e:
-            logger.info(redact(f"Ping to agent {device_id} failed ({e}) — marking offline"))
+            logger.info("Ping to agent %s failed (%s) — marking offline", device_id, e)
             agent.status = "offline"
             return False
 
@@ -180,7 +196,7 @@ class AgentRegistry:
                 agent.status = "offline"
                 stale.append(did)
         if stale:
-            logger.info(redact(f"Marked stale agents offline: {', '.join(stale)}"))
+            logger.info("Marked stale agents offline: %s", ", ".join(stale))
         return stale
 
     def handle_agent_response(self, device_id: str, response):
@@ -190,7 +206,7 @@ class AgentRegistry:
             try:
                 response = json.loads(response)
             except json.JSONDecodeError:
-                logger.error(redact(f"Invalid JSON response from agent: {response}"))
+                logger.error(f"Invalid JSON response from agent: {response}")
                 return
 
         agent = self.get_agent(device_id)
@@ -266,9 +282,9 @@ class AgentRegistry:
                 return {"success": False, "error": "Request cancelled"}
 
         except Exception as e:
-            logger.error(redact(f"Error sending message to agent: {e}"))
+            logger.error("Error sending message to agent: %s", e)
             import traceback
-            logger.error(redact(traceback.format_exc()))
+            logger.error(traceback.format_exc())
             return {"success": False, "error": str(e)}
 
     async def send_command_to_agent(
@@ -278,7 +294,7 @@ class AgentRegistry:
         timeout: int = 60
     ) -> dict:
         """Send a shell command to an agent and wait for response."""
-        logger.info(redact(f"AUDIT LOG | Target device {device_id} | Command: {command}"))
+        logger.info(f"AUDIT LOG | Target: {device_id} | Command: {command}")
         response = await self.send_agent_request(
             device_id,
             {"type": "execute", "command": command, "timeout": timeout},

@@ -11,7 +11,7 @@ from typing import Any
 
 from jarvis.config import get_settings
 from jarvis.core.logging import get_logger
-from jarvis.security.redact import redact
+from jarvis.security.redact import redact_obj
 
 logger = get_logger("jarvis.security.audit")
 
@@ -32,9 +32,12 @@ def audit_log(
 ) -> None:
     """Append one JSON line to the audit log (best-effort).
 
-    The row is redacted on the way out: a command or error text keeps its
-    wording — it is the evidence — but the credentials inside it, and the
-    pairing code, are stored as ``[REDACTED]``.
+    The row is redacted as a structure and serialised exactly once, so it is
+    always parseable JSON. A command or error text keeps its wording — it is
+    the evidence — but a credential inside it, and the value of any field
+    named like one (``token``, ``password``, ``api_key``…), is stored as
+    ``[REDACTED]``. The ``pairing_code`` column holds a Device id — a public
+    identifier, and the row's attribution — and is kept.
     """
     row = {
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -46,7 +49,7 @@ def audit_log(
     try:
         path = _audit_path()
         with path.open("a", encoding="utf-8") as f:
-            f.write(redact(json.dumps(row, default=str)) + "\n")
+            f.write(json.dumps(redact_obj(row), default=str) + "\n")
     except Exception as e:
         logger.warning("audit_log write failed: %s", e)
 
