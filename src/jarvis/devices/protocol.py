@@ -11,6 +11,9 @@ real handler.
 
 from __future__ import annotations
 
+import json
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +27,18 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (3,)
 #: Where an agent refused for `unsupported_protocol` should get a newer build.
 #: The repo's releases page until the installer pipeline serves one.
 UPGRADE_URL = "https://github.com/itsmeavanish/Neo--DevPilot-Agent/releases"
+
+#: Bounds on a `register` frame. Everything in it is untrusted and comes back
+#: out — on the wire, in log lines, in the audit trail — so nothing oversized
+#: is ever echoed; it is refused by name instead.
+MAX_FRAME_CHARS = 16 * 1024
+_VERSION_ECHO_MAX_CHARS = 32
+_IDENTITY_LIMITS = {"hostname": 255, "platform": 64, "agent_version": 64}
+_DEVICE_TOKEN_MAX_CHARS = 256
+MAX_CAPABILITIES = 64
+#: A capability is a message-type name: a lowercase letter, then lowercase
+#: letters, digits and underscores — 64 characters at most.
+_CAPABILITY_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 #: Machine-readable `reason` values on a `registration_denied` frame.
 UNSUPPORTED_PROTOCOL = "unsupported_protocol"
@@ -163,24 +178,80 @@ class RegistrationDenied:
 RegistrationOutcome = RegistrationAccepted | RegistrationDenied
 
 
-def _text(value: object, fallback: str) -> str:
-    if value is None:
-        return fallback
-    return str(value).strip() or fallback
+def _strip_controls(text: str) -> str:
+    """Drop control and line-separator characters — these fields reach log lines."""
+    return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Zl", "Zp"))
+
+
+def _denied(reason: str, message: str, **extra: Any) -> RegistrationDenied:
+    return RegistrationDenied(reason=reason, message=message, **extra)
+
+
+def parse_registration_frame(text: str | None) -> RegistrationOutcome:
+    """The first frame exactly as it arrived — total over anything a peer can send.
+
+    `text` is None for a frame that is not text. Too large, not JSON, an
+    integer beyond JSON's own digit limit, nesting beyond the interpreter's
+    recursion limit: every unreadable frame is a typed denial, never a bare
+    close.
+    """
+    if text is None:
+        return _denied(
+            INVALID_REGISTRATION,
+            "First message must be a JSON text frame holding a register object.",
+        )
+    if len(text) > MAX_FRAME_CHARS:
+        return _denied(
+            INVALID_REGISTRATION,
+            f"The register frame is larger than {MAX_FRAME_CHARS} characters.",
+        )
+    try:
+        raw = json.loads(text)
+    except (ValueError, RecursionError):
+        # JSONDecodeError is a ValueError — so is an integer literal with more
+        # digits than Python will parse. Deep nesting raises RecursionError.
+        return _denied(
+            INVALID_REGISTRATION,
+            "The first message is not JSON this server can read; a register object is expected.",
+        )
+    return parse_registration(raw)
+
+
+def _identity(raw: dict) -> tuple[dict[str, str], RegistrationDenied | None]:
+    """hostname / platform / agent_version, fit to be stored and logged:
+    control characters stripped, each bounded in length. An over-long or
+    non-string field is refused by name; its value is never echoed."""
+    fields: dict[str, str] = {}
+    for name, limit in _IDENTITY_LIMITS.items():
+        value = raw.get(name)
+        if value is not None and not isinstance(value, str):
+            return {}, _denied(INVALID_REGISTRATION, f"'{name}' must be a string.")
+        text = "" if value is None else _strip_controls(value).strip()
+        if len(text) > limit:
+            return {}, _denied(INVALID_REGISTRATION, f"'{name}' is longer than {limit} characters.")
+        fields[name] = text or "unknown"
+    return fields, None
+
+
+def _device_token(raw: dict) -> str | None:
+    value = raw.get("device_token")
+    if isinstance(value, str) and 0 < len(value.strip()) <= _DEVICE_TOKEN_MAX_CHARS:
+        return value.strip()
+    return None
 
 
 def parse_registration(raw: object) -> RegistrationOutcome:
     """Parse an untrusted `register` message exactly once.
 
     Total over any JSON value: a non-object, a missing `type`, an
-    out-of-range version, malformed capabilities or an agent that cannot be
-    pinged all come back as a RegistrationDenied the handler can send as-is.
-    Gates run in that order, cheapest and most fundamental first.
+    out-of-range version, malformed or oversized capabilities, an agent that
+    cannot be pinged — all come back as a RegistrationDenied the handler can
+    send as-is. Gates run in that order, cheapest and most fundamental first.
     """
     if not isinstance(raw, dict) or raw.get("type") != "register":
-        return RegistrationDenied(
-            reason=INVALID_REGISTRATION,
-            message="First message must be a register object with type 'register'.",
+        return _denied(
+            INVALID_REGISTRATION,
+            "First message must be a register object with type 'register'.",
         )
 
     offered = raw.get("protocol_version")
@@ -190,9 +261,9 @@ def parse_registration(raw: object) -> RegistrationOutcome:
         or not isinstance(offered, int)
         or offered not in SUPPORTED_PROTOCOL_VERSIONS
     ):
-        return RegistrationDenied(
-            reason=UNSUPPORTED_PROTOCOL,
-            message=(
+        return _denied(
+            UNSUPPORTED_PROTOCOL,
+            (
                 f"This server speaks protocol {', '.join(map(str, SUPPORTED_PROTOCOL_VERSIONS))} "
                 f"but the agent offered {_describe(offered)}. Update the agent and restart it."
             ),
@@ -201,22 +272,25 @@ def parse_registration(raw: object) -> RegistrationOutcome:
         )
 
     declared = raw.get("capabilities")
-    if not isinstance(declared, list) or not all(
-        isinstance(item, str) and item.strip() for item in declared
+    if (
+        not isinstance(declared, list)
+        or len(declared) > MAX_CAPABILITIES
+        or not all(isinstance(item, str) and _CAPABILITY_NAME.fullmatch(item) for item in declared)
     ):
-        return RegistrationDenied(
-            reason=INVALID_CAPABILITIES,
-            message=(
-                "capabilities must be a JSON array of the message types the agent "
-                "handles, e.g. [\"ping\", \"execute\"]. Update the agent and restart it."
+        return _denied(
+            INVALID_CAPABILITIES,
+            (
+                f"capabilities must be a JSON array of at most {MAX_CAPABILITIES} message-type "
+                "names — lowercase letters, digits and underscores, 64 characters at most "
+                "each, e.g. [\"ping\", \"execute\"]. Update the agent and restart it."
             ),
         )
-    capabilities = frozenset(item.strip() for item in declared)
+    capabilities = frozenset(declared)
     missing = REQUIRED_CAPABILITIES - capabilities
     if missing:
-        return RegistrationDenied(
-            reason=MISSING_REQUIRED_CAPABILITIES,
-            message=(
+        return _denied(
+            MISSING_REQUIRED_CAPABILITIES,
+            (
                 "An agent that does not handle "
                 f"{', '.join(sorted(missing))} cannot be registered. "
                 "Update the agent and restart it."
@@ -224,25 +298,37 @@ def parse_registration(raw: object) -> RegistrationOutcome:
             missing=tuple(sorted(missing)),
         )
 
-    device_token = raw.get("device_token")
+    identity, refused = _identity(raw)
+    if refused:
+        return refused
     return RegistrationAccepted(
-        hostname=_text(raw.get("hostname"), "unknown"),
-        platform=_text(raw.get("platform"), "unknown"),
-        device_token=device_token.strip() if isinstance(device_token, str) and device_token.strip() else None,
+        hostname=identity["hostname"],
+        platform=identity["platform"],
+        agent_version=identity["agent_version"],
+        device_token=_device_token(raw),
         protocol_version=offered,
-        agent_version=_text(raw.get("agent_version"), "unknown"),
         capabilities=capabilities,
     )
 
 
 def _describe(value: object) -> str:
-    return "no version" if value is None else repr(value)
+    """What to tell the agent about the version it offered. The value is
+    untrusted and this text goes back on the wire, into the log and the audit
+    trail — so it is repeated briefly, or not at all."""
+    if value is None:
+        return "no version"
+    text = repr(value)
+    if len(text) > _VERSION_ECHO_MAX_CHARS:
+        return f"a value of type {type(value).__name__}, too long to repeat"
+    return text
 
 
 __all__ = [
     "PROTOCOL_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "UPGRADE_URL",
+    "MAX_FRAME_CHARS",
+    "MAX_CAPABILITIES",
     "REQUEST_TYPES",
     "REQUIRED_CAPABILITIES",
     "RESPONSE_TYPES",
@@ -268,5 +354,6 @@ __all__ = [
     "RegistrationAccepted",
     "RegistrationDenied",
     "RegistrationOutcome",
+    "parse_registration_frame",
     "parse_registration",
 ]

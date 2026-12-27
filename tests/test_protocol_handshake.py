@@ -152,6 +152,101 @@ class TestProtocolVersionGate:
         assert closed.code == 1008
 
 
+# A number with more digits than json.loads accepts (its own 4300-digit limit):
+# not a JSONDecodeError, so a narrow `except` lets it slip past the denial.
+OVER_LONG_INT = "1" + "0" * 5000
+TOO_DEEP = "[" * 200_000
+
+
+class TestUnreadableFirstFrame:
+    """Anything at all can arrive as a first frame. Every unreadable one is
+    refused with a typed frame — never a bare close."""
+
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            '{"type": "register", "protocol_version": ' + OVER_LONG_INT + "}",
+            TOO_DEEP,
+            '{"type": "register", "protocol_version": 3,',
+        ],
+        ids=["over-long-int", "too-deep", "truncated"],
+    )
+    def test_an_unparseable_text_frame_is_denied_with_a_typed_frame(
+        self, client, no_admin_key, frame
+    ):
+        with client.websocket_connect("/api/v1/ws/agents/GG77BB") as ws:
+            ws.send_text(frame)
+            resp, closed = _denied(ws)
+        assert resp["reason"] == "invalid_registration"
+        assert closed.code == 1008
+
+    def test_a_binary_first_frame_is_denied_with_a_typed_frame(self, client, no_admin_key):
+        with client.websocket_connect("/api/v1/ws/agents/GG77BB") as ws:
+            ws.send_bytes(b"\x00\x01\x02\xff\xfe")
+            resp, closed = _denied(ws)
+        assert resp["reason"] == "invalid_registration"
+        assert closed.code == 1008
+
+    def test_an_oversized_frame_is_refused_without_being_parsed(self, client, no_admin_key):
+        frame = json.dumps({**_register(), "padding": "x" * (32 * 1024)})
+
+        with client.websocket_connect("/api/v1/ws/agents/GG77BB") as ws:
+            ws.send_text(frame)
+            resp, _ = _denied(ws)
+
+        assert resp["reason"] == "invalid_registration"
+        assert "larger than" in resp["message"]
+
+
+class TestRegisterFieldsAreBounded:
+    """Everything in a `register` frame is untrusted and comes back out on the
+    wire, in the log and in the audit trail. Oversized fields are refused by
+    name and never echoed."""
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("protocol_version", 10 ** 400),
+            ("protocol_version", "7" * (1024 * 1024)),
+            ("hostname", "h" * 256),
+            ("hostname", "h" * (1024 * 1024)),
+            ("hostname", {"a": "not", "b": "a", "c": "hostname"}),
+            ("agent_version", "9" * 65),
+            ("capabilities", ["c"] * 65),
+            ("capabilities", ["x" * 65]),
+            ("capabilities", ["has space"]),
+            ("capabilities", ["-leading-dash"]),
+        ],
+        ids=[
+            "400-digit-version", "1MiB-version", "hostname-256", "hostname-1MiB",
+            "hostname-not-a-string", "agent_version-65", "65-capabilities",
+            "capability-65-chars", "capability-with-space", "capability-leading-dash",
+        ],
+    )
+    def test_oversized_or_malformed_fields_are_denied_without_being_echoed(
+        self, client, no_admin_key, field, value
+    ):
+        with client.websocket_connect("/api/v1/ws/agents/GG77BB") as ws:
+            ws.send_text(json.dumps(_register(**{field: value})))
+            resp, _ = _denied(ws)
+
+        assert resp["reason"] in ("invalid_registration", "invalid_capabilities", "unsupported_protocol")
+        # The denial message is what goes on the wire, into the log line and
+        # into the audit detail — one string, so bounding it here bounds all three.
+        assert len(json.dumps(resp)) < 1000
+
+    def test_control_characters_in_identity_fields_are_stripped(self, client, no_admin_key):
+        """A newline in a hostname ("a\nb") used to forge a line in the server log."""
+        with client.websocket_connect("/api/v1/ws/agents/GG77BB") as ws:
+            ws.send_text(json.dumps(_register(
+                hostname="LAPTOP\n[INFO] forged line\r\tx", agent_version="3.0.0\n",
+            )))
+            assert json.loads(ws.receive_text())["type"] == "registered"
+            listed = client.get("/api/v1/ws/agents/GG77BB").json()["agent"]
+
+        assert listed["hostname"] == "LAPTOP[INFO] forged linex"
+        assert listed["agent_version"] == "3.0.0"
+
 # ─────────────────────────────────────────────────────────────────────────────
 # WS register handler: declared capabilities
 # ─────────────────────────────────────────────────────────────────────────────
@@ -235,21 +330,27 @@ class TestDeclaredCapabilities:
 
 
 class FakeWS:
-    def __init__(self):
+    def __init__(self, close_hangs: bool = False):
         self.sent: list[dict] = []
+        self.close_calls = 0
         self.closed = False
+        # A half-dead peer never acknowledges a close frame.
+        self._close_hangs = close_hangs
 
     async def send_text(self, data):
         self.sent.append(json.loads(data))
 
     async def close(self):
+        self.close_calls += 1
+        if self._close_hangs:
+            await asyncio.Event().wait()
         self.closed = True
 
 
-async def _registered(device_id="CAP0001", capabilities=("ping", "file_read")):
+async def _registered(device_id="CAP0001", capabilities=("ping", "file_read"), close_hangs=False):
     from jarvis.devices.agent_registry import AgentRegistry
     reg = AgentRegistry()
-    ws = FakeWS()
+    ws = FakeWS(close_hangs=close_hangs)
     await reg.register_agent(
         device_id=device_id, hostname="H", platform="Windows", websocket=ws,
         protocol_version=3, agent_version="test", capabilities=capabilities,
@@ -454,8 +555,9 @@ class TestReregisterFailsOldWaiters:
         assert result["success"] is False
         assert result["error_type"] == "agent_replaced"
         assert result["request_id"] == old_ws.sent[0]["request_id"]
-        assert old_ws.closed is True
         assert reg.get_agent("RE00001").websocket is new_ws
+        await _let_background_run()
+        assert old_ws.closed is True
 
     async def test_pending_stream_ends_at_once_with_a_typed_error(self):
         reg, old_ws = await _registered("RE00002", capabilities=("ping", "execute_stream"))
@@ -468,6 +570,7 @@ class TestReregisterFailsOldWaiters:
 
         assert item["type"] == "end"
         assert item["error_type"] == "agent_replaced"
+        await _let_background_run()
         assert old_ws.closed is True
 
     async def test_execute_result_keeps_its_shape_when_superseded(self):
@@ -527,6 +630,116 @@ class TestReregisterFailsOldWaiters:
         body = resp.json()
         assert body["error_type"] == "agent_replaced"
         assert body["content"] == ""
+
+
+async def _let_background_run() -> None:
+    """Give work the registry scheduled (closing superseded sockets) a few
+    loop turns."""
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+class TestReregisterNeverStalls:
+    async def test_registration_does_not_wait_for_the_old_peers_close(self):
+        """A half-dead connection never acks a close frame. The live reconnect
+        must not sit behind that handshake — it once took 10 s and three
+        attempts — and the old socket must still be closed, exactly once."""
+        reg, old_ws = await _registered("RE00006", close_hangs=True)
+
+        new_ws = await asyncio.wait_for(_re_register(reg, "RE00006", ping="ping"), timeout=1)
+
+        assert reg.get_agent("RE00006").websocket is new_ws
+        await _let_background_run()
+        assert old_ws.close_calls == 1
+
+    async def test_waiters_are_settled_though_the_close_never_completes(self):
+        reg, old_ws = await _registered(
+            "RE00007", capabilities=("ping", "file_read", "execute_stream"), close_hangs=True,
+        )
+        request = asyncio.ensure_future(
+            reg.send_agent_request("RE00007", {"type": "file_read", "path": "x"}, wait_timeout=60)
+        )
+        stream = asyncio.ensure_future(anext(reg.stream_command_from_agent("RE00007", "npm test")))
+        await _until_sent(old_ws, count=2)
+
+        await asyncio.wait_for(_re_register(reg, "RE00007", ping="ping"), timeout=1)
+
+        assert (await asyncio.wait_for(request, timeout=5))["error_type"] == "agent_replaced"
+        stream_item = await asyncio.wait_for(stream, timeout=5)
+        assert stream_item["type"] == "end"
+        assert stream_item["error_type"] == "agent_replaced"
+
+    async def test_a_request_raised_mid_registration_reaches_the_new_agent(self):
+        """Whatever the interleaving, a request is answered by the new agent
+        or settled as superseded — never parked on the abandoned one."""
+        reg, old_ws = await _registered(
+            "RE00008", capabilities=("ping", "file_read"), close_hangs=True,
+        )
+        new_ws = FakeWS(close_hangs=True)
+        frames_on_old_socket = len(old_ws.sent)
+
+        registration = asyncio.ensure_future(reg.register_agent(
+            device_id="RE00008", hostname="H-new", platform="Windows", websocket=new_ws,
+            protocol_version=3, agent_version="test", capabilities=("ping", "file_read"),
+        ))
+        request = asyncio.ensure_future(
+            reg.send_agent_request("RE00008", {"type": "file_read", "path": "x"}, wait_timeout=60)
+        )
+        await asyncio.wait_for(registration, timeout=1)
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if new_ws.sent:
+                break
+
+        # It went to the new socket — the old one saw nothing new — and is answered there.
+        assert [m["type"] for m in new_ws.sent] == ["file_read"]
+        assert len(old_ws.sent) == frames_on_old_socket
+        reg.handle_agent_response("RE00008", {
+            "type": "file_content", "request_id": new_ws.sent[0]["request_id"],
+            "success": True, "content": "ok",
+        })
+        assert (await asyncio.wait_for(request, timeout=5))["content"] == "ok"
+
+    async def test_two_registrations_in_flight_leave_the_registry_on_the_live_one(self):
+        reg, first = await _registered("RE00009", capabilities=("ping",), close_hangs=True)
+        second, third = FakeWS(close_hangs=True), FakeWS(close_hangs=True)
+
+        def registration(ws):
+            return reg.register_agent(
+                device_id="RE00009", hostname="H", platform="Windows", websocket=ws,
+                protocol_version=3, agent_version="test", capabilities=("ping",),
+            )
+
+        await asyncio.wait_for(
+            asyncio.gather(registration(second), registration(third)), timeout=1
+        )
+        await _let_background_run()
+
+        # Last one in is live; every socket it superseded is closed exactly once.
+        assert reg.get_agent("RE00009").websocket is third
+        assert (first.close_calls, second.close_calls, third.close_calls) == (1, 1, 0)
+
+    def test_a_failed_registration_never_strands_a_fresh_token(
+        self, client, no_admin_key, monkeypatch
+    ):
+        """The device token is shown exactly once, in the `registered` frame.
+        If the registration dies after the token is issued but before that
+        frame goes out, the enrollment is rolled back — otherwise the laptop
+        would be locked out as device-token-mismatch for good."""
+        from jarvis.devices import device_credentials as dc
+        from jarvis.devices.agent_registry import AgentRegistry
+
+        async def registry_down(self, *args, **kwargs):
+            raise RuntimeError("registry unavailable")
+
+        monkeypatch.setattr(AgentRegistry, "register_agent", registry_down)
+
+        with client.websocket_connect("/api/v1/ws/agents/FF66AA") as ws:
+            ws.send_text(json.dumps(_register()))
+            with pytest.raises(WebSocketDisconnect):  # no `registered` frame delivered
+                ws.receive_text()
+
+        assert not dc.known("FF66AA")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

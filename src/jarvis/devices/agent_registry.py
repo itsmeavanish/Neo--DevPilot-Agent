@@ -52,6 +52,20 @@ async def _close_quietly(websocket: Any) -> None:
         logger.debug("Could not close an agent socket: %s", e)
 
 
+# Superseded sockets being closed in the background. Kept referenced so the
+# tasks are not garbage-collected mid-handshake.
+_closing_sockets: set = set()
+
+
+def _close_in_background(websocket: Any) -> None:
+    """Start closing a superseded socket without waiting for its close
+    handshake: a half-dead peer never acknowledges it, and a live reconnect
+    must not sit behind that wait."""
+    task = asyncio.create_task(_close_quietly(websocket))
+    _closing_sockets.add(task)
+    task.add_done_callback(_closing_sockets.discard)
+
+
 @dataclass
 class RegisteredAgent:
     """A registered remote agent (laptop/desktop)."""
@@ -138,6 +152,15 @@ class AgentRegistry:
 
     def __init__(self):
         self.agents: Dict[str, RegisteredAgent] = {}
+        # One lock per device. Two connections registering at once must not
+        # interleave, or the registry could end up on an abandoned socket.
+        self._registration_locks: Dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, did: str) -> asyncio.Lock:
+        lock = self._registration_locks.get(did)
+        if lock is None:
+            lock = self._registration_locks[did] = asyncio.Lock()
+        return lock
 
     async def register_agent(
         self,
@@ -153,31 +176,18 @@ class AgentRegistry:
         """Register an agent that has already negotiated (see
         `protocol.parse_registration`): its version and the message types it
         declared are stored as given, and from here on the Backend sends it
-        nothing else. Async because superseding the previous connection closes
-        its socket.
+        nothing else.
+
+        A connection for a device that is already registered supersedes it:
+        the previous waiters are settled and the entry swapped in one
+        synchronous step, and only then is the old socket closed — in the
+        background, so a peer that never answers cannot delay the new one.
         """
         did = normalize_agent_device_id(device_id)
-
-        # A new connection for the same device supersedes the old one: its
-        # waiters are answered now and its socket closed. The old handler
-        # then sees the disconnect and leaves — it must not unregister the
-        # new agent, which it checks by socket identity.
-        old_agent = self.agents.get(did)
-        if old_agent is not None:
-            logger.info(f"Agent {did} re-registered: closing its previous connection")
-            _settle_waiters(
-                old_agent,
-                protocol.AGENT_REPLACED,
-                f"Agent {did} re-registered; this request belonged to its previous "
-                "session and was abandoned. Retry on the new session.",
-            )
-            await _close_quietly(old_agent.websocket)
 
         import secrets
         from jarvis.security.hmac_auth import generate_shared_secret
 
-        token = secrets.token_hex(32)
-        hmac_secret = generate_shared_secret()
         agent = RegisteredAgent(
             device_id=did,
             hostname=hostname,
@@ -185,13 +195,33 @@ class AgentRegistry:
             registered_at=datetime.now(timezone.utc).isoformat(),
             websocket=websocket,
             status="online",
-            session_token=token,
-            hmac_secret=hmac_secret,
+            session_token=secrets.token_hex(32),
+            hmac_secret=generate_shared_secret(),
             protocol_version=protocol_version,
             agent_version=agent_version,
             capabilities=frozenset(capabilities),
         )
-        self.agents[did] = agent
+
+        async with self._lock_for(did):
+            old_agent = self.agents.get(did)
+            if old_agent is not None:
+                logger.info(f"Agent {did} re-registered: superseding its previous connection")
+                _settle_waiters(
+                    old_agent,
+                    protocol.AGENT_REPLACED,
+                    f"Agent {did} re-registered; this request belonged to its previous "
+                    "session and was abandoned. Retry on the new session.",
+                )
+            # No `await` between settling the old waiters and this swap: a
+            # request raised meanwhile can only land on the new agent or be
+            # settled above — never parked on the abandoned one.
+            self.agents[did] = agent
+
+        if old_agent is not None:
+            # The old handler sees the disconnect and leaves. It must not
+            # unregister the new agent, which it checks by socket identity.
+            _close_in_background(old_agent.websocket)
+
         logger.info(f"Agent registered: {hostname} ({did}) on {platform}")
         return agent
 
