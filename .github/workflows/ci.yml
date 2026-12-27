@@ -38,3 +38,42 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: TypeScript check
         run: npx tsc --noEmit
+
+  # Scans the checked-out tree for secrets. The official gitleaks-action needs
+  # a GITLEAKS_LICENSE for some repositories, so the binary is installed
+  # directly: the job needs no secrets at all. Rules: .gitleaks.toml. The one
+  # finding it accepts (the Router key in render.yaml, pending rotation) is
+  # pinned in .gitleaksignore — see the TODO(rotate) there.
+  secret-scan:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL "$base/$archive" -o "$archive"
+          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o checksums.txt
+          grep " $archive\$" checksums.txt | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      - name: Prove the scanner catches a planted key
+        # A misconfigured scanner that silently scans nothing "passes" every
+        # time. Plant a throwaway key — random, generated here, never
+        # committed — and require the scan to FAIL on it.
+        run: |
+          canary="$(mktemp -d)"
+          printf 'ROUTER_KEY=freellmapi-%s\n' "$(openssl rand -hex 24)" > "$canary/canary.env"
+          if gitleaks dir "$canary" --config .gitleaks.toml --redact --no-banner; then
+            echo "::error::the secret scanner did not catch a planted key"
+            exit 1
+          fi
+          echo "Scanner caught the planted key."
+      - name: Scan the tree
+        # --redact: a hit is reported by file, rule and line, never by value.
+        run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --verbose
