@@ -10,6 +10,7 @@ itself ("tokens are never stored in plaintext") they read the raw bytes.
 
 import hashlib
 import json
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -28,7 +29,6 @@ from jarvis.storage import (
     PhoneSessionRepository,
     default_database,
     default_database_path,
-    hash_token,
 )
 
 
@@ -479,7 +479,7 @@ class TestLegacyCredentialImport:
     )
     def test_unreadable_legacy_store_fails_the_migration_loudly(self, tmp_path, broken):
         """The JSON store used to treat a corrupt file as 'no known devices',
-        which re-opened enrolment for every laptop. A one-time import must
+        which re-opened enrollment for every laptop. A one-time import must
         not do that: refuse to start until the file is fixed or removed."""
         legacy = tmp_path / "device_credentials.json"
         legacy.write_text(broken, encoding="utf-8")
@@ -509,6 +509,12 @@ class TestLegacyCredentialImport:
 TEN_MINUTES = timedelta(minutes=10)
 
 
+def _one_char_changed(token: str) -> str:
+    """The token with one character changed: the smallest possible mistake."""
+    last = token[-1]
+    return token[:-1] + ("A" if last != "A" else "B")
+
+
 class TestPhoneSessions:
     """The repository behind Phone sessions (pairing handshake #27, route
     authorization #28). Built here; wired there."""
@@ -519,44 +525,59 @@ class TestPhoneSessions:
 
     def test_create_lookup_list_revoke_lookup(self, sessions):
         """The acceptance flow from the ticket, end to end."""
-        created = sessions.create("ab12cd", token_hash=hash_token("phone-token"), ttl=TEN_MINUTES)
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
 
-        found = sessions.lookup(hash_token("phone-token"))
+        found = sessions.lookup(issued.token)
         assert found is not None
-        assert found.id == created.id
+        assert found.id == issued.session.id
         assert found.device_id == "AB12CD"
 
-        assert [s.id for s in sessions.list_for_device("ab12cd")] == [created.id]
+        assert [s.id for s in sessions.list_for_device("ab12cd")] == [issued.session.id]
 
-        assert sessions.revoke(created.id) is True
+        assert sessions.revoke(issued.session.id) is True
 
-        assert sessions.lookup(hash_token("phone-token")) is None
+        assert sessions.lookup(issued.token) is None
 
-    def test_lookup_is_by_hash_only(self, sessions):
-        sessions.create("ab12cd", token_hash=hash_token("phone-token"), ttl=TEN_MINUTES)
+    def test_lookup_needs_the_exact_token(self, sessions):
+        """A session token is `<session id>.<secret>`. Neither half alone, nor
+        the token with one character changed, nor anything not shaped like a
+        token, is ever a session — and nothing of the kind raises."""
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
+        session_id, secret = issued.token.split(".", 1)
 
-        # The plaintext never matches anything — not even the session it minted.
-        assert sessions.lookup("phone-token") is None
-        assert sessions.lookup("") is None
+        assert sessions.lookup(issued.token) is not None
+        for not_the_token in (
+            _one_char_changed(issued.token),
+            ("A" if session_id[0] != "A" else "B") + issued.token[1:],  # other session id
+            session_id,
+            secret,
+            "",
+            None,
+            12345,
+            ".",
+            ".secret",
+            "id.",
+        ):
+            assert sessions.lookup(not_the_token) is None
 
     def test_a_session_belongs_to_exactly_one_device(self, sessions):
-        sessions.create("ab12cd", token_hash=hash_token("one"), ttl=TEN_MINUTES)
-        sessions.create("ef34gh", token_hash=hash_token("two"), ttl=TEN_MINUTES)
+        one = sessions.create("ab12cd", ttl=TEN_MINUTES)
+        two = sessions.create("ef34gh", ttl=TEN_MINUTES)
 
-        assert sessions.lookup(hash_token("one")).device_id == "AB12CD"
-        assert sessions.lookup(hash_token("two")).device_id == "EF34GH"
+        assert sessions.lookup(one.token).device_id == "AB12CD"
+        assert sessions.lookup(two.token).device_id == "EF34GH"
         assert [s.device_id for s in sessions.list_for_device("AB12CD")] == ["AB12CD"]
         assert sessions.list_for_device("ZZZZZZ") == []
 
     def test_revoking_twice_reports_nothing_left_to_revoke(self, sessions):
-        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        created = sessions.create("ab12cd", ttl=TEN_MINUTES).session
 
         assert sessions.revoke(created.id) is True
         assert sessions.revoke(created.id) is False
         assert sessions.revoke("no-such-session") is False
 
     def test_revoked_sessions_stay_listed_with_the_revocation_time(self, sessions):
-        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        created = sessions.create("ab12cd", ttl=TEN_MINUTES).session
         revoked_at = created.created_at + timedelta(minutes=1)
 
         sessions.revoke(created.id, now=revoked_at)
@@ -566,30 +587,51 @@ class TestPhoneSessions:
         assert session.created_at == created.created_at
 
     def test_expired_sessions_are_invalid(self, sessions):
-        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
+        expires_at = issued.session.expires_at
 
         # Live right up to the last microsecond, dead at the instant of expiry.
-        just_before = created.expires_at - timedelta(microseconds=1)
-        assert sessions.lookup(hash_token("t"), now=just_before) is not None
-        assert sessions.lookup(hash_token("t"), now=created.expires_at) is None
-        assert sessions.lookup(hash_token("t"), now=created.expires_at + TEN_MINUTES) is None
+        just_before = expires_at - timedelta(microseconds=1)
+        assert sessions.lookup(issued.token, now=just_before) is not None
+        assert sessions.lookup(issued.token, now=expires_at) is None
+        assert sessions.lookup(issued.token, now=expires_at + TEN_MINUTES) is None
 
-    def test_database_file_holds_the_hash_and_no_plaintext(self, tmp_path, sessions):
-        sessions.create("ab12cd", token_hash=hash_token("phone-secret-token"), ttl=TEN_MINUTES)
+    def test_database_file_holds_no_plaintext_token(self, tmp_path, sessions):
+        """Read the file, not the API: neither the token nor the secret inside
+        it may exist anywhere on disk in a form that could be replayed."""
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
+        secret = issued.token.split(".", 1)[1]
 
         raw = _store_bytes(tmp_path)
 
-        assert b"phone-secret-token" not in raw
-        assert hashlib.sha256(b"phone-secret-token").hexdigest().encode() in raw
+        assert issued.token.encode() not in raw
+        assert secret.encode() not in raw
+        # And what was written is reachable only through the real token.
+        assert sessions.lookup(issued.token) is not None
+        assert sessions.lookup(_one_char_changed(issued.token)) is None
+
+    def test_a_caller_may_supply_the_token_and_it_is_stored_the_same_way(self, tmp_path, sessions):
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES, token="chosen-id.S3CRET-value")
+
+        assert issued.token == "chosen-id.S3CRET-value"
+        assert issued.session.id == "chosen-id"
+        assert sessions.lookup("chosen-id.S3CRET-value") is not None
+        assert b"S3CRET-value" not in _store_bytes(tmp_path)
+
+    def test_records_never_carry_the_secret_or_its_hash(self, sessions):
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
+
+        for record in [sessions.lookup(issued.token), *sessions.list_for_device("AB12CD"), issued.session]:
+            assert not hasattr(record, "token")
+            assert not hasattr(record, "token_hash")
+            assert not hasattr(record, "secret")
 
     def test_expire_removes_sessions_past_their_expiry(self, sessions):
         t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
-        expired = sessions.create("ab12cd", token_hash=hash_token("expired"), ttl=TEN_MINUTES, now=t0)
-        stale = sessions.create("ab12cd", token_hash=hash_token("stale"), ttl=timedelta(days=1), now=t0)
+        expired = sessions.create("ab12cd", ttl=TEN_MINUTES, now=t0).session
+        stale = sessions.create("ab12cd", ttl=timedelta(days=1), now=t0).session
         sessions.revoke(stale.id, now=t0 + timedelta(minutes=1))
-        fresh = sessions.create(
-            "ab12cd", token_hash=hash_token("fresh"), ttl=timedelta(days=1), now=t0 + timedelta(minutes=5)
-        )
+        fresh = sessions.create("ab12cd", ttl=timedelta(days=1), now=t0 + timedelta(minutes=5)).session
 
         assert sessions.expire(now=expired.expires_at + timedelta(seconds=1)) == 1
 
@@ -598,39 +640,69 @@ class TestPhoneSessions:
         assert [s.id for s in sessions.list_for_device("AB12CD")] == [stale.id, fresh.id]
 
     def test_expire_with_nothing_to_do_removes_nothing(self, sessions):
-        sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        sessions.create("ab12cd", ttl=TEN_MINUTES)
 
         assert sessions.expire() == 0
         assert len(sessions.list_for_device("AB12CD")) == 1
 
     def test_touch_records_when_a_session_was_last_used(self, sessions):
-        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
-        used_at = created.created_at + timedelta(minutes=2)
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
+        used_at = issued.session.created_at + timedelta(minutes=2)
 
-        assert sessions.touch(created.id, now=used_at) is True
+        assert sessions.touch(issued.session.id, now=used_at) is True
 
-        assert sessions.lookup(hash_token("t")).last_seen_at == used_at
+        assert sessions.lookup(issued.token).last_seen_at == used_at
         # Nothing to record for a session that is not live.
         assert sessions.touch("no-such-session", now=used_at) is False
-        sessions.revoke(created.id)
-        assert sessions.touch(created.id, now=used_at) is False
+        sessions.revoke(issued.session.id)
+        assert sessions.touch(issued.session.id, now=used_at) is False
 
     def test_a_session_that_would_be_dead_on_arrival_is_rejected(self, sessions):
         with pytest.raises(ValueError, match="ttl"):
-            sessions.create("ab12cd", token_hash=hash_token("t"), ttl=timedelta(0))
+            sessions.create("ab12cd", ttl=timedelta(0))
         with pytest.raises(ValueError, match="ttl"):
-            sessions.create("ab12cd", token_hash=hash_token("t"), ttl=-TEN_MINUTES)
+            sessions.create("ab12cd", ttl=-TEN_MINUTES)
 
-    def test_a_session_needs_a_token_hash(self, sessions):
-        with pytest.raises(ValueError, match="token_hash"):
-            sessions.create("ab12cd", token_hash="", ttl=TEN_MINUTES)
+    @pytest.mark.parametrize("not_a_token", ["", ".", "no-separator", ".secret", "id.", 12345])
+    def test_a_supplied_token_must_be_shaped_like_one(self, sessions, not_a_token):
+        """The id before the dot is what lookup() will fetch the row by, so a
+        token without both halves could never be found again."""
+        with pytest.raises(ValueError, match="token"):
+            sessions.create("ab12cd", ttl=TEN_MINUTES, token=not_a_token)
 
     def test_sessions_survive_a_restart(self, tmp_path, sessions):
-        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
 
         restarted = PhoneSessionRepository(Database(tmp_path / "jarvis.db"))
 
-        assert restarted.lookup(hash_token("t")).id == created.id
+        assert restarted.lookup(issued.token).id == issued.session.id
+
+    def test_every_lookup_makes_exactly_one_equal_length_constant_time_comparison(
+        self, sessions, monkeypatch
+    ):
+        """Timing cannot be observed in a test; the shape that produces it
+        can. A wrong secret, an unknown session id and a token not even shaped
+        like one must each go through the same single comparison as the right
+        token — against a stand-in hash where there is no row — so none of
+        them can be told apart by how long they take."""
+        real_compare = secrets.compare_digest
+        comparisons = []
+
+        def counting_compare(presented, stored):
+            comparisons.append((presented, stored))
+            return real_compare(presented, stored)
+
+        monkeypatch.setattr(secrets, "compare_digest", counting_compare)
+        issued = sessions.create("ab12cd", ttl=TEN_MINUTES)
+        comparisons.clear()  # only lookups are under test
+
+        sessions.lookup(issued.token)                     # the right token
+        sessions.lookup(_one_char_changed(issued.token))  # wrong secret
+        sessions.lookup("no-such-id.some-secret")         # unknown session id
+        sessions.lookup("not-shaped-like-a-token")        # not a token at all
+
+        assert len(comparisons) == 4
+        assert all(len(presented) == len(stored) == 64 for presented, stored in comparisons)
 
 
 class TestStartup:

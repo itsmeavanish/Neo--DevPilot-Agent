@@ -19,7 +19,11 @@ from jarvis.storage.credentials import (
 )
 from jarvis.storage.database import Database, default_database, default_database_path
 from jarvis.storage.migrations import MIGRATIONS, Migration, MigrationError, run_migrations
-from jarvis.storage.phone_sessions import PhoneSession, PhoneSessionRepository
+from jarvis.storage.phone_sessions import (
+    IssuedPhoneSession,
+    PhoneSession,
+    PhoneSessionRepository,
+)
 
 __all__ = [
     "Database",
@@ -31,6 +35,7 @@ __all__ = [
     "run_migrations",
     "DeviceAlreadyEnrolledError",
     "DeviceCredentialRepository",
+    "IssuedPhoneSession",
     "PhoneSession",
     "PhoneSessionRepository",
     "hash_token",
