@@ -22,3 +22,55 @@ for _var in ("HOME", "USERPROFILE"):
 # Make `jarvis` importable without installing the package — the single
 # place every test file gets the path from.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import pytest
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Admin-key fixtures (shared by the security suites)
+#
+# Settings are pydantic BaseSettings: drive them via env vars + cache_clear().
+# Monkeypatching class attrs on the settings object does nothing.
+# ─────────────────────────────────────────────────────────────────────────────
+
+ADMIN_KEY = "test-secret-key-123"
+
+
+@pytest.fixture()
+def fresh_data_dir(tmp_path, monkeypatch):
+    """Point the data dir at a temp dir via env so credential files never
+    leak into ./data."""
+    from jarvis.config import get_settings
+
+    monkeypatch.setenv("JARVIS_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    yield tmp_path
+    get_settings.cache_clear()
+
+
+@pytest.fixture()
+def no_admin_key(monkeypatch, fresh_data_dir):
+    """Server has no Admin key configured (open-dev mode)."""
+    from jarvis.config import get_settings
+
+    monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture()
+def admin_key():
+    """The Admin key that `with_admin_key` configures on the server."""
+    return ADMIN_KEY
+
+
+@pytest.fixture()
+def with_admin_key(monkeypatch, fresh_data_dir):
+    """Server requires the Admin key (see the `admin_key` fixture)."""
+    from jarvis.config import get_settings
+
+    monkeypatch.setenv("JARVIS_API_KEY", ADMIN_KEY)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()

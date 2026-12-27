@@ -6,7 +6,8 @@ import type { ChatMessage } from '@freellmapi/shared/types.js';
 import { routeRequest, recordRateLimitHit, recordSuccess, type RouteResult } from '../services/router.js';
 import { recordRequest, recordTokens, setCooldown, getNextCooldownDuration } from '../services/ratelimit.js';
 import { isVerified } from '../services/verify.js';
-import { getDb, getUnifiedApiKey, getStaticApiKey, getPermanentApiKey } from '../db/index.js';
+import { getDb, getUnifiedApiKey, getStaticApiKey } from '../db/index.js';
+import { timingSafeStringEqual } from '../lib/crypto.js';
 import { contentToString } from '../lib/content.js';
 import { ProviderError, asProviderError } from '../providers/base.js';
 
@@ -20,19 +21,6 @@ const AUTO_MODEL_ID = 'auto';
 
 function isAutoModel(modelId: string | undefined): boolean {
   return modelId === AUTO_MODEL_ID;
-}
-
-// Constant-time string comparison for the unified API key. Plain `===` leaks
-// length and per-character timing, which a network attacker could in principle
-// use to recover the key one byte at a time.
-function timingSafeStringEqual(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  // Compare against a same-length buffer regardless of input length so the
-  // comparison itself runs in constant time; the explicit length check at the
-  // end is what actually decides equality when lengths differ.
-  const compareA = a.length === b.length ? a : Buffer.alloc(b.length);
-  return crypto.timingSafeEqual(compareA, b) && a.length === b.length;
 }
 
 // Sticky sessions: track which model served each "session"
@@ -331,12 +319,6 @@ export function isRetryableError(err: unknown, context?: { tools?: unknown[] }):
 function upstreamStatus(failure: ProviderError | undefined): { upstream_status?: number } {
   return failure?.status !== undefined ? { upstream_status: failure.status } : {};
 }
-
-// Public endpoint: returns the permanent API key for device authentication.
-// Devices call this once to get their key and store it forever.
-proxyRouter.get('/device-key', (_req: Request, res: Response) => {
-  res.json({ apiKey: getPermanentApiKey(), permanent: true });
-});
 
 proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   const start = Date.now();

@@ -183,7 +183,7 @@ async def verify_api_key(
     api_key: Optional[str] = Depends(API_KEY_HEADER),
 ) -> bool:
     """
-    Verify the API key from request header.
+    Verify the Admin key from the request header.
 
     Usage:
         @app.get("/secure")
@@ -192,23 +192,24 @@ async def verify_api_key(
     """
     settings = get_settings()
 
-    # If no API key configured, allow all (development mode)
+    # If no Admin key configured, allow all (development mode)
     if not settings.api_key:
         return True
 
-    if not api_key:
+    # Whitespace is never part of the key; whitespace-only counts as missing.
+    if not api_key or not api_key.strip():
         raise HTTPException(
             status_code=401,
-            detail="API key required. Set X-API-Key header.",
+            detail="Admin key required. Set X-API-Key header.",
             headers={"WWW-Authenticate": "ApiKey"},
         )
 
     # Constant-time comparison to prevent timing attacks
-    if not secrets.compare_digest(api_key, settings.api_key):
-        logger.warning(f"Invalid API key attempt from {request.client.host}")
+    if not secrets.compare_digest(api_key.strip(), settings.api_key.strip()):
+        logger.warning(f"Invalid Admin key attempt from {request.client.host}")
         raise HTTPException(
             status_code=401,
-            detail="Invalid API key.",
+            detail="Invalid Admin key.",
             headers={"WWW-Authenticate": "ApiKey"},
         )
 
