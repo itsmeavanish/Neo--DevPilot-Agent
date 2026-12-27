@@ -1,5 +1,5 @@
 /**
- * Persisted app configuration (backend URL, pairing, optional API key).
+ * Persisted app configuration (backend URL, pairing, optional Admin key).
  * Uses SecureStore so secrets survive restarts.
  */
 
@@ -147,7 +147,7 @@ class ConfigManager {
         await SecureStore.deleteItemAsync(STORAGE_KEYS.API_KEY);
       }
     } catch (e) {
-      console.error('Failed to save API key:', e);
+      console.error('Failed to save Admin key:', e);
     }
   }
 

@@ -159,10 +159,10 @@ export default function SettingsScreen() {
       setShowApiKeyModal(false);
       Alert.alert(
         'Success',
-        key ? 'API key saved — it is sent with every request.' : 'API key cleared.'
+        key ? 'Admin key saved — it is sent with every request.' : 'Admin key cleared.'
       );
     } catch (error: any) {
-      Alert.alert('Error', error.message || 'Failed to save API key');
+      Alert.alert('Error', error.message || 'Failed to save Admin key');
     }
   };
 
@@ -271,7 +271,7 @@ export default function SettingsScreen() {
           <View style={[styles.cardRow, { marginTop: 12 }]}>
             <Ionicons name="key-outline" size={24} color={apiKeySet ? Colors.green : Colors.muted} />
             <View style={styles.cardInfo}>
-              <Text style={styles.cardTitle}>API Key</Text>
+              <Text style={styles.cardTitle}>Admin Key</Text>
               <Text style={styles.cardSubtitle}>
                 {apiKeySet ? 'Configured — sent with every request' : 'Not set (only works if the server allows it)'}
               </Text>
@@ -399,9 +399,9 @@ export default function SettingsScreen() {
             </View>
             <Text style={styles.modalDescription}>
               Enter the FreeLLM key and server URL. Changing the server's key is an admin action — it
-              uses the API key saved under Server Connection.
+              uses the Admin key saved under Server Connection.
             </Text>
-            <Text style={styles.inputLabel}>API Key</Text>
+            <Text style={styles.inputLabel}>FreeLLM Key</Text>
             <TextInput
               style={styles.modalInput}
               placeholder="freellmapi-..."
@@ -471,23 +471,23 @@ export default function SettingsScreen() {
         </View>
       </Modal>
 
-      {/* API Key Modal */}
+      {/* Admin Key Modal */}
       <Modal visible={showApiKeyModal} transparent animationType="slide">
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>API Key</Text>
+              <Text style={styles.modalTitle}>Admin Key</Text>
               <TouchableOpacity onPress={() => setShowApiKeyModal(false)}>
                 <Ionicons name="close" size={24} color={Colors.muted} />
               </TouchableOpacity>
             </View>
             <Text style={styles.modalDescription}>
-              If the server requires authentication (JARVIS_API_KEY), enter the same key here.
+              If the server requires authentication, enter its Admin key (JARVIS_API_KEY) here.
               It is stored securely on this device and sent with every request.
             </Text>
             <TextInput
               style={styles.modalInput}
-              placeholder="Paste the server API key (leave empty to clear)"
+              placeholder="Paste the server Admin key (leave empty to clear)"
               placeholderTextColor={Colors.muted}
               value={apiKeyInput}
               onChangeText={setApiKeyInput}

@@ -15,7 +15,7 @@ export interface ApiConfig {
   apiKey: string;
 }
 
-/** Sync URL/API key into secure config (fire-and-forget persistence). */
+/** Sync URL/Admin key into secure config (fire-and-forget persistence). */
 export function updateApiConfig(cfg?: Partial<ApiConfig>): void {
   if (!cfg) return;
   if (cfg.baseUrl !== undefined) {
@@ -202,8 +202,8 @@ export async function checkPairingCode(code: string): Promise<LaptopStatus> {
     if (e instanceof Error) {
       const m = e.message;
       if (m.includes('localhost') || m.includes('ngrok')) throw e;
-      if (m.includes('API error 401') || m.includes('Missing API key') || m.includes('401')) {
-        throw new Error('Server requires an API key. Add it in Settings → Server Connection (same key as JARVIS_API_KEY on the server).');
+      if (m.includes('API error 401') || m.includes('Missing Admin key') || m.includes('Missing API key') || m.includes('401')) {
+        throw new Error('Server requires an Admin key. Add it in Settings → Server Connection (the same key as JARVIS_API_KEY on the server).');
       }
       if (isAbortError(e)) {
         throw new Error(
@@ -1001,8 +1001,8 @@ export interface FreeLLMConfigResponse {
 /**
  * Sets the server-wide FreeLLM key and URL on the backend.
  *
- * Admin-only on the server (`POST /project/ai/keys`): it succeeds only when
- * the API key saved under Settings → Server Connection is also configured on
+ * Owner-only on the server (`POST /project/ai/keys`): it succeeds only when
+ * the Admin key saved under Settings → Server Connection is also configured on
  * the backend (buildHeaders already sends it). Otherwise the server answers
  * 401/503 and the server's message is returned. The app never fetches the key
  * from the Router.
@@ -1045,9 +1045,6 @@ export async function getFreeLLMStatus(): Promise<FreeLLMConfigResponse> {
     };
   }
 }
-
-
-
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IDE Agent Stream — full agentic AI with tool calling (Cursor-like)
