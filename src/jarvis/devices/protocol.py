@@ -57,6 +57,29 @@ REQUIRED_CAPABILITIES: frozenset[str] = frozenset({"ping"})
 #: `error_type` and a human-readable `error`.
 UNSUPPORTED_CAPABILITY = "unsupported_capability"
 INVALID_REQUEST = "invalid_request"
+INVALID_CWD = "invalid_cwd"
+
+
+def cwd_error(cwd: object) -> dict | None:
+    """The typed error for a `cwd` the Backend must not put on the wire, or
+    None when it may be sent (including `None` itself: no cwd asked for).
+
+    Lexical only — whether the directory exists is the laptop's call, since
+    the Backend cannot see the laptop's filesystem.
+    """
+    if cwd is None:
+        return None
+    if (
+        not isinstance(cwd, str)
+        or not cwd.strip()
+        or any(ord(ch) < 32 or ch == "\x7f" for ch in cwd)
+    ):
+        return {
+            "success": False,
+            "error_type": INVALID_CWD,
+            "error": f"cwd must be a non-empty path without control characters, got {cwd!r}",
+        }
+    return None
 
 
 @dataclass(frozen=True)
@@ -191,6 +214,8 @@ __all__ = [
     "DEVICE_TOKEN_MISMATCH",
     "UNSUPPORTED_CAPABILITY",
     "INVALID_REQUEST",
+    "INVALID_CWD",
+    "cwd_error",
     "RegistrationAccepted",
     "RegistrationDenied",
     "RegistrationOutcome",

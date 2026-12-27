@@ -13,6 +13,7 @@ Seams (pre-agreed in the ticket):
 import asyncio
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -24,10 +25,27 @@ from jarvis.config import get_settings
 # Shared fixtures (temp data dir, API-key state, test client). Imported rather
 # than redefined so every WS suite exercises the same gates.
 from tests.test_pairing_security import client, fresh_data_dir, no_api_key  # noqa: F401
+from tests.test_phase1_reliability import load_agent_module  # noqa: F401
 
 AGENT_FILE = Path(__file__).resolve().parents[1] / "agent-installer" / "jarvis_agent.py"
 
 _OMIT = object()
+
+
+@pytest.fixture()
+def live_client(fresh_data_dir, no_api_key):
+    """A context-managed client. Its WebSocket sessions and HTTP requests
+    share one event loop, so a phone request can travel through the
+    registry to a fake agent on an open socket and back — which the plain
+    per-request client cannot do."""
+    from jarvis.main import app
+    with TestClient(app) as client:
+        yield client
+
+
+def _next_frame(pool: ThreadPoolExecutor, ws, timeout: float = 15) -> str:
+    """One frame from the server, or a failure instead of a hang."""
+    return pool.submit(ws.receive_text).result(timeout=timeout)
 
 
 def _register(**overrides) -> dict:
@@ -278,3 +296,213 @@ class TestRegistryCapabilityGate:
         result = await reg.send_agent_request("CAP0001", {"path": "x"})
         assert result["error_type"] == "invalid_request"
         assert ws.sent == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# `cwd` on execute / execute_stream
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _dispatch_and_answer(reg, ws, device_id: str, awaitable) -> dict:
+    """Run a dispatch to the fake agent until its frame is on the wire, answer
+    it the way the agent would, and let the dispatch finish. Returns the
+    frame the agent received."""
+    before = len(ws.sent)
+    pending = asyncio.ensure_future(awaitable)
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if len(ws.sent) > before:
+            break
+    else:
+        pending.cancel()
+        raise AssertionError("nothing was put on the wire")
+
+    frame = ws.sent[-1]
+    reply = {"type": "result", "request_id": frame["request_id"], "success": True, "exit_code": 0}
+    if frame["type"] == "execute_stream":
+        reply["type"] = "stream_end"
+        reg.handle_stream_message(device_id, reply)
+    else:
+        reg.handle_agent_response(device_id, reply)
+    await asyncio.wait_for(pending, timeout=5)
+    return frame
+
+
+class TestCwdOnTheWire:
+    async def test_execute_carries_cwd_only_when_given(self):
+        reg, ws = await _registered(capabilities=("ping", "execute"))
+        with_cwd = await _dispatch_and_answer(
+            reg, ws, "CAP0001",
+            reg.send_command_to_agent("CAP0001", "echo hi", timeout=5, cwd="C:/work"),
+        )
+        without = await _dispatch_and_answer(
+            reg, ws, "CAP0001",
+            reg.send_command_to_agent("CAP0001", "echo hi", timeout=5),
+        )
+        assert with_cwd["type"] == "execute"
+        assert with_cwd["cwd"] == "C:/work"
+        # Absent cwd keeps today's wire shape.
+        assert "cwd" not in without
+
+    async def test_execute_stream_carries_cwd_only_when_given(self):
+        reg, ws = await _registered(capabilities=("ping", "execute_stream"))
+        with_cwd = await _dispatch_and_answer(
+            reg, ws, "CAP0001",
+            reg.stream_command_from_agent("CAP0001", "echo hi", cwd="C:/work").__aiter__().__anext__(),
+        )
+        without = await _dispatch_and_answer(
+            reg, ws, "CAP0001",
+            reg.stream_command_from_agent("CAP0001", "echo hi").__aiter__().__anext__(),
+        )
+        assert with_cwd["type"] == "execute_stream"
+        assert with_cwd["cwd"] == "C:/work"
+        assert "cwd" not in without
+
+    @pytest.mark.parametrize("cwd", ["", "   ", 42, "C:/work\n", "C:/wo\x00rk"])
+    async def test_malformed_cwd_is_refused_before_sending(self, cwd):
+        reg, ws = await _registered(capabilities=("ping", "execute", "execute_stream"))
+        result = await reg.send_command_to_agent("CAP0001", "echo hi", timeout=5, cwd=cwd)
+        assert result["success"] is False
+        assert result["error_type"] == "invalid_cwd"
+        assert ws.sent == []
+
+    def test_execute_endpoint_forwards_cwd_to_the_laptop(self, live_client):
+        """The human terminal path: the phone's cwd reaches the agent's
+        execute frame, and the reply comes back unchanged."""
+        client = live_client
+        with client.websocket_connect("/api/v1/ws/agents/CC33EE") as ws:
+            ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
+            assert json.loads(ws.receive_text())["type"] == "registered"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(
+                    client.post,
+                    "/api/v1/ws/agents/CC33EE/execute",
+                    json={"command": "echo hi", "cwd": "C:/work", "timeout": 5},
+                )
+                frame = json.loads(_next_frame(pool, ws))
+                assert frame["type"] == "execute"
+                assert frame["cwd"] == "C:/work"
+                ws.send_text(json.dumps({
+                    "type": "result", "request_id": frame["request_id"],
+                    "success": True, "stdout": "hi\n", "stderr": "", "exit_code": 0,
+                }))
+                resp = pending.result(timeout=15)
+
+        assert resp.json()["stdout"] == "hi\n"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Laptop Agent: `cwd`
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Every message type a protocol-3 Laptop Agent handles. Mirrors the agent's
+# own dispatch table; test_real_agent_handshake... keeps it in step.
+ALL_CAPABILITIES = sorted([
+    "ping", "execute", "execute_stream", "directory_list", "project_info",
+    "file_read", "file_write", "file_search", "telemetry_request",
+])
+
+
+def _bare_agent(mod):
+    """An agent with no socket: `_send` is captured instead of written."""
+    agent = mod.JarvisAgent.__new__(mod.JarvisAgent)
+    agent.hmac_secret = None
+    agent.ws = None
+    agent.session_token = "test-session"
+    agent._send_lock = asyncio.Lock()
+    sent: list[dict] = []
+
+    async def capture(payload):
+        sent.append(payload)
+
+    agent._send = capture
+    return agent, sent
+
+
+def _print_file(filename: str, mod) -> str:
+    """A command that prints `filename` from the current directory."""
+    return f"type {filename}" if mod.platform.system() == "Windows" else f"cat {filename}"
+
+
+class TestAgentHonoursCwd:
+    def test_execute_runs_in_the_given_directory(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, _ = _bare_agent(mod)
+        work = tmp_path / "somewhere" / "nested"
+        work.mkdir(parents=True)
+        (work / "marker.txt").write_text("made-it")
+
+        result = asyncio.run(agent.execute(_print_file("marker.txt", mod), timeout=20, cwd=str(work)))
+
+        assert result["success"] is True, result
+        assert "made-it" in result["stdout"]
+
+    def test_execute_without_cwd_keeps_the_agent_directory(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, _ = _bare_agent(mod)
+        (tmp_path / "marker.txt").write_text("home-base")
+        monkeypatch.chdir(tmp_path)
+
+        result = asyncio.run(agent.execute(_print_file("marker.txt", mod), timeout=20))
+
+        assert result["success"] is True, result
+        assert "home-base" in result["stdout"]
+
+    @pytest.mark.parametrize("cwd_is", ["missing", "a_file"])
+    def test_execute_with_invalid_cwd_is_a_typed_error(self, tmp_path, monkeypatch, cwd_is):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, _ = _bare_agent(mod)
+        (tmp_path / "plain.txt").write_text("not a directory")
+        cwd = str(tmp_path / "no-such-dir") if cwd_is == "missing" else str(tmp_path / "plain.txt")
+
+        result = asyncio.run(agent.execute("echo hi", timeout=20, cwd=cwd))
+
+        assert result["success"] is False
+        assert result["error_type"] == "invalid_cwd"
+        assert result["exit_code"] == -1
+        assert result["stdout"] == ""
+
+    def test_execute_stream_runs_in_the_given_directory(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, sent = _bare_agent(mod)
+        work = tmp_path / "stream-here"
+        work.mkdir()
+        (work / "marker.txt").write_text("made-it")
+
+        asyncio.run(agent.execute_stream(
+            _print_file("marker.txt", mod), timeout=20, request_id="r9", cwd=str(work),
+        ))
+
+        assert [m["data"] for m in sent if m["type"] == "stream_chunk"] == ["made-it"]
+        assert sent[-1]["type"] == "stream_end" and sent[-1]["success"] is True
+
+    def test_execute_stream_with_invalid_cwd_is_one_typed_error(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, sent = _bare_agent(mod)
+
+        asyncio.run(agent.execute_stream(
+            "echo hi", timeout=20, request_id="r10", cwd=str(tmp_path / "no-such-dir"),
+        ))
+
+        assert [m["type"] for m in sent] == ["stream_end"]
+        assert sent[0]["error_type"] == "invalid_cwd"
+        assert sent[0]["success"] is False
+
+    async def test_every_execute_message_carries_its_cwd_to_the_runner(self, tmp_path, monkeypatch):
+        """handle_message must hand the cwd to both runners; a cwd that is
+        wrong on purpose makes a dropped cwd show up as an unexpected success."""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, sent = _bare_agent(mod)
+        bad_cwd = str(tmp_path / "no-such-dir")
+
+        for msg_type in ("execute", "execute_stream"):
+            await agent.handle_message(json.dumps({
+                "type": msg_type, "command": "echo hi", "cwd": bad_cwd,
+                "request_id": "r11", "session_token": "test-session",
+            }))
+
+        assert [(m["type"], m.get("error_type")) for m in sent] == [
+            ("result", "invalid_cwd"),
+            ("stream_end", "invalid_cwd"),
+        ]

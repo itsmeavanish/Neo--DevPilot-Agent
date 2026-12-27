@@ -137,7 +137,7 @@ class TestApiMessagesPassthrough:
 # Laptop agent: execute engine (imported as a standalone module)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _load_agent_module(tmp_path, monkeypatch):
+def load_agent_module(tmp_path, monkeypatch):
     """Import agent-installer/jarvis_agent.py with HOME redirected so it
     never touches the real ~/.jarvis."""
     import importlib.util
@@ -165,7 +165,7 @@ class TestAgentExecuteEngine:
         return agent, sent
 
     def test_execute_stream_emits_chunks_and_end(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = self._bare_agent(mod)
         asyncio.run(agent.execute_stream(
             "echo line1 && echo line2", timeout=20, request_id="r1"))
@@ -176,7 +176,7 @@ class TestAgentExecuteEngine:
         assert ends and ends[0]["success"] is True and ends[0]["exit_code"] == 0
 
     def test_execute_stream_timeout_kills_and_reports(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = self._bare_agent(mod)
         if mod.platform.system() != "Windows":
             pytest.skip("windows-specific sleep command")
@@ -187,7 +187,7 @@ class TestAgentExecuteEngine:
         assert "killed" in ends[0]["error"].lower()
 
     def test_execute_timeout_kills_process(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = self._bare_agent(mod)
         if mod.platform.system() != "Windows":
             pytest.skip("windows-specific ping command")
@@ -196,7 +196,7 @@ class TestAgentExecuteEngine:
         assert "killed" in result["error"].lower()
 
     def test_decode_output_cascades_codepages(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         assert mod._decode_output("héllo".encode("utf-8")) == "héllo"
         assert mod._decode_output(b"\xe9t\xe9") == "été"  # cp1252
         assert mod._decode_output(b"") == ""

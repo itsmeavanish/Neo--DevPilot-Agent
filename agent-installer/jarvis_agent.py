@@ -156,6 +156,51 @@ def _kill_process_tree(proc):
         pass
 
 
+def _failure(error_type: str, error: str, **extra) -> dict:
+    """A typed failure: `error_type` is for the server to branch on, `error`
+    is for a human. Shape matches a command result that produced no output."""
+    return {
+        "success": False,
+        "error_type": error_type,
+        "error": error,
+        "stdout": "",
+        "stderr": "",
+        "exit_code": -1,
+        **extra,
+    }
+
+
+class _InvalidCwd(ValueError):
+    """The server named a working directory that is not one on this laptop."""
+
+
+def _working_dir(cwd) -> "str | None":
+    """The directory a command must run in, or None for the agent's own.
+
+    Only this laptop can see its own filesystem, so this is where a `cwd`
+    is checked: it has to name an existing directory. Raises _InvalidCwd
+    otherwise. `~` is expanded here, not on the server.
+    """
+    if cwd is None:
+        return None
+    if not isinstance(cwd, str) or not cwd.strip():
+        raise _InvalidCwd("must be a non-empty path")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in cwd):
+        raise _InvalidCwd("contains control characters")
+    path = Path(cwd).expanduser()
+    if not path.is_dir():
+        raise _InvalidCwd(f"not an existing directory: {cwd}")
+    return str(path)
+
+
+def _spawn_error_type(error: Exception, cwd) -> str:
+    """A process that could not even start in the requested directory is a
+    bad directory from the server's point of view."""
+    if cwd is not None and isinstance(error, OSError):
+        return "invalid_cwd"
+    return "spawn_failed"
+
+
 class JarvisAgent:
     def __init__(self):
         base_url = SERVER_URL.replace("https://", "wss://").replace("http://", "ws://")
@@ -260,13 +305,20 @@ class JarvisAgent:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         await self._send(status)
+
     async def execute(self, cmd, timeout=120, cwd=None):
+        """Run a shell command, optionally inside `cwd` (a directory on this
+        laptop). Failures are typed: `error_type` says which kind."""
         self.log(f"Running: {cmd[:60]}...")
         # Defense in depth: the server canonicalizes agent commands, but
         # this agent never trusts the channel blindly. Embedded control
         # characters are refused outright.
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
-            return {"success": False, "error": "Rejected: control characters in command", "stdout": "", "stderr": "", "exit_code": -1}
+            return _failure("rejected_command", "Rejected: control characters in command")
+        try:
+            workdir = _working_dir(cwd)
+        except _InvalidCwd as e:
+            return _failure("invalid_cwd", f"Invalid cwd: {e}")
         proc = None
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -274,7 +326,7 @@ class JarvisAgent:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
-                cwd=cwd,
+                cwd=workdir,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
             return {
@@ -286,19 +338,24 @@ class JarvisAgent:
         except asyncio.TimeoutError:
             if proc is not None:
                 _kill_process_tree(proc)
-            return {"success": False, "error": f"Timeout after {timeout}s (process killed)", "stdout": "", "stderr": "", "exit_code": -1}
+            return _failure("timeout", f"Timeout after {timeout}s (process killed)")
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 _kill_process_tree(proc)
-            return {"success": False, "error": str(e), "stdout": "", "stderr": "", "exit_code": -1}
+            return _failure(_spawn_error_type(e, cwd), str(e))
 
-    async def execute_stream(self, cmd, timeout=300, request_id=None):
+    async def execute_stream(self, cmd, timeout=300, request_id=None, cwd=None):
         """Streaming variant of execute: emit stream_chunk per stdout line and
         a final stream_end. Used by the Claude Code relay for live output."""
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": "Rejected: control characters",
-                              "exit_code": -1, "stderr": ""})
+                              **_failure("rejected_command", "Rejected: control characters")})
+            return
+        try:
+            workdir = _working_dir(cwd)
+        except _InvalidCwd as e:
+            await self._send({"type": "stream_end", "request_id": request_id,
+                              **_failure("invalid_cwd", f"Invalid cwd: {e}")})
             return
         proc = None
         try:
@@ -307,6 +364,7 @@ class JarvisAgent:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
+                cwd=workdir,
             )
             stderr_task = asyncio.create_task(proc.stderr.read())
             # Deadline caps EVERY readline, so a silent process (output
@@ -340,13 +398,12 @@ class JarvisAgent:
             if proc is not None:
                 _kill_process_tree(proc)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": f"Timeout after {timeout}s (process killed)",
-                              "exit_code": -1, "stderr": ""})
+                              **_failure("timeout", f"Timeout after {timeout}s (process killed)")})
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 _kill_process_tree(proc)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": str(e), "exit_code": -1, "stderr": ""})
+                              **_failure(_spawn_error_type(e, cwd), str(e))})
 
     async def _reply_directory_list(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
@@ -810,6 +867,7 @@ class JarvisAgent:
                     data.get("command", ""),
                     data.get("timeout", 300),
                     request_id=request_id,
+                    cwd=data.get("cwd"),
                 )
 
             elif msg_type == "status_request":

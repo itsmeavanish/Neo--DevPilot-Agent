@@ -277,6 +277,7 @@ async def execute_on_agent(device_id: str, request: dict):
 
     command = request.get("command")
     timeout = request.get("timeout", 60)
+    cwd = request.get("cwd")
 
     if not command or not isinstance(command, str):
         return {
@@ -297,13 +298,14 @@ async def execute_on_agent(device_id: str, request: dict):
     result = await registry.send_command_to_agent(
         device_id.strip().upper(),
         command,
-        timeout
+        timeout,
+        cwd=cwd,
     )
 
     audit_log(
         "direct_execute",
         pairing_code=device_id,
-        detail={"command": command, "timeout": timeout},
+        detail={"command": command, "timeout": timeout, "cwd": cwd},
         success=bool(result.get("success")),
     )
     return result

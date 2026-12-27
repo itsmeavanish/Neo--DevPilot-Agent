@@ -338,11 +338,22 @@ class AgentRegistry:
         self,
         device_id: str,
         command: str,
-        timeout: int = 60
+        timeout: int = 60,
+        cwd: Optional[str] = None,
     ) -> dict:
-        """Send a shell command to an agent and wait for response."""
+        """Send a shell command to an agent and wait for response.
+
+        `cwd` is sent only when given, so an agent that never asked for one
+        sees exactly the frame it always did.
+        """
         logger.info(f"AUDIT LOG | Target: {device_id} | Command: {command}")
+        bad_cwd = protocol.cwd_error(cwd)
+        if bad_cwd:
+            return {**bad_cwd, "stdout": "", "stderr": "", "exit_code": -1}
+
         payload = {"type": "execute", "command": command, "timeout": timeout}
+        if cwd is not None:
+            payload["cwd"] = cwd
         response = await self.send_agent_request(device_id, payload, wait_timeout=timeout + 10)
 
         if not isinstance(response, dict):
@@ -399,12 +410,24 @@ class AgentRegistry:
                 "exit_code": message.get("exit_code", -1),
             })
 
-    async def stream_command_from_agent(self, device_id: str, command: str, timeout: int = 300):
+    async def stream_command_from_agent(
+        self,
+        device_id: str,
+        command: str,
+        timeout: int = 300,
+        cwd: Optional[str] = None,
+    ):
         """
         Send a streaming execute command and yield stdout lines as they arrive.
 
         Yields dicts: {"type": "chunk", "data": "line..."} or {"type": "end", ...}
         """
+        bad_cwd = protocol.cwd_error(cwd)
+        if bad_cwd:
+            yield {"type": "end", "success": False, "error_type": bad_cwd["error_type"],
+                   "error": bad_cwd["error"], "exit_code": -1, "stderr": ""}
+            return
+
         did = normalize_agent_device_id(device_id)
         agent = self.get_agent(did)
         if not agent:
@@ -435,6 +458,8 @@ class AgentRegistry:
                 "request_id": req_id,
                 "session_token": agent.session_token,
             }
+            if cwd is not None:
+                message["cwd"] = cwd
             await agent.websocket.send_text(json.dumps(message))
 
             while True:

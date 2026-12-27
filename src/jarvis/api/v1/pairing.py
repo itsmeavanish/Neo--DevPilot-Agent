@@ -56,6 +56,7 @@ class ExecuteCommandRequest(BaseModel):
     device_id: str
     command: str
     timeout: int = 60
+    cwd: Optional[str] = None
 
 
 @dataclass
@@ -279,7 +280,8 @@ async def execute_on_device(
     result = await registry.send_command_to_agent(
         device_id,
         request.command,
-        request.timeout
+        request.timeout,
+        cwd=request.cwd,
     )
 
     return result
@@ -372,7 +374,8 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
                 registry = get_agent_registry()
                 result = await registry.send_command_to_agent(
                     device_id,
-                    command
+                    command,
+                    cwd=data.get("cwd"),
                 )
 
                 await websocket.send_json({
