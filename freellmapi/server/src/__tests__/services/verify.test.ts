@@ -183,6 +183,7 @@ describe('Model verification schedule', () => {
   });
 
   it('a zero interval is a misconfiguration, not a hot loop of probes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { verify, probesAfter, models } = await scheduledRuns({ MODEL_VERIFY_INTERVAL_HOURS: '0' });
     try {
       const firstRun = await probesAfter(firstRunWindow);
@@ -193,5 +194,64 @@ describe('Model verification schedule', () => {
     } finally {
       verify.stopModelVerifier();
     }
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/MODEL_VERIFY_INTERVAL_HOURS=0 .*default \(24h\)/));
+  });
+
+  it('an interval below one hour is raised to one hour and said so at startup', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // 0.001h is 3.6 seconds: a probe of every provider, for as long as the process lives.
+    const { verify, probesAfter, models } = await scheduledRuns({ MODEL_VERIFY_INTERVAL_HOURS: '0.001' });
+    try {
+      const firstRun = await probesAfter(firstRunWindow);
+      expect(firstRun).toBe(models);
+
+      expect(await probesAfter(59 * 60_000)).toBe(firstRun); // the floor is an hour
+      expect(await probesAfter(2 * 60_000)).toBe(firstRun * 2);
+    } finally {
+      verify.stopModelVerifier();
+    }
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/MODEL_VERIFY_INTERVAL_HOURS=0\.001 .*1h minimum/));
+  });
+
+  it('a warning is said once, not on every read of the setting', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { verify, probesAfter } = await scheduledRuns({ MODEL_VERIFY_INTERVAL_HOURS: '0.001' });
+    try {
+      await probesAfter(firstRunWindow + 2 * HOUR); // two runs, several reads
+    } finally {
+      verify.stopModelVerifier();
+    }
+    expect(warn.mock.calls.filter(call => String(call[0]).includes('MODEL_VERIFY_INTERVAL_HOURS'))).toHaveLength(1);
+  });
+
+  it('the probe can be switched off', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { verify, probesAfter } = await scheduledRuns({ MODEL_VERIFY_ENABLED: 'false' });
+    try {
+      expect(await probesAfter(48 * HOUR)).toBe(0);
+    } finally {
+      verify.stopModelVerifier();
+    }
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/verification is off/));
+  });
+
+  it('a TTL below one hour does not un-verify everything between runs; zero means the default', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const router = await startRouter([GROQ_UP]);
+    process.env.MODEL_VERIFY_TTL_HOURS = '0';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+    const { verifyModels, startModelVerifier, stopModelVerifier } = await import('../../services/verify.js');
+    startModelVerifier(); // the settings are read — and corrected — at startup
+    stopModelVerifier();
+
+    const [outcome] = await verifyModels({ ...PROBE, limit: 1 });
+    const verified = async () => (await catalog(router)).openai.find(m => m.id === outcome.modelId).verified;
+    expect(await verified()).toBe(true);
+
+    vi.setSystemTime(new Date(T0.getTime() + 47 * HOUR)); // still inside the default 48h window
+    expect(await verified()).toBe(true);
+
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/MODEL_VERIFY_TTL_HOURS=0 .*default \(48h\)/));
   });
 });

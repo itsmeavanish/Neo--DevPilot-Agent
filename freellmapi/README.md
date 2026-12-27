@@ -67,8 +67,9 @@ The problem is that stacking them by hand is painful: fourteen different SDKs, f
 - **OpenAI-compatible** — `POST /v1/chat/completions` and `GET /v1/models` work with the official OpenAI SDKs and any OpenAI-compatible client (LangChain, LlamaIndex, Continue, Hermes, etc.). Just change `base_url`.
 - **Streaming and non-streaming** — Server-Sent Events for `stream: true`, JSON response otherwise. Every provider adapter implements both.
 - **Tool calling** — OpenAI-style `tools` / `tool_choice` requests are passed through, and assistant `tool_calls` + `tool` role follow-up messages round-trip across providers.
-- **Automatic fallover** — Decided by the upstream *status code*, never by reading the message. A 429, 408, 5xx, timeout or connection failure makes the router skip that model+key, put the key on a cooldown, and retry on the next model in your fallback chain (up to 20 attempts). Per-model dead ends (401/402/403/404/413) rotate too. Any other 400 fails fast with `upstream_status` in the error body — except a tools rejection, which moves on to a model that supports tools (and ends in `400 tools_unsupported` if none does).
+- **Automatic failover** — Decided by the upstream *status code*, never by reading the message. A 429, 408, 5xx, timeout, connection failure or unreadable 2xx body makes the router skip that model+key, put the key on a cooldown, and retry on the next model in your fallback chain (up to 20 attempts). Per-model dead ends (401/402/403/404/413) rotate too. Any other 400 fails fast with `upstream_status` in the error body — with two exceptions that are about the *model*, not the request: a tools rejection (ends in `400 tools_unsupported` if no model takes tools) and a context-window / output-cap rejection (ends in `413 request_too_large` if no model fits). A 400 that is about the tools but reads as neither is returned as `tools_check_unknown` and logged.
 - **No silent truncation** — A failure after the first streamed token ends the stream with one terminal `stream_error` frame and *no* `[DONE]`; an upstream that streams zero chunks counts as a failure, not an empty answer.
+- **Honest exhaustion** — When the chain runs out of models, the status and `type` say what the last failure was (`upstream_auth_error`, `model_not_found`, `upstream_timeout`, `empty_stream`, `rate_limit_error`, …) and `upstream_status` is always present.
 - **Verified models** — `enabled` is your decision; `verified` is an observation. The router probes models on a schedule and `GET /v1/models` / `GET /api/models` report `verified` + `verified_at` per model. See [Model verification](#model-verification).
 - **Per-key rate tracking** — RPM, RPD, TPM, and TPD counters per `(platform, model, key)` so the router always picks a key that's under its caps.
 - **Sticky sessions** — Multi-turn conversations keep talking to the same model for 30 minutes to avoid the hallucination spike that comes from mid-conversation model switches.
@@ -323,9 +324,18 @@ Every probe spends quota, so the schedule is bounded:
 
 | Variable                      | Default | Meaning                                                            |
 | ----------------------------- | ------- | ------------------------------------------------------------------ |
-| `MODEL_VERIFY_INTERVAL_HOURS` | `24`    | A model is due for a probe this long after its previous probe.     |
-| `MODEL_VERIFY_TTL_HOURS`      | `48`    | How long a passing probe keeps a model verified.                   |
+| `MODEL_VERIFY_ENABLED`        | `true`  | `false` switches the schedule off (the manual probe script still works). |
+| `MODEL_VERIFY_INTERVAL_HOURS` | `24`    | A model is due for a probe this long after its previous probe. Floor: 1h. |
+| `MODEL_VERIFY_TTL_HOURS`      | `48`    | How long a passing probe keeps a model verified. Floor: 1h.         |
 | `MODEL_VERIFY_BATCH`          | `12`    | Most models probed per run (`0` = every due model).                |
+
+A value below a floor, or one that is not a positive number, is replaced at
+startup (by the floor, or by the default) and reported with a
+`[Verify] MODEL_VERIFY_…` warning, so a typo cannot turn into a probe every
+few seconds or into a TTL that un-verifies everything.
+
+**Standing load:** at most `MODEL_VERIFY_BATCH` probe requests a day on a
+long-lived instance (12 with the defaults). Each probe is a few tokens.
 
 A run starts 15s after boot (it makes no requests if nothing is due) and the
 next one is scheduled one interval after it finishes. Due models are probed never-probed first, then least recently

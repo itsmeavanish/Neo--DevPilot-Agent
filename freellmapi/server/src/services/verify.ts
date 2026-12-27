@@ -11,9 +11,12 @@
  *   - a model is due `MODEL_VERIFY_INTERVAL_HOURS` after its last probe;
  *   - a run probes at most `MODEL_VERIFY_BATCH` due models (0 = all of them),
  *     never-probed first, then least recently probed, in routing order;
- *   - runs start shortly after boot and then on the interval.
- * On an ephemeral deployment (fresh DB at every wake-up) that bounds the cost
- * of a wake-up to one batch of the top routing candidates.
+ *   - runs start shortly after boot and then one interval after the previous
+ *     run finished.
+ * With the defaults that is at most 12 probe requests a day on a long-lived
+ * instance. On an ephemeral deployment (fresh DB at every wake-up) it bounds
+ * the cost of a wake-up to one batch of the top routing candidates.
+ * `MODEL_VERIFY_ENABLED=false` switches the schedule off entirely.
  */
 import { getDb } from '../db/index.js';
 import { routeRequest } from './router.js';
@@ -24,6 +27,11 @@ const DEFAULT_INTERVAL_HOURS = 24;
 const DEFAULT_TTL_HOURS = 48;
 const DEFAULT_BATCH = 12;
 const DEFAULT_GAP_MS = 1500;
+// Floors for the two hour settings. An interval of a fraction of an hour has
+// the Router probing every provider every few seconds for as long as it
+// lives; a TTL that small un-verifies every model between two runs.
+const MIN_INTERVAL_HOURS = 1;
+const MIN_TTL_HOURS = 1;
 // The server must be answering requests before probes compete for its event
 // loop and for the providers' per-minute limits.
 const FIRST_RUN_DELAY_MS = 15_000;
@@ -58,11 +66,37 @@ function envNumber(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+const warned = new Set<string>();
+function warnOnce(message: string): void {
+  if (warned.has(message)) return;
+  warned.add(message);
+  console.warn(`[Verify] ${message}`);
+}
+
+/**
+ * An hours setting. Unset, it is the default. Set to something that is not a
+ * positive number, it is the default too — and said so, since that is a
+ * misconfiguration. Set below `floorHours`, it is raised to the floor, for
+ * the same reason. Each correction is warned about once, so it is visible at
+ * startup without flooding the log on every read.
+ */
+function hoursSetting(name: string, fallbackHours: number, floorHours: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallbackHours;
+  const hours = Number(raw);
+  if (!Number.isFinite(hours) || hours <= 0) {
+    warnOnce(`${name}=${raw} is not a positive number of hours; using the default (${fallbackHours}h).`);
+    return fallbackHours;
+  }
+  if (hours < floorHours) {
+    warnOnce(`${name}=${raw} is below the ${floorHours}h minimum; using ${floorHours}h.`);
+    return floorHours;
+  }
+  return hours;
+}
+
 function probeIntervalMs(): number {
-  // Zero would mean "always due" — a run that never stops asking. It is a
-  // misconfiguration, so it gets the default rather than a clamp.
-  const hours = envNumber('MODEL_VERIFY_INTERVAL_HOURS', DEFAULT_INTERVAL_HOURS);
-  return (hours > 0 ? hours : DEFAULT_INTERVAL_HOURS) * HOUR_MS;
+  return hoursSetting('MODEL_VERIFY_INTERVAL_HOURS', DEFAULT_INTERVAL_HOURS, MIN_INTERVAL_HOURS) * HOUR_MS;
 }
 
 function batchSize(): number {
@@ -71,7 +105,13 @@ function batchSize(): number {
 
 /** A model counts as verified only while its last passing probe is this recent (ms). */
 function verifiedTtlMs(): number {
-  return envNumber('MODEL_VERIFY_TTL_HOURS', DEFAULT_TTL_HOURS) * HOUR_MS;
+  return hoursSetting('MODEL_VERIFY_TTL_HOURS', DEFAULT_TTL_HOURS, MIN_TTL_HOURS) * HOUR_MS;
+}
+
+/** False only when MODEL_VERIFY_ENABLED says off (0 / false / off / no). */
+function verifyEnabled(): boolean {
+  const raw = (process.env.MODEL_VERIFY_ENABLED ?? '').trim().toLowerCase();
+  return raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'no';
 }
 
 /** True when `verifiedAt` (ISO) is set and inside the recency window. */
@@ -199,14 +239,24 @@ function schedule(delayMs: number): void {
   timer.unref();
 }
 
-/** Probe models shortly after start, then one interval after each run. Idempotent. */
+/**
+ * Probe models shortly after start, then one interval after each run.
+ * Idempotent. Reads every schedule setting here, so any correction of one is
+ * reported once, at startup. Does nothing while MODEL_VERIFY_ENABLED is off
+ * (the manual probe script still works).
+ */
 export function startModelVerifier(): void {
   if (running) return;
+  if (!verifyEnabled()) {
+    console.log('[Verify] model verification is off (MODEL_VERIFY_ENABLED); the manual probe script still works');
+    return;
+  }
   running = true;
   schedule(FIRST_RUN_DELAY_MS);
   console.log(
     `[Verify] model verification: first run in ${FIRST_RUN_DELAY_MS / 1000}s, then one interval `
-    + `(${probeIntervalMs() / HOUR_MS}h) after each run, ${batchSize() || 'all due'} models per run`,
+    + `(${probeIntervalMs() / HOUR_MS}h) after each run, ${batchSize() || 'all due'} models per run, `
+    + `a pass counts for ${verifiedTtlMs() / HOUR_MS}h`,
   );
 }
 
