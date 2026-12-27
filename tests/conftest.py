@@ -23,6 +23,47 @@ def event_loop():
     loop.close()
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Auth-mode fixtures (shared by the security suites)
+#
+# Settings are pydantic BaseSettings: drive them via env vars + cache_clear().
+# Monkeypatching class attrs on the settings object does nothing.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def fresh_data_dir(tmp_path, monkeypatch):
+    """Point the data dir at a temp dir via env so credential files never
+    leak into ./data."""
+    from jarvis.config import get_settings
+
+    monkeypatch.setenv("JARVIS_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    yield tmp_path
+    get_settings.cache_clear()
+
+
+@pytest.fixture()
+def no_api_key(monkeypatch, fresh_data_dir):
+    """Server has no API key configured (open-dev mode)."""
+    from jarvis.config import get_settings
+
+    monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture()
+def with_api_key(monkeypatch, fresh_data_dir):
+    """Server requires the API key `test-secret-key-123`."""
+    from jarvis.config import get_settings
+
+    monkeypatch.setenv("JARVIS_API_KEY", "test-secret-key-123")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture
 def temp_workflow_file(tmp_path: Path) -> Path:
     """Create a temporary workflow file for testing."""

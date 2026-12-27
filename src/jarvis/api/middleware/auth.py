@@ -79,6 +79,32 @@ async def verify_api_key(api_key: str = Security(api_key_header)) -> str:
     return api_key
 
 
+async def verify_admin_api_key(api_key: str = Security(api_key_header)) -> str:
+    """
+    Dependency for owner-only mutations (e.g. changing the server-wide LLM key).
+
+    Unlike `verify_api_key` this never degrades to open access: when no API key
+    is configured there is no way to tell the owner from anyone else, so the
+    route fails closed (503) instead of running open in dev mode.
+
+    Usage:
+        @router.post("/owner-only", dependencies=[Depends(verify_admin_api_key)])
+        async def owner_only_route(): ...
+    """
+    settings = get_settings()
+
+    if not settings.api_key:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Admin access is not configured: set JARVIS_API_KEY on the server "
+                "and send it as the X-API-Key header to change this setting."
+            ),
+        )
+
+    return await verify_api_key(api_key)
+
+
 class APIKeyMiddleware(BaseHTTPMiddleware):
     """
     Middleware to validate API key on all requests.
@@ -194,6 +220,7 @@ def websocket_rejection_reason(websocket) -> str | None:
 __all__ = [
     "APIKeyMiddleware",
     "verify_api_key",
+    "verify_admin_api_key",
     "api_key_header",
     "websocket_rejection_reason",
 ]

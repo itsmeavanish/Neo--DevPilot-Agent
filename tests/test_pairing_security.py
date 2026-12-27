@@ -10,33 +10,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from jarvis.config import get_settings
 
-
-@pytest.fixture()
-def fresh_data_dir(tmp_path, monkeypatch):
-    """Point the data dir at a temp dir via env (pydantic-settings reads env,
-    not monkeypatched class attrs) so credential files never leak into ./data."""
-    monkeypatch.setenv("JARVIS_DATA_DIR", str(tmp_path))
-    get_settings.cache_clear()
-    yield tmp_path
-    get_settings.cache_clear()
-
-
-@pytest.fixture()
-def no_api_key(monkeypatch, fresh_data_dir):
-    monkeypatch.delenv("JARVIS_API_KEY", raising=False)
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
-
-
-@pytest.fixture()
-def with_api_key(monkeypatch, fresh_data_dir):
-    monkeypatch.setenv("JARVIS_API_KEY", "test-secret-key-123")
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
+# `fresh_data_dir`, `no_api_key` and `with_api_key` live in conftest.py.
 
 
 @pytest.fixture()

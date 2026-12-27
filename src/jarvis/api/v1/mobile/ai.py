@@ -1,6 +1,6 @@
 import json
 import os
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from .models import (
     AIProvidersResponse, SetProviderRequest, AIAskRequest, AIAskStreamRequest,
@@ -9,6 +9,7 @@ from .models import (
     AIProviderStatus
 )
 from .utils import detect_language, generate_diff
+from jarvis.api.middleware.auth import verify_admin_api_key
 from jarvis.runtime_llm import get_runtime_llm
 
 router = APIRouter()
@@ -42,7 +43,7 @@ async def set_ai_provider(request: SetProviderRequest):
         return {"success": False, "provider": request.provider, "message": "Only FreeLLM provider is supported"}
     return {"success": True, "provider": "freellm", "message": "AI provider set to freellm"}
 
-@router.post("/project/ai/keys")
+@router.post("/project/ai/keys", dependencies=[Depends(verify_admin_api_key)])
 async def save_ai_keys(body: AIKeysRequest):
     from jarvis.runtime_llm import get_runtime_llm, _save
     from jarvis.config import get_settings
