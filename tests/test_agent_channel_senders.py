@@ -162,7 +162,7 @@ class TestClaudeCodeRelay:
 
     async def test_a_missing_cli_is_explained(self, monkeypatch):
         from jarvis.api.v1.mobile.external_agents import claude_code_stream
-        laptop = await _pair_laptop(
+        await _pair_laptop(
             monkeypatch, _by_argv({tuple(CLAUDE_VERSION): _refusal("spawn_failed", "Executable not found on PATH: claude")}),
         )
         events = await _events(await claude_code_stream(_request()))

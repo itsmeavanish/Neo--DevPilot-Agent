@@ -247,7 +247,7 @@ class TestTheLaptopDecides:
         assert laptop.commands == []
 
     async def test_gh_missing_on_the_laptop_is_explained(self, pair_laptop):
-        laptop = await pair_laptop(probe_reply={
+        await pair_laptop(probe_reply={
             "success": False, "error_type": "spawn_failed", "exit_code": -1,
             "error": "Executable not found on PATH: gh",
         })
