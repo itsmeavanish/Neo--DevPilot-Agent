@@ -266,6 +266,21 @@ async def _pause(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+async def _feed_stdin(proc, data: bytes) -> None:
+    """Hand a program the text the server sent for its stdin, then close it.
+    A program that never reads its stdin is not an error."""
+    try:
+        proc.stdin.write(data)
+        await proc.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+
 async def _timeout_report(proc, timeout) -> str:
     """The timeout error, worded only by what is actually known about the
     process: "killed" appears solely when its exit has been confirmed."""
@@ -566,6 +581,9 @@ class JarvisAgent:
         try:
             proc = await self._spawn(spec)
             stderr_task = asyncio.create_task(proc.stderr.read())
+            feeder = None
+            if spec.stdin_bytes is not None:
+                feeder = asyncio.create_task(_feed_stdin(proc, spec.stdin_bytes))
             # Deadline caps EVERY readline, so a silent process (output
             # redirected to a file) can't stream unbounded — the timeout
             # fires even when no lines ever arrive.
@@ -582,6 +600,8 @@ class JarvisAgent:
                     break
                 await emit(_decode_output(line).rstrip("\r\n"))
             await proc.wait()
+            if feeder is not None:
+                await feeder
             return {
                 "success": proc.returncode == 0,
                 "stderr": _decode_output(await stderr_task),
@@ -1259,6 +1279,14 @@ _METACHARS_COMMON = set("&|;<>()\n\r\x00")
 _METACHARS_WINDOWS = _METACHARS_COMMON | set("%!^")
 _METACHARS_POSIX = _METACHARS_COMMON | set("$`")
 METACHARS = _METACHARS_WINDOWS if _ON_WINDOWS else _METACHARS_POSIX
+_METACHAR_NAMES = {
+    "&": "command chaining (&)", "|": "pipes (|)", ";": "command separators (;)",
+    "<": "input redirection (<)", ">": "output redirection (>)",
+    "(": "subshell syntax ( )", ")": "subshell syntax ( )",
+    "%": "variable expansion (%)", "!": "delayed expansion (!)", "^": "escape character (^)",
+    "$": "variable/command substitution ($)", "`": "command substitution (`)",
+    "\n": "a newline", "\r": "a carriage return", "\x00": "a NUL",
+}
 
 
 # ── The policy file ─────────────────────────────────────────────────────────
@@ -1618,15 +1646,14 @@ def _check_agent_argv(argv, current: frozenset) -> list:
         if not isinstance(item, str) or not item.strip():
             raise _Refused(ERR_INVALID_REQUEST, "every argv element must be a non-empty string")
         total += len(item)
-        if "\x00" in item:
-            raise _Refused(ERR_REJECTED_COMMAND, "Rejected: a NUL in argv")
     if total > MAX_COMMAND_CHARS:
         raise _Refused(ERR_INVALID_REQUEST, f"the command is longer than {MAX_COMMAND_CHARS} characters")
     for item in argv:
         hit = sorted(set(item) & METACHARS)
         if hit:
             raise _Refused(ERR_REJECTED_COMMAND, (
-                f"Rejected: shell syntax is not allowed in agent-channel commands: {' '.join(hit)}"
+                f"Rejected: shell syntax is not allowed in agent-channel commands: "
+                f"{', '.join(_METACHAR_NAMES.get(ch, f'control character (U+{ord(ch):04X})') for ch in hit)}"
             ))
     base = _base_command(argv[0])
     if base in AGENT_DENIED_INTERPRETERS:

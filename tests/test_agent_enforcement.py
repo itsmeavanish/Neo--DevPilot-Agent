@@ -10,6 +10,9 @@ TestAgentExecuteEngine), plus the CLI flags the laptop user actually has.
 
 import asyncio
 import json
+import subprocess
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -303,3 +306,458 @@ class TestPathEscapes:
         resolved, failure = laptop.mod.resolve_in_approved_root("~/notes.txt")
         assert failure is None, failure
         assert resolved.replace("\\", "/").lower() == f"{home}/notes.txt".replace("\\", "/").lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The agent channel: argv only, allow-listed, inside an approved root
+# ─────────────────────────────────────────────────────────────────────────────
+
+# An allow-listed program on every laptop (python / python3), running little
+# scripts from the approved root.
+PY = Path(sys.executable).name
+PRINT_ARGS = "import sys\nprint(sys.argv[1:])\n"
+ECHO_STDIN = "import sys\nsys.stdout.write(sys.stdin.read())\n"
+
+
+def _script(work: Path, name: str, source: str) -> str:
+    (work / name).write_text(source, encoding="utf-8")
+    return name
+
+
+def _agent_frame(argv, cwd=None, **extra) -> dict:
+    frame = {"origin": "agent", "argv": list(argv)}
+    if cwd is not None:
+        frame["cwd"] = str(cwd)
+    frame.update(extra)
+    return frame
+
+
+@pytest.fixture()
+def approved_work(laptop) -> Path:
+    """An approved root with the helper scripts in it."""
+    work = laptop.tmp_path / "work"
+    work.mkdir()
+    assert laptop.cli("--allow", str(work)) == 0
+    _script(work, "print_args.py", PRINT_ARGS)
+    _script(work, "echo_stdin.py", ECHO_STDIN)
+    return work
+
+
+class TestAgentChannel:
+    async def test_argv_runs_without_a_shell(self, laptop, approved_work):
+        result = await laptop.ask("execute", **_agent_frame(
+            [PY, "print_args.py", "hello world", "*"], cwd=approved_work,
+        ))
+        assert result["type"] == "result"
+        assert result["success"] is True, result
+        # A shell would have split "hello world" and expanded "*".
+        assert result["stdout"].strip() == "['hello world', '*']"
+        assert result["exit_code"] == 0
+
+    async def test_a_shell_string_is_not_accepted_on_this_channel(self, laptop, approved_work):
+        for fields in ({"command": "echo hi"}, {"command": "echo hi", "argv": ["echo", "hi"]}):
+            result = await laptop.ask("execute", origin="agent", cwd=str(approved_work), **fields)
+            assert result["error_type"] == "invalid_request", fields
+            assert result["exit_code"] == -1
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param(["git", "status", "&", "whoami"], id="chaining"),
+            pytest.param(["git", "commit", "-m", "fix (the thing)"], id="parentheses"),
+            pytest.param(["echo", "a|b"], id="pipe"),
+            pytest.param(["echo", "a>b"], id="redirect"),
+            pytest.param(["echo", "a<b"], id="input-redirect"),
+            pytest.param(["echo", "a;b"], id="separator"),
+            pytest.param(["echo", "a\nb"], id="newline"),
+            pytest.param(["echo", "a\x00b"], id="nul"),
+            pytest.param(["echo", "%PATH%"], id="windows-expansion"),
+            pytest.param(["echo", "!v!"], id="windows-delayed-expansion"),
+            pytest.param(["echo", "a^b"], id="windows-escape"),
+        ],
+    )
+    async def test_shell_syntax_is_refused_in_any_argument(self, laptop, approved_work, argv):
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["success"] is False
+        assert result["error_type"] == "rejected_command", argv
+        assert "shell syntax" in result["error"]
+
+    @pytest.mark.parametrize(
+        "program",
+        [
+            "powershell", "pwsh", "powershell_ise", "cmd", "cmd.exe", "bash", "sh", "zsh", "wsl",
+            "wmic", "schtasks",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\cmd.EXE",
+        ],
+    )
+    async def test_interpreter_shells_are_refused_however_they_are_spelled(
+        self, laptop, approved_work, program
+    ):
+        result = await laptop.ask("execute", **_agent_frame([program, "-c", "echo hi"], cwd=approved_work))
+        assert result["error_type"] == "rejected_command", program
+        assert "interpreter shell" in result["error"]
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param(["notarealcommand", "--flag"], id="unknown"),
+            pytest.param(["format", "D:"], id="format"),
+            pytest.param(["regedit", "/s", "x.reg"], id="regedit"),
+            pytest.param(["certutil", "-urlcache", "-f", "http://x", "y"], id="certutil"),
+            pytest.param(["bitsadmin", "/transfer", "x"], id="bitsadmin"),
+            pytest.param(["mshta", "http://x"], id="mshta"),
+        ],
+    )
+    async def test_a_program_outside_the_allow_list_is_refused(self, laptop, approved_work, argv):
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["error_type"] == "rejected_command", argv
+        assert "allow-list" in result["error"]
+
+    @pytest.mark.parametrize(
+        "argv",
+        [[], "echo hi", {"0": "echo"}, ["echo", 3], ["echo", ""], ["echo", None], ["echo"] * 200],
+        ids=["empty", "string", "object", "int-element", "blank-element", "none-element", "too-many"],
+    )
+    async def test_argv_must_be_a_non_empty_array_of_non_empty_strings(self, laptop, approved_work, argv):
+        result = await laptop.ask("execute", origin="agent", argv=argv, cwd=str(approved_work))
+        assert result["error_type"] == "invalid_request", argv
+
+    async def test_free_text_reaches_the_program_through_stdin(self, laptop, approved_work):
+        """How a prompt or a message gets to a CLI: as data, never as shell."""
+        text = 'fix foo() && bar() | (baz) %PATH% `x` $y\nsecond line'
+        result = await laptop.ask("execute", **_agent_frame([PY, "echo_stdin.py"], cwd=approved_work, stdin=text))
+        assert result["success"] is True, result
+        # (The child's own text-mode stdout may have translated the newline.)
+        assert result["stdout"].replace("\r\n", "\n") == text
+
+    async def test_stdin_that_is_not_text_is_refused(self, laptop, approved_work):
+        result = await laptop.ask("execute", **_agent_frame([PY, "echo_stdin.py"], cwd=approved_work, stdin="a\x00b"))
+        assert result["error_type"] == "invalid_request"
+
+    async def test_a_program_missing_on_this_laptop_is_a_typed_spawn_failure(
+        self, laptop, approved_work, monkeypatch
+    ):
+        monkeypatch.setattr(laptop.mod.shutil, "which", lambda name: None)
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"], cwd=approved_work))
+        assert result["error_type"] == "spawn_failed"
+        assert "not found on PATH" in result["error"] and PY in result["error"]
+
+    async def test_the_channel_grants_do_not_bleed_into_each_other(self, laptop, approved_work):
+        """The manual-terminal grant is for the manual terminal: it neither
+        opens argv with shell syntax nor is needed for a clean argv."""
+        laptop.cli("--grant", "manual_terminal")
+        refused = await laptop.ask("execute", **_agent_frame(["echo", "a&b"], cwd=approved_work))
+        assert refused["error_type"] == "rejected_command"
+        laptop.cli("--revoke", "manual_terminal")
+        ok = await laptop.ask("execute", **_agent_frame([PY, "print_args.py", "x"], cwd=approved_work))
+        assert ok["success"] is True, ok
+
+    async def test_execute_stream_runs_argv_and_ends_with_one_typed_frame(self, laptop, approved_work):
+        _script(approved_work, "lines.py", "for i in range(3):\n    print('line', i)\n")
+        frames = await laptop.ask_all("execute_stream", **_agent_frame([PY, "lines.py"], cwd=approved_work))
+        assert [f["type"] for f in frames] == ["stream_chunk"] * 3 + ["stream_end"]
+        assert [f["data"] for f in frames[:3]] == ["line 0", "line 1", "line 2"]
+        assert frames[-1]["success"] is True and frames[-1]["exit_code"] == 0
+
+        frames = await laptop.ask_all("execute_stream", **_agent_frame(["cmd", "/c", "echo x"], cwd=approved_work))
+        assert [f["type"] for f in frames] == ["stream_end"]
+        assert frames[0]["error_type"] == "rejected_command"
+
+    async def test_execute_stream_feeds_stdin(self, laptop, approved_work):
+        frames = await laptop.ask_all(
+            "execute_stream", **_agent_frame([PY, "echo_stdin.py"], cwd=approved_work, stdin="typed (not parsed)"),
+        )
+        assert [f["type"] for f in frames] == ["stream_chunk", "stream_end"]
+        assert frames[0]["data"] == "typed (not parsed)"
+
+
+class TestCommandCwd:
+    async def test_an_agent_channel_command_needs_a_cwd_inside_an_approved_root(self, laptop, approved_work):
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"]))
+        assert result["error_type"] == "workspace_not_approved"
+        assert "--allow" in result["error"]
+        assert "cwd" in result["error"]
+
+    @pytest.mark.parametrize(
+        "cwd",
+        [
+            pytest.param("elsewhere", id="relative"),
+            pytest.param("..", id="dotdot"),
+            pytest.param("../outside-dir", id="dotdot-into"),
+        ],
+    )
+    async def test_a_relative_cwd_is_refused(self, laptop, approved_work, cwd):
+        (laptop.tmp_path / "outside-dir").mkdir()
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"], cwd=cwd))
+        assert result["error_type"] == "invalid_cwd", cwd
+
+    async def test_an_absolute_cwd_outside_every_root_is_refused(self, laptop, approved_work):
+        outside = laptop.tmp_path / "elsewhere"
+        outside.mkdir()
+        escape = approved_work / ".." / "elsewhere"
+        for cwd in (str(outside), str(escape)):
+            result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"], cwd=cwd))
+            assert result["error_type"] == "workspace_not_approved", cwd
+            assert f'--allow "{outside}"' in result["error"]
+
+    async def test_a_cwd_inside_the_root_that_is_not_a_directory_is_invalid_cwd(self, laptop, approved_work):
+        result = await laptop.ask("execute", **_agent_frame(
+            [PY, "print_args.py"], cwd=approved_work / "print_args.py",
+        ))
+        assert result["error_type"] == "invalid_cwd"
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"], cwd=approved_work / "no-such"))
+        assert result["error_type"] == "invalid_cwd"
+
+    async def test_a_cwd_is_contained_on_the_manual_terminal_too(self, laptop, approved_work):
+        laptop.cli("--grant", "manual_terminal")
+        outside = laptop.tmp_path / "outside"
+        outside.mkdir()
+        result = await laptop.ask("execute", origin="human", command="echo hi", cwd=str(outside))
+        assert result["error_type"] == "workspace_not_approved"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The manual terminal (human channel): shell semantics behind a grant
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestManualTerminal:
+    async def test_without_the_grant_nothing_runs(self, laptop):
+        result = await laptop.ask("execute", origin="human", command="echo hi")
+        assert result["success"] is False
+        assert result["error_type"] == "grant_required"
+        assert f'python "{AGENT_FILE}" --grant manual_terminal' in result["error"]
+        assert result["stdout"] == "" and result["exit_code"] == -1
+
+    async def test_with_the_grant_shell_semantics_are_kept(self, laptop):
+        assert laptop.cli("--grant", "manual_terminal") == 0
+        chained = await laptop.ask("execute", origin="human", command="echo one && echo two")
+        assert chained["success"] is True, chained
+        assert "one" in chained["stdout"] and "two" in chained["stdout"]
+        # The app's own probes still work.
+        assert (await laptop.ask("execute", origin="human", command="echo %USERPROFILE% || echo $HOME"))["success"]
+
+    async def test_revoking_the_grant_closes_the_terminal_again(self, laptop):
+        laptop.cli("--grant", "manual_terminal")
+        laptop.cli("--revoke", "manual_terminal")
+        result = await laptop.ask("execute", origin="human", command="echo hi")
+        assert result["error_type"] == "grant_required"
+
+    async def test_control_characters_are_refused(self, laptop):
+        laptop.cli("--grant", "manual_terminal")
+        result = await laptop.ask("execute", origin="human", command="echo a\necho b")
+        assert result["error_type"] == "rejected_command"
+
+    async def test_without_a_cwd_it_runs_where_the_agent_runs(self, laptop, monkeypatch):
+        laptop.cli("--grant", "manual_terminal")
+        base = laptop.tmp_path / "home-base"
+        base.mkdir()
+        (base / "marker.txt").write_text("here")
+        monkeypatch.chdir(base)
+        show = "type marker.txt" if sys.platform == "win32" else "cat marker.txt"
+        result = await laptop.ask("execute", origin="human", command=show)
+        assert "here" in result["stdout"], result
+
+
+class TestOriginsAreExplicit:
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"command": "echo hi"}, id="no-origin"),
+            pytest.param({"argv": ["echo", "hi"]}, id="argv-without-origin"),
+            pytest.param({"origin": "Agent", "command": "echo hi"}, id="origin-case"),
+            pytest.param({"origin": "root", "argv": ["echo", "hi"]}, id="unknown-origin"),
+            pytest.param({"origin": None, "command": "echo hi"}, id="null-origin"),
+            pytest.param({"origin": "human", "argv": ["echo", "hi"]}, id="argv-on-human"),
+            pytest.param({"origin": "agent", "command": "echo hi"}, id="string-on-agent"),
+            pytest.param({"origin": "agent", "argv": ["echo", "hi"], "command": "echo hi"}, id="both"),
+            pytest.param({"origin": "human"}, id="neither"),
+        ],
+    )
+    async def test_a_command_that_does_not_say_what_it_is_never_runs(self, laptop, fields):
+        laptop.cli("--grant", "manual_terminal")
+        result = await laptop.ask("execute", **fields)
+        assert result["success"] is False
+        assert result["error_type"] in ("invalid_request", "grant_required"), fields
+        assert result["exit_code"] == -1 and result["stdout"] == ""
+        frames = await laptop.ask_all("execute_stream", **fields)
+        assert [f["type"] for f in frames] == ["stream_end"]
+        assert frames[0]["error_type"] == result["error_type"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The local audit trail
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestAuditTrail:
+    async def test_every_command_is_logged_with_its_origin(self, laptop, approved_work):
+        laptop.cli("--grant", "manual_terminal")
+        await laptop.ask("execute", **_agent_frame([PY, "print_args.py", "x"], cwd=approved_work))
+        await laptop.ask("execute", origin="human", command="echo from the phone")
+        laptop.cli("--revoke", "manual_terminal")
+        await laptop.ask("execute", origin="human", command="echo refused now")
+        await laptop.ask("execute", origin="agent", argv=["bash", "-c", "ls"], cwd=str(approved_work))
+
+        events = [row for row in laptop.audit() if row["event"] == "command"]
+        assert [row["origin"] for row in events] == ["agent", "human"]
+        assert events[0]["argv"] == [PY, "print_args.py", "x"]
+        assert events[1]["command"] == "echo from the phone"
+
+        refused = [row for row in laptop.audit() if row["event"] == "command_refused"]
+        assert [row["origin"] for row in refused] == ["human", "agent"]
+        assert [row["error_type"] for row in refused] == ["grant_required", "rejected_command"]
+
+    def test_the_audit_is_json_lines_under_the_config_dir(self, laptop):
+        laptop.mod._audit("probe", origin="human", note="ok")
+        (row,) = laptop.audit()
+        assert row["event"] == "probe" and row["origin"] == "human"
+        assert laptop.mod.AUDIT_FILE.parent == laptop.tmp_path / ".jarvis"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The grant set: a message type is handled only while it is granted
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestGrantSet:
+    async def test_a_type_that_was_never_declared_is_refused(self, laptop):
+        reply = await laptop.ask("teleport")
+        assert (reply["type"], reply["error_type"]) == ("error", "unsupported_capability")
+        assert "teleport" in reply["error"]
+
+    async def test_a_revoked_type_is_refused_at_once_and_not_declared_again(self, laptop):
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        laptop.cli("--allow", str(work))
+        written = await laptop.ask("file_write", path=str(work / "a.txt"), content="x")
+        assert written["success"] is True, written
+
+        assert laptop.cli("--revoke", "file_write") == 0
+        revoked = await laptop.ask("file_write", path=str(work / "a.txt"), content="x")
+        assert revoked["error_type"] == "unsupported_capability"
+        # Nothing else moved.
+        assert (await laptop.ask("directory_list", path=str(work)))["success"]
+        # And the next registration no longer offers it to the server.
+        register = laptop.mod.build_register_message("H", "Windows", "AB12CD")
+        assert "file_write" not in register["capabilities"]
+        assert {"ping", "file_read", "directory_list"} <= set(register["capabilities"])
+
+        assert laptop.cli("--grant", "file_write") == 0
+        assert (await laptop.ask("file_write", path=str(work / "a.txt"), content="y"))["success"]
+
+    def test_ping_cannot_be_revoked_and_unknown_grants_are_refused(self, laptop):
+        assert laptop.cli("--revoke", "ping") == 1
+        assert laptop.cli("--grant", "teleport") == 1
+        assert laptop.cli("--revoke", "teleport") == 1
+
+    def test_the_policy_file_is_what_the_flags_say_it_is(self, laptop):
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        laptop.cli("--allow", str(work), "--grant", "manual_terminal")
+        stored = json.loads(laptop.mod.POLICY_FILE.read_text(encoding="utf-8"))
+        assert stored["version"] == 1
+        assert stored["roots"] == [str(work)]
+        assert "manual_terminal" in stored["grants"]
+        assert set(stored["grants"]) <= set(laptop.mod.CAPABILITIES) | set(laptop.mod.OPTIONAL_GRANTS)
+
+    def test_a_broken_policy_file_opens_nothing(self, laptop):
+        """Unreadable JSON is not a free pass: it is the default policy — no
+        roots, no optional grant — and it is said once."""
+        laptop.mod.POLICY_FILE.write_text("{not json", encoding="utf-8")
+        policy = laptop.mod.load_policy()
+        assert policy["roots"] == [] and "manual_terminal" not in policy["grants"]
+        assert set(laptop.mod.granted_types()) == set(laptop.mod.CAPABILITIES)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The laptop's copy of the command policy is the server's
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestCommandPolicyMirror:
+    def test_the_allow_list_the_interpreters_and_the_shell_syntax_are_the_servers_own(self, laptop):
+        from jarvis.security import command_policy
+
+        assert laptop.mod.AGENT_ALLOWED_COMMANDS == command_policy.AGENT_ALLOWED_COMMANDS
+        assert laptop.mod.AGENT_DENIED_INTERPRETERS == command_policy.AGENT_DENIED_INTERPRETERS
+        assert laptop.mod.AGENT_GRANT_GATED == command_policy.LAPTOP_GRANT_GATED
+        this_os = "windows" if sys.platform == "win32" else "posix"
+        assert laptop.mod.METACHARS == command_policy.shell_metacharacters(this_os)
+
+    @pytest.mark.parametrize("program", ["gh", "claude"])
+    async def test_an_external_agent_cli_runs_only_with_its_grant(self, laptop, approved_work, program):
+        refused = await laptop.ask("execute", **_agent_frame([program, "--version"], cwd=approved_work))
+        assert refused["error_type"] == "grant_required", refused
+        grant = {"gh": "github_cli", "claude": "claude_code"}[program]
+        assert f'python "{AGENT_FILE}" --grant {grant}' in refused["error"]
+
+        laptop.cli("--grant", grant)
+        allowed = await laptop.ask("execute", **_agent_frame([program, "--version"], cwd=approved_work))
+        # Past the policy; whether the CLI is installed on this laptop is
+        # the laptop's business (spawn_failed if it is not).
+        assert allowed.get("error_type") not in ("grant_required", "rejected_command"), allowed
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Timeouts are clamped on the laptop too
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestTimeoutClamp:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (30, 30), (2.7, 2), (None, 120), ("30", 120), (True, 120), (float("nan"), 120),
+            (0, 1), (-5, 1), (10 ** 9, 600), (float("inf"), 600),
+        ],
+        ids=["int", "float", "missing", "string", "bool", "nan", "zero", "negative", "huge", "inf"],
+    )
+    def test_every_timeout_becomes_an_integer_within_the_bounds(self, laptop, value, expected):
+        assert laptop.mod._clamp_timeout(value, 120) == expected
+
+    async def test_a_zero_timeout_still_gives_the_command_one_second(self, laptop, approved_work):
+        _script(approved_work, "sleep30.py", "import time\ntime.sleep(30)\n")
+        started = time.monotonic()
+        result = await laptop.ask("execute", **_agent_frame([PY, "sleep30.py"], cwd=approved_work, timeout=0))
+        assert result["error_type"] == "timeout"
+        assert "Timeout after 1s" in result["error"]
+        assert time.monotonic() - started < 20
+
+    async def test_a_timeout_that_is_not_a_number_does_not_break_the_command(self, laptop, approved_work):
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py", "x"], cwd=approved_work, timeout="soon"))
+        assert result["success"] is True, result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A link inside a root must not lead out of it
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestLinksCannotLeadOutOfARoot:
+    async def test_a_link_inside_the_root_that_points_outside_is_refused(self, laptop):
+        outside = laptop.tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("s")
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        assert laptop.cli("--allow", str(work)) == 0
+        link = work / "escape"
+        if sys.platform == "win32":
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True)
+        else:
+            made = subprocess.run(["ln", "-s", str(outside), str(link)], capture_output=True)
+        if made.returncode != 0:
+            pytest.skip("cannot create a link on this host")
+
+        read = await laptop.ask("file_read", path=str(link / "secret.txt"))
+        assert read["error_type"] == "workspace_not_approved", read
+        assert read["content"] == ""
+        write = await laptop.ask("file_write", path=str(link / "planted.txt"), content="x")
+        assert write["error_type"] == "workspace_not_approved", write
+        assert not (outside / "planted.txt").exists()
+        listing = await laptop.ask("directory_list", path=str(link))
+        assert listing["error_type"] == "workspace_not_approved"
+        cwd = await laptop.ask("execute", **_agent_frame([PY, "-V"], cwd=link))
+        assert cwd["error_type"] == "workspace_not_approved", cwd
