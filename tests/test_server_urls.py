@@ -7,7 +7,6 @@ keep those copies from drifting apart again (issue #17).
 """
 
 import ast
-import json
 import re
 from pathlib import Path
 
@@ -60,14 +59,6 @@ def _phone_app_default_backend_url() -> str:
     )
     assert match, "DEFAULT_BACKEND_URL not found in Frontend/lib/config.ts"
     return match.group(1)
-
-
-class TestAppManifestDefault:
-    """`Frontend/app.json` — `expo.extra.serverUrl`."""
-
-    def test_extra_server_url_is_the_canonical_backend(self):
-        manifest = json.loads(_source("Frontend", "app.json"))
-        assert manifest["expo"]["extra"]["serverUrl"] == CANONICAL_BACKEND_URL
 
 
 class TestLaptopAgentDefault:

@@ -38,7 +38,6 @@
       "expo-font"
     ],
     "extra": {
-      "serverUrl": "https://neo-api-oths.onrender.com",
       "router": {
         "origin": false
       },
