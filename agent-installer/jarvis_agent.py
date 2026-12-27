@@ -1015,6 +1015,7 @@ class JarvisAgent:
         print("="*50)
         print(f"Laptop: {self.name}")
         print(f"Server: {SERVER_URL}")
+        print(f"Agent: {AGENT_VERSION} (protocol {PROTOCOL_VERSION})")
         print("="*50)
         print("")
         print("  YOUR PAIRING CODE:")
@@ -1025,8 +1026,8 @@ class JarvisAgent:
         print("  to connect to THIS laptop only.")
         print("")
         print("="*50 + "\n")
-        print(f"  Agent: {AGENT_VERSION} (protocol {PROTOCOL_VERSION})")
-        print("="*50 + "\n")
+
+        # Reconnect-forever with exponential backoff + jitter. The server may
         # cold-start (60s+), the laptop may resume from sleep before Wi-Fi is
         # up, DNS may lag — giving up permanently was the old, broken behavior.
         failures = 0

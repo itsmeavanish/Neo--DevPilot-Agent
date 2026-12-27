@@ -130,6 +130,12 @@ class AgentRegistry:
         agent_version: str,
         capabilities: Iterable[str],
     ) -> RegisteredAgent:
+        """Register an agent that has already negotiated (see
+        `protocol.parse_registration`): its version and the message types it
+        declared are stored as given, and from here on the Backend sends it
+        nothing else. Async because superseding the previous connection closes
+        its socket.
+        """
         did = normalize_agent_device_id(device_id)
 
         # A new connection for the same device supersedes the old one: its
@@ -304,10 +310,10 @@ class AgentRegistry:
         """
         agent = self.get_agent(device_id)
         if not agent:
-            return _failure("agent_not_found", f"Agent {device_id} not found", _offline=True)
+            return _failure(protocol.AGENT_NOT_FOUND, f"Agent {device_id} not found", _offline=True)
 
         if agent.status != "online":
-            return _failure("agent_offline", f"Agent is {agent.status}", _offline=True)
+            return _failure(protocol.AGENT_OFFLINE, f"Agent is {agent.status}", _offline=True)
 
         # Capability gate: never put a message on the wire the agent did not
         # declare. Checked after the offline checks so an offline laptop is
@@ -345,10 +351,10 @@ class AgentRegistry:
                     try:
                         response = json.loads(response)
                     except json.JSONDecodeError:
-                        return _failure("invalid_response", f"Invalid JSON response: {response}")
+                        return _failure(protocol.INVALID_RESPONSE, f"Invalid JSON response: {response}")
 
                 if not isinstance(response, dict):
-                    return _failure("invalid_response", f"Invalid response type: {type(response)}")
+                    return _failure(protocol.INVALID_RESPONSE, f"Invalid response type: {type(response)}")
 
                 if "success" not in response:
                     response["success"] = response.get("type") != "error"
@@ -356,13 +362,13 @@ class AgentRegistry:
                 return response
             except asyncio.TimeoutError:
                 agent.pending_responses.pop(req_id, None)
-                return _failure("agent_timeout", f"Agent request timeout after {wait_timeout}s")
+                return _failure(protocol.AGENT_TIMEOUT, f"Agent request timeout after {wait_timeout}s")
 
         except Exception as e:
             logger.error("Error sending message to agent: %s", e)
             import traceback
             logger.error(traceback.format_exc())
-            return _failure("send_failed", str(e))
+            return _failure(protocol.SEND_FAILED, str(e))
 
     async def send_command_to_agent(
         self,
@@ -461,12 +467,12 @@ class AgentRegistry:
         did = normalize_agent_device_id(device_id)
         agent = self.get_agent(did)
         if not agent:
-            yield {"type": "end", "success": False, "error_type": "agent_not_found",
+            yield {"type": "end", "success": False, "error_type": protocol.AGENT_NOT_FOUND,
                    "error": "Agent not found", "exit_code": -1, "stderr": ""}
             return
 
         if agent.status != "online":
-            yield {"type": "end", "success": False, "error_type": "agent_offline",
+            yield {"type": "end", "success": False, "error_type": protocol.AGENT_OFFLINE,
                    "error": f"Agent is {agent.status}", "exit_code": -1, "stderr": ""}
             return
 
@@ -496,7 +502,7 @@ class AgentRegistry:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=timeout)
                 except asyncio.TimeoutError:
-                    yield {"type": "end", "success": False, "error_type": "agent_timeout",
+                    yield {"type": "end", "success": False, "error_type": protocol.AGENT_TIMEOUT,
                            "error": f"Stream timeout after {timeout}s", "exit_code": -1, "stderr": ""}
                     return
 

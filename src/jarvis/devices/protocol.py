@@ -71,8 +71,14 @@ STREAM_TYPES: frozenset[str] = frozenset({"stream_chunk", "stream_end"})
 
 #: `error_type` values — the machine-readable kind on a typed error. Every
 #: failure the registry returns is a value with `success: False`, an
-#: `error_type` and a human-readable `error`.
-UNSUPPORTED_CAPABILITY = "unsupported_capability"
+#: `error_type` and a human-readable `error`. (The Laptop Agent uses the same
+#: key on its own replies, e.g. `invalid_cwd`.)
+AGENT_NOT_FOUND = "agent_not_found"          # no such device is registered
+AGENT_OFFLINE = "agent_offline"              # registered, but marked offline
+AGENT_TIMEOUT = "agent_timeout"              # the laptop did not answer in time
+INVALID_RESPONSE = "invalid_response"        # the reply was not a JSON object
+SEND_FAILED = "send_failed"                  # the socket would not take the frame
+UNSUPPORTED_CAPABILITY = "unsupported_capability"  # message type not declared
 INVALID_REQUEST = "invalid_request"
 INVALID_CWD = "invalid_cwd"
 #: The connection a waiter was talking to is gone: superseded by a newer
@@ -230,6 +236,11 @@ __all__ = [
     "REQUIRED_CAPABILITIES",
     "RESPONSE_TYPES",
     "STREAM_TYPES",
+    "AGENT_NOT_FOUND",
+    "AGENT_OFFLINE",
+    "AGENT_TIMEOUT",
+    "INVALID_RESPONSE",
+    "SEND_FAILED",
     "UNSUPPORTED_PROTOCOL",
     "INVALID_REGISTRATION",
     "INVALID_CAPABILITIES",
