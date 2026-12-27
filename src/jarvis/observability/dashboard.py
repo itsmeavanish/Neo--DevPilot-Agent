@@ -8,7 +8,7 @@ import asyncio
 import os
 import platform
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from jarvis.core.logging import get_logger
@@ -52,7 +52,7 @@ class ComponentHealth:
     status: str = "unknown"
     message: str | None = None
     latency_ms: float | None = None
-    last_check: datetime = field(default_factory=datetime.utcnow)
+    last_check: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,7 +94,7 @@ class DashboardAggregator:
     def __init__(self):
         self.logger = get_logger("jarvis.observability.dashboard")
         self.registry = get_registry()
-        self._start_time = datetime.utcnow()
+        self._start_time = datetime.now(timezone.utc)
         self._component_checks: dict[str, ComponentHealth] = {}
 
     async def get_system_stats(self) -> SystemStats:
@@ -175,11 +175,11 @@ class DashboardAggregator:
         Returns:
             ComponentHealth result
         """
-        start = datetime.utcnow()
+        start = datetime.now(timezone.utc)
 
         try:
             healthy, message = await check_func()
-            latency = (datetime.utcnow() - start).total_seconds() * 1000
+            latency = (datetime.now(timezone.utc) - start).total_seconds() * 1000
 
             health = ComponentHealth(
                 name=name,
@@ -254,7 +254,7 @@ class DashboardAggregator:
             "platform": platform.system(),
             "python_version": platform.python_version(),
             "started_at": self._start_time.isoformat(),
-            "uptime_seconds": (datetime.utcnow() - self._start_time).total_seconds(),
+            "uptime_seconds": (datetime.now(timezone.utc) - self._start_time).total_seconds(),
         }
 
     async def get_dashboard_data(self) -> dict[str, Any]:
@@ -276,7 +276,7 @@ class DashboardAggregator:
             "activity": activity.to_dict(),
             "health": {name: h.to_dict() for name, h in health.items()},
             "metrics": self.registry.collect(),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
     def get_quick_stats(self) -> dict[str, Any]:

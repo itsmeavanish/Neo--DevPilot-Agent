@@ -4,7 +4,7 @@
  */
 
 import { Platform } from 'react-native';
-import configManager from './config';
+import configManager, { DEFAULT_BACKEND_URL } from './config';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config (legacy helpers; state lives in configManager)
@@ -39,7 +39,6 @@ async function buildHeaders(
 ): Promise<Record<string, string>> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
-    'ngrok-skip-browser-warning': 'true',
     ...extra,
   };
   if (configManager.apiKey) {
@@ -177,7 +176,7 @@ export async function checkPairingCode(code: string): Promise<LaptopStatus> {
 
   if (configManager.isBackendUrlUnsafe && Platform.OS !== 'web') {
     throw new Error(
-      'Backend URL is set to localhost — your phone cannot reach your PC. Open Settings → set Server URL to your ngrok HTTPS address (e.g. https://precommercial-nubbly-theda.ngrok-free.dev) with no trailing slash, then try pairing again.'
+      `Backend URL is set to localhost — your phone cannot reach it. Open Settings → Server URL and enter the hosted backend (${DEFAULT_BACKEND_URL}) or another address this phone can reach, then try pairing again.`
     );
   }
 
@@ -196,12 +195,12 @@ export async function checkPairingCode(code: string): Promise<LaptopStatus> {
     }
     throw new Error(
       response.error ||
-        'No agent registered for this code on the server you reached. Confirm the agent is running and the Server URL matches this machine (same ngrok URL).'
+        'No agent registered for this code on the server you reached. Confirm the JARVIS Agent is running on the laptop, and that Server URL is the same backend the agent was installed against.'
     );
   } catch (e) {
     if (e instanceof Error) {
       const m = e.message;
-      if (m.includes('localhost') || m.includes('ngrok')) throw e;
+      if (m.includes('localhost')) throw e;
       if (m.includes('API error 401') || m.includes('Missing API key') || m.includes('401')) {
         throw new Error('Server requires an API key. Add it in Settings → Server Connection (same key as JARVIS_API_KEY on the server).');
       }

@@ -6,7 +6,9 @@ and each failure mode carries a reason the LLM can act on.
 """
 
 import asyncio
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -176,7 +178,10 @@ class TestPairedSessionGating:
     def test_local_tool_allowed_without_pairing(self):
         from jarvis.tools.builtin.shell import RunCommandTool
         invoker = ToolInvoker(_registry(RunCommandTool()))
-        result = asyncio.run(invoker.invoke("run_command", {"command": "python --version"}))
+        # Plain Ubuntu ships `python3` but no `python`: address this
+        # interpreter by whatever name it has on PATH.
+        python = Path(sys.executable).name
+        result = asyncio.run(invoker.invoke("run_command", {"command": f"{python} --version"}))
         assert result.is_success  # local session: acts on this machine, correct
 
     def test_react_loop_hides_local_tools_in_paired_session(self):

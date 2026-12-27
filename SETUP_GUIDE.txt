@@ -2,118 +2,235 @@
              JARVIS - Complete Setup Guide
 ==============================================================
 
-JARVIS lets you control your laptop from your phone using AI.
+JARVIS (Neo DevPilot) lets you control your laptop from your phone
+using AI.
 
 ==============================================================
                       ARCHITECTURE
 ==============================================================
 
-  [Your Phone]  <--(Internet)-->  [JARVIS Server]  <--(WebSocket)-->  [Laptop Agent]
-      (APK)                         (ngrok)                            (Python)
+  [Your Phone]  <--(HTTPS)-->  [JARVIS Server]  <--(WebSocket)-->  [Laptop Agent]
+      (app)                     (Render)                            (Python)
 
-Server URL: https://precommercial-nubbly-theda.ngrok-free.dev
+Server URL: https://neo-api-oths.onrender.com
+
+The phone and the laptop never talk to each other directly. Each one
+connects to the server, and the server relays between them. Both the
+app and the laptop agent ship with the server URL above as their
+default, so in the normal case there is nothing to configure.
+
+History: earlier builds reached the server through an ngrok tunnel. It is retired.
 
 ==============================================================
-                    QUICK START
+                     QUICK START
 ==============================================================
 
-1. START THE SERVER (Your Main Laptop)
-   ---------------------------------
-   cd Jarvis
-   python run.py
+ON THE LAPTOP you want to control:
+   1. Get the "agent-installer" folder and double-click install.bat.
+   2. Find the laptop's device id: the 6 characters saved in
+      %USERPROFILE%\.jarvis\pairing_code. To see them, run:
+         notepad %USERPROFILE%\.jarvis\pairing_code
+      (The agent currently labels it "YOUR PAIRING CODE"; the label is
+      being renamed.)
+   3. That is all. The agent already runs in the background and
+      starts again at every logon.
 
-   Then in another terminal:
-   ngrok http 8000
+   Do NOT open the "JARVIS Agent" desktop shortcut while the agent is
+   running. The shortcut starts a second copy, and the two copies keep
+   disconnecting each other every few seconds.
 
-2. GIVE THE APK TO USERS
-   ----------------------
-   Build: cd Frontend && build-apk.bat
-   Or use: npx eas build -p android --profile production
-
-   Download APK from Expo dashboard and share with users.
-
-3. INSTALL AGENT (Other Laptops)
-   ------------------------------
-   Give users the "agent-installer" folder.
-   They run install.bat and start the agent.
-   Their laptop appears in the app automatically!
+ON YOUR ANDROID PHONE:
+   4. Install the JARVIS app (see "FOR APP USERS" for how to get it).
+   5. Enter the laptop's device id.
+   6. Chat to run commands on that laptop.
 
 ==============================================================
                FOR SERVER ADMIN (You)
 ==============================================================
 
-STARTING THE SERVER:
-   # Terminal 1: Run JARVIS
-   cd c:\Users\7CIN\Desktop\Jarvis
-   python run.py
+The server is a Docker web service on Render. render.yaml defines the
+service and Dockerfile.cloud builds it.
 
-   # Terminal 2: Start ngrok tunnel
-   ngrok http 8000
+Deploying is MANUAL. Merging to main never deploys anything:
 
-Keep both terminals running. Your ngrok URL is:
-   https://precommercial-nubbly-theda.ngrok-free.dev
+   gh workflow run deploy-render.yml -f confirm=deploy
+
+(Equivalent: GitHub > Actions > "Deploy to Render" > Run workflow, and
+type "deploy" for the confirm input.) The workflow runs the whole test
+suite first and only triggers the deploy when it is green. See
+DEPLOYMENT.md for the one-time setup of the RENDER_DEPLOY_HOOK_URL
+secret.
+
+Check the server is up:
+   curl https://neo-api-oths.onrender.com/health
+
+The free Render plan sleeps after about 15 minutes idle. The first
+request after that can take up to a minute: the app says the server is
+waking up, and the agent reconnects by itself. DEPLOYMENT.md and the
+comments in render.yaml describe the paid plan that removes this.
 
 ==============================================================
-               FOR APK USERS (Others)
-==============================================================
-
-1. Install the JARVIS APK on your Android phone
-2. Open the app
-3. It will automatically connect to the server
-4. Start chatting to control connected laptops!
-
-==============================================================
-           FOR LAPTOP AGENTS (Other Laptops)
+               FOR LAPTOP AGENTS (Other Laptops)
 ==============================================================
 
 To let someone control their laptop via JARVIS:
 
-1. Give them the "agent-installer" folder (zip it up)
-2. They extract and run "install.bat"
-3. They double-click "JARVIS Agent" on their desktop
-4. Their laptop will appear in the mobile app!
+   1. Give them the "agent-installer" folder (zip it up).
+   2. They extract it and double-click "install.bat".
+   3. They find their device id in %USERPROFILE%\.jarvis\pairing_code
+      (see "QUICK START" for how, and for the warning about the
+      desktop shortcut).
+   4. They enter that device id in the app on their phone.
 
 REQUIREMENTS:
    - Windows 10/11
-   - Python 3.8+ (https://python.org)
+   - Python 3.10 or newer (https://python.org), with "Add to PATH"
+     ticked. The installer refuses the Microsoft Store stub.
    - Internet connection
 
+WHAT install.bat DOES:
+   - Asks for a device name (press Enter to keep the computer name).
+   - Installs into %USERPROFILE%\.jarvis using its own virtual
+     environment. Nothing is installed globally.
+   - Copies the agent there and writes config.env (server URL + name).
+   - Creates the desktop shortcut "JARVIS Agent". Only use it when no
+     agent is running (see "QUICK START").
+   - Registers a logon task "JarvisAgent" that starts the agent
+     hidden. This needs no administrator rights.
+   - Starts the agent straight away.
+
+   To point the agent at a different server, pass the URL as the
+   first argument:
+       install.bat http://192.168.1.20:8000
+
+To run the agent by hand instead (it needs the "websockets" and
+"psutil" packages). Only do this when no other copy is running; see
+the warning in "QUICK START":
+   set JARVIS_SERVER=https://neo-api-oths.onrender.com
+   python agent-installer\jarvis_agent.py
+
 ==============================================================
-                   TESTING LOCALLY
+                 FOR APP USERS (Others)
 ==============================================================
 
-1. Start server: python run.py
-2. Start ngrok: ngrok http 8000
-3. Start agent: cd agent-installer && python jarvis_agent.py
-4. Use phone app or test via:
-   curl https://precommercial-nubbly-theda.ngrok-free.dev/health
+   1. Install the JARVIS APK on your Android phone.
+   2. Open the app. It connects to the hosted server by default.
+   3. Enter the laptop's device id. (The app's pairing screen still
+      asks for a "pairing code"; that is the same value.)
+   4. Start chatting to control that laptop.
+
+Running the app from source:
+   cd Frontend
+   npm install
+   npx expo start
+
+Building an APK (see "Build APK" in DEPLOYMENT.md):
+   cd Frontend
+   npm install -g eas-cli
+   eas login
+   eas build --platform android --profile preview --local
+
+==============================================================
+                 RUNNING YOUR OWN SERVER
+==============================================================
+
+   1. Start the server from a checkout of this repository:
+         pip install -e .
+         python run.py
+      It listens on http://localhost:8000 (add --dev for auto-reload).
+
+   2. Install each laptop's agent against YOUR server:
+         install.bat http://<your-host>:8000
+
+   3. In the app, set Server URL to the same address. Before pairing,
+      tap the gear icon on the pairing screen; afterwards it is under
+      Settings > Server Connection > JARVIS Server (pencil icon).
+
+      The address must be reachable from the phone, so "localhost"
+      does not work: use the server's LAN IP or a public https address.
+
+The default server URL lives in three places, one per platform:
+   agent-installer/jarvis_agent.py   (the Laptop Agent)
+   agent-installer/install.bat       (the installer)
+   Frontend/lib/config.ts            (the app)
+tests/test_server_urls.py fails if they ever disagree, so change all
+three together.
+
+==============================================================
+                       TESTING
+==============================================================
+
+Unit tests, which is what CI runs:
+   python -m pytest tests/ -q
+
+Live smoke test. It boots a real server on port 8907 and drives the
+agent handshake and a command round-trip over a real WebSocket:
+   python scripts/smoke_phase0.py
+
+By hand:
+   python run.py
+   curl http://localhost:8000/health
+   python agent-installer\jarvis_agent.py
+      (starts a second copy if the logon task already runs one; see
+      the warning in "QUICK START")
 
 ==============================================================
                    TROUBLESHOOTING
 ==============================================================
 
-Q: App can't connect?
-A: Make sure ngrok is running and URL is correct.
+Q: The app says the server is waking up, or cannot reach server?
+A: The hosted server sleeps when idle. Wait a minute and try again.
+   If you run your own server, check Server URL in the app.
 
-Q: Agent not showing in app?
-A: Check if agent window shows "Connected!"
+Q: The agent is not showing in the app?
+A: The agent runs hidden, so there is no window to check. In the app,
+   open Settings: under Device Management the laptop shows Online when
+   its agent is connected. After sleep or a server restart the agent
+   reconnects on its own, so give it a minute. If it still shows
+   Offline, the agent is not connected: restart the laptop (the logon
+   task starts the agent) and check the internet connection and the
+   Server URL. Do not start a second copy with the desktop shortcut.
 
-Q: Commands not working?
-A: Check server logs for errors.
+Q: The agent reports REGISTRATION DENIED?
+A: The server already has this device id pinned to an earlier
+   enrollment and this laptop no longer holds its device token. The
+   server admin can clear the old enrollment:
+       DELETE /api/v1/ws/agents/<DEVICE ID>/credentials
+   The agent then re-enrolls on its next attempt (within 5 minutes).
+
+Q: The app says the server requires an API key?
+A: The server runs with JARVIS_REQUIRE_API_KEY=true. Enter the same
+   key as JARVIS_API_KEY on the server:
+   - in the app: Settings > Server Connection > API Key
+   - on each laptop: set JARVIS_API_KEY, or put the key in the file
+     %USERPROFILE%\.jarvis\api_key
+
+Q: Commands are not working?
+A: Check the server logs for errors.
+
+UNINSTALLING THE AGENT:
+   schtasks /Delete /TN JarvisAgent /F
+   rmdir /s /q "%USERPROFILE%\.jarvis"
+   Delete the "JARVIS Agent" desktop shortcut.
 
 ==============================================================
                     FILE STRUCTURE
 ==============================================================
 
-Jarvis/
-├── run.py              # Main server entry point
-├── agent-installer/    # For distributing to laptop users
-│   ├── install.bat     # One-click installer
-│   ├── jarvis_agent.py # The agent script
-│   └── README.txt      # User instructions
-├── Frontend/           # Mobile app source
-│   ├── build-apk.bat   # Build APK script
-│   └── app.json        # App configuration
-└── src/jarvis/         # Server code
+Neo--DevPilot-Agent/
+├── run.py                 # Dev launcher (also run by the Dockerfiles)
+├── agent-installer/       # Hand this folder to laptop users
+│   ├── install.bat        # One-click installer
+│   ├── jarvis_agent.py    # The Laptop Agent (single file)
+│   └── README.txt         # Short instructions for laptop users
+├── Frontend/              # The Phone app (Expo / React Native)
+│   ├── app.json           # App configuration
+│   └── lib/config.ts      # DEFAULT_BACKEND_URL
+├── src/jarvis/            # Server code
+├── scripts/               # Manual tools (the live smoke test)
+├── tests/                 # Pytest suite, run by CI
+├── docs/archive/          # Historical planning documents
+├── DEPLOYMENT.md          # Hosting, deploys, APK builds
+└── render.yaml            # Render service definition
 
 ==============================================================
