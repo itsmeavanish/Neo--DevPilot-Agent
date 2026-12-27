@@ -17,21 +17,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CANONICAL_BACKEND_URL = "https://neo-api-oths.onrender.com"
 
 
+def _source(*parts: str) -> str:
+    """Read a tracked file from the repo, whatever directory pytest was started in."""
+    return REPO_ROOT.joinpath(*parts).read_text(encoding="utf-8")
+
+
 def _laptop_agent_default_server_url() -> str:
     """The fallback in `SERVER_URL = os.getenv("JARVIS_SERVER", <default>)`.
 
     Read from the source tree rather than by importing: importing the agent
     pip-installs its dependencies and writes a pairing code under ~/.jarvis.
     """
-    source = (REPO_ROOT / "agent-installer" / "jarvis_agent.py").read_text(encoding="utf-8")
-    for node in ast.parse(source).body:
-        targets = getattr(node, "targets", [])
-        if not any(isinstance(t, ast.Name) and t.id == "SERVER_URL" for t in targets):
+    expected_shape = "SERVER_URL must be os.getenv('JARVIS_SERVER', <default>)"
+    for node in ast.parse(_source("agent-installer", "jarvis_agent.py")).body:
+        if not isinstance(node, ast.Assign):
             continue
-        default = node.value.args[1]
-        assert isinstance(default, ast.Constant) and isinstance(default.value, str), (
-            "SERVER_URL must be os.getenv('JARVIS_SERVER', <default>)"
-        )
+        if not any(isinstance(t, ast.Name) and t.id == "SERVER_URL" for t in node.targets):
+            continue
+        call = node.value
+        assert isinstance(call, ast.Call) and len(call.args) == 2, expected_shape
+        default = call.args[1]
+        assert isinstance(default, ast.Constant) and isinstance(default.value, str), expected_shape
         return default.value
     raise AssertionError("SERVER_URL default not found in agent-installer/jarvis_agent.py")
 
@@ -42,16 +48,16 @@ def _installer_default_server_url() -> str:
     Only a literal URL matches, so the `%~1` argument-override branch next to
     it can never be mistaken for the default.
     """
-    text = (REPO_ROOT / "agent-installer" / "install.bat").read_text(encoding="utf-8")
-    match = re.search(r'set "SERVER_URL=(https://[^"]+)"', text)
+    match = re.search(r'set "SERVER_URL=(https://[^"]+)"', _source("agent-installer", "install.bat"))
     assert match, 'default `set "SERVER_URL=https://…"` not found in agent-installer/install.bat'
     return match.group(1)
 
 
 def _phone_app_default_backend_url() -> str:
     """The `export const DEFAULT_BACKEND_URL = '…'` the app falls back to."""
-    text = (REPO_ROOT / "Frontend" / "lib" / "config.ts").read_text(encoding="utf-8")
-    match = re.search(r"export const DEFAULT_BACKEND_URL = '([^']+)'", text)
+    match = re.search(
+        r"export const DEFAULT_BACKEND_URL = '([^']+)'", _source("Frontend", "lib", "config.ts")
+    )
     assert match, "DEFAULT_BACKEND_URL not found in Frontend/lib/config.ts"
     return match.group(1)
 
@@ -60,9 +66,7 @@ class TestAppManifestDefault:
     """`Frontend/app.json` — `expo.extra.serverUrl`."""
 
     def test_extra_server_url_is_the_canonical_backend(self):
-        manifest = json.loads(
-            (REPO_ROOT / "Frontend" / "app.json").read_text(encoding="utf-8")
-        )
+        manifest = json.loads(_source("Frontend", "app.json"))
         assert manifest["expo"]["extra"]["serverUrl"] == CANONICAL_BACKEND_URL
 
 

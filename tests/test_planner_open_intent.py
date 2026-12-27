@@ -35,7 +35,7 @@ class TestOpenFolder:
     @pytest.mark.parametrize(
         ("intent", "expected_path"),
         [
-            (r"Open Folder C:\Users\7CIN\Desktop\LangChainAgent", USER_PATH),
+            (USER_COMMAND, USER_PATH),
             (r"open folder C:\Users\7CIN\Desktop\LangChainAgent", USER_PATH),
             (r"Open C:\Users\7CIN\Desktop\LangChainAgent", USER_PATH),
             (r"code C:\Users\7CIN\Desktop\My Project", r"C:\Users\7CIN\Desktop\My Project"),
