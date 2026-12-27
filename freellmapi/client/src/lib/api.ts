@@ -32,7 +32,7 @@ export function isLockedError(error: unknown): boolean {
 }
 
 /** The Admin key this browser holds, or '' while locked. */
-function getAdminKey(): string {
+export function getAdminKey(): string {
   return localStorage.getItem(ADMIN_KEY_STORAGE) ?? '';
 }
 
