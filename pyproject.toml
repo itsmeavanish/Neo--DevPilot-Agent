@@ -3,8 +3,8 @@ name = "jarvis"
 version = "2.0.0"
 description = "JARVIS: Autonomous Developer Operating System"
 readme = "README.md"
-requires-python = ">=3.11"
-license = {text = "MIT"}
+requires-python = ">=3.12"
+license = "MIT"
 authors = [{name = "DevPilot Team"}]
 keywords = ["ai", "agent", "development", "automation"]
 
@@ -25,7 +25,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "pytest-asyncio>=0.23.0",
+    # 1.x removed the overridable `event_loop` fixture; the suite relies on
+    # per-test function-scoped loops (see [tool.pytest.ini_options]).
+    "pytest-asyncio>=1.0.0",
     "httpx>=0.27.0",
     "ruff>=0.3.0",
     "mypy>=1.9.0",
@@ -35,7 +37,11 @@ dev = [
 jarvis = "jarvis.main:run"
 
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+# Pinned so a build installs the same backend everywhere, the way the lock
+# files pin dependencies (pip installs these into an isolated build env).
+# setuptools >= 77 is also what understands the SPDX `license` string above;
+# it builds wheels itself, so `wheel` is not needed.
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
@@ -43,18 +49,26 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Explicit, per pytest-asyncio's recommendation: async fixtures get a
+# function-scoped loop (the old session-scoped `event_loop` override is gone).
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+filterwarnings = [
+    # Clocks must be timezone-aware: `datetime.utcnow()` is deprecated since
+    # 3.12. Any (new) use fails the suite instead of only printing a warning.
+    'error:datetime\.datetime\.utcnow\(\) is deprecated:DeprecationWarning',
+]

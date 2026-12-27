@@ -7,7 +7,7 @@
 | **Author** | Avanish Upadhyay |
 | **Role** | Software Engineering Intern, Prossima Technologies — sole engineer, end to end |
 | **Timeline** | March 25 → July 9, 2026 (~3.5 months: architecture → build → security hardening → production deploy) |
-| **Stack** | Python 3.11 · FastAPI · WebSockets/SSE · React Native (Expo, TypeScript) · Node.js/Express · Docker · Render CI/CD · SQLite · Redis + pgvector · pytest |
+| **Stack** | Python 3.12 · FastAPI · WebSockets/SSE · React Native (Expo, TypeScript) · Node.js/Express · Docker · Render CI/CD · SQLite · Redis + pgvector · pytest |
 | **Scale** | ~50,000 LOC across 4 deployables · ~170 API endpoints · 18 agent tools · 16 LLM providers / 151 models · 9 app screens |
 | **Personal contribution** | 38/42 commits · **+111,230 / −38,847 lines authored** · architecture, code, tests, security, docs, deployment |
 
@@ -123,7 +123,7 @@ A cross-platform (iOS/Android/Web) client with 9 screens: a **JARVIS chat tab** 
 
 ### 3.9 Deployment & CI/CD
 
-Backend ships as a hardened Docker image (python:3.11-slim, **non-root user**, `$PORT`-aware) to **Render** (primary, live at production), with Railway and Fly.io configs and **GitHub Actions auto-deploy on push to main** for both Render hooks and Fly. The router and app have their own build pipelines (Docker multi-stage; EAS APK).
+Backend ships as a hardened Docker image (python:3.12-slim, **non-root user**, `$PORT`-aware) to **Render** (primary, live at production), with Railway and Fly.io configs and **GitHub Actions auto-deploy on push to main** for both Render hooks and Fly. The router and app have their own build pipelines (Docker multi-stage; EAS APK).
 
 ### 3.10 Testing & Engineering Practice
 

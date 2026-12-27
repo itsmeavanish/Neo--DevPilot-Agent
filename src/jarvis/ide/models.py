@@ -5,7 +5,7 @@ Defines models for IDE adapters, diagnostics, and file operations.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -127,7 +127,7 @@ class FileChange:
     path: str
     old_path: str | None = None    # For renames
     content: str | None = None     # For content changes
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def __post_init__(self):
         if isinstance(self.type, str):

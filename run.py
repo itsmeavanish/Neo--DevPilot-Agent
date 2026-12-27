@@ -14,6 +14,20 @@ import os
 # Add src to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
+# The same floor pyproject.toml declares: `pip install` refuses anything older.
+MIN_PYTHON = (3, 12)
+
+
+def check_python_version(version_info=None):
+    """The Python floor is a requirement, not advice: the launcher refuses
+    to start on anything older."""
+    v = version_info or sys.version_info
+    if v >= MIN_PYTHON:
+        print(f"Python: {v[0]}.{v[1]}.{v[2]} ✓")
+        return True
+    print(f"Python: {v[0]}.{v[1]} (3.12+ required)")
+    return False
+
 
 def check_requirements():
     """Check if all requirements are installed."""
@@ -41,7 +55,9 @@ def check_requirements():
     
     if missing:
         print(f"Missing packages: {', '.join(missing)}")
-        print(f"\nInstall with: pip install -r src/requirements.txt")
+        print("\nInstall from the lock files, exactly as CI does:")
+        print("  pip install --require-hashes -r requirements-dev.lock")
+        print("  pip install --no-deps -e .")
         return False
     
     return True
@@ -70,11 +86,8 @@ def run_checks():
     print("=" * 50)
     
     # Check Python version
-    py_version = sys.version_info
-    if py_version >= (3, 11):
-        print(f"Python: {py_version.major}.{py_version.minor}.{py_version.micro} ✓")
-    else:
-        print(f"Python: {py_version.major}.{py_version.minor} (3.11+ recommended)")
+    if not check_python_version():
+        return False
     
     # Check packages
     if check_requirements():
@@ -103,9 +116,11 @@ def main():
     args = sys.argv[1:]
     
     if "--check" in args:
-        run_checks()
-        return
-    
+        sys.exit(0 if run_checks() else 1)
+
+    if not check_python_version():
+        sys.exit(1)
+
     if not check_requirements():
         sys.exit(1)
     
