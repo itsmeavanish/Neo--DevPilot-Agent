@@ -27,14 +27,21 @@ History: earlier builds reached the server through an ngrok tunnel. It is retire
 
 ON THE LAPTOP you want to control:
    1. Get the "agent-installer" folder and double-click install.bat.
-   2. Open the "JARVIS Agent" shortcut on the desktop. The window
-      shows a 6-character PAIRING CODE.
-   3. Leave that window alone; the agent keeps running in the
-      background and starts again at every logon.
+   2. Find the laptop's device id: the 6 characters saved in
+      %USERPROFILE%\.jarvis\pairing_code. To see them, run:
+         notepad %USERPROFILE%\.jarvis\pairing_code
+      (The agent currently labels it "YOUR PAIRING CODE"; the label is
+      being renamed.)
+   3. That is all. The agent already runs in the background and
+      starts again at every logon.
+
+   Do NOT open the "JARVIS Agent" desktop shortcut while the agent is
+   running. The shortcut starts a second copy, and the two copies keep
+   disconnecting each other every few seconds.
 
 ON YOUR ANDROID PHONE:
    4. Install the JARVIS app (see "FOR APP USERS" for how to get it).
-   5. Enter the pairing code from the laptop.
+   5. Enter the laptop's device id.
    6. Chat to run commands on that laptop.
 
 ==============================================================
@@ -70,9 +77,10 @@ To let someone control their laptop via JARVIS:
 
    1. Give them the "agent-installer" folder (zip it up).
    2. They extract it and double-click "install.bat".
-   3. They open "JARVIS Agent" on their desktop; it shows a
-      PAIRING CODE.
-   4. They enter that code in the app on their phone.
+   3. They find their device id in %USERPROFILE%\.jarvis\pairing_code
+      (see "QUICK START" for how, and for the warning about the
+      desktop shortcut).
+   4. They enter that device id in the app on their phone.
 
 REQUIREMENTS:
    - Windows 10/11
@@ -85,7 +93,8 @@ WHAT install.bat DOES:
    - Installs into %USERPROFILE%\.jarvis using its own virtual
      environment. Nothing is installed globally.
    - Copies the agent there and writes config.env (server URL + name).
-   - Creates the desktop shortcut "JARVIS Agent".
+   - Creates the desktop shortcut "JARVIS Agent". Only use it when no
+     agent is running (see "QUICK START").
    - Registers a logon task "JarvisAgent" that starts the agent
      hidden. This needs no administrator rights.
    - Starts the agent straight away.
@@ -95,7 +104,8 @@ WHAT install.bat DOES:
        install.bat http://192.168.1.20:8000
 
 To run the agent by hand instead (it needs the "websockets" and
-"psutil" packages):
+"psutil" packages). Only do this when no other copy is running; see
+the warning in "QUICK START":
    set JARVIS_SERVER=https://neo-api-oths.onrender.com
    python agent-installer\jarvis_agent.py
 
@@ -105,7 +115,8 @@ To run the agent by hand instead (it needs the "websockets" and
 
    1. Install the JARVIS APK on your Android phone.
    2. Open the app. It connects to the hosted server by default.
-   3. Enter the pairing code shown on the laptop.
+   3. Enter the laptop's device id. (The app's pairing screen still
+      asks for a "pairing code"; that is the same value.)
    4. Start chatting to control that laptop.
 
 Running the app from source:
@@ -158,8 +169,10 @@ agent handshake and a command round-trip over a real WebSocket:
 
 By hand:
    python run.py
-   python agent-installer\jarvis_agent.py
    curl http://localhost:8000/health
+   python agent-installer\jarvis_agent.py
+      (starts a second copy if the logon task already runs one; see
+      the warning in "QUICK START")
 
 ==============================================================
                    TROUBLESHOOTING
@@ -170,15 +183,19 @@ A: The hosted server sleeps when idle. Wait a minute and try again.
    If you run your own server, check Server URL in the app.
 
 Q: The agent is not showing in the app?
-A: Open "JARVIS Agent" on the desktop. The window must say
-   "Connected!". After sleep or a server restart it reconnects on its
-   own, so "Server unreachable ... retrying" is normal for a while.
+A: The agent runs hidden, so there is no window to check. In the app,
+   open Settings: under Device Management the laptop shows Online when
+   its agent is connected. After sleep or a server restart the agent
+   reconnects on its own, so give it a minute. If it still shows
+   Offline, the agent is not connected: restart the laptop (the logon
+   task starts the agent) and check the internet connection and the
+   Server URL. Do not start a second copy with the desktop shortcut.
 
-Q: The agent window says REGISTRATION DENIED?
-A: The server already has this pairing code pinned to an earlier
+Q: The agent reports REGISTRATION DENIED?
+A: The server already has this device id pinned to an earlier
    enrollment and this laptop no longer holds its device token. The
    server admin can clear the old enrollment:
-       DELETE /api/v1/ws/agents/<CODE>/credentials
+       DELETE /api/v1/ws/agents/<DEVICE ID>/credentials
    The agent then re-enrolls on its next attempt (within 5 minutes).
 
 Q: The app says the server requires an API key?

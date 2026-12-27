@@ -12,9 +12,11 @@ setup and [DEPLOYMENT.md](DEPLOYMENT.md) for hosting and deploys.
 ### 1. Connect a Laptop
 
 Hand the `agent-installer/` folder to the laptop's user. They run
-`install.bat` once: it installs the agent into `%USERPROFILE%\.jarvis`,
-creates a desktop shortcut and a logon task, and the agent shows a
-pairing code. It connects to the hosted backend by default. To point it
+`install.bat` once: it installs the agent into `%USERPROFILE%\.jarvis`
+and registers a logon task that keeps it running. The laptop's
+**device id** (6 characters) is saved in `%USERPROFILE%\.jarvis\pairing_code`
+(the agent currently labels it "YOUR PAIRING CODE"; the label is being
+renamed). It connects to the hosted backend by default. To point it
 at a different server, pass the URL: `install.bat http://<host>:8000`.
 
 ### 2. Run the Phone App
@@ -23,7 +25,7 @@ at a different server, pass the URL: `install.bat http://<host>:8000`.
 `npm install`
 `npx expo start`
 
-Enter the pairing code the laptop shows. The app also connects to the
+Enter the laptop's device id. The app also connects to the
 hosted backend by default; its Server URL can be changed in the app.
 
 ### 3. Run Your Own Backend (optional)

@@ -26,7 +26,7 @@ def _laptop_agent_default_server_url() -> str:
     """The fallback in `SERVER_URL = os.getenv("JARVIS_SERVER", <default>)`.
 
     Read from the source tree rather than by importing: importing the agent
-    pip-installs its dependencies and writes a pairing code under ~/.jarvis.
+    pip-installs its dependencies and writes its device id under ~/.jarvis.
     """
     expected_shape = "SERVER_URL must be os.getenv('JARVIS_SERVER', <default>)"
     for node in ast.parse(_source("agent-installer", "jarvis_agent.py")).body:
