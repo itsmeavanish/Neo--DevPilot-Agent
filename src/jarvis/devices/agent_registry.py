@@ -12,14 +12,16 @@ from datetime import datetime, timezone
 from typing import Dict, Optional, Any
 from dataclasses import dataclass, field
 
+from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
 
 logger = get_logger("jarvis.devices.agent_registry")
 
 
 def normalize_agent_device_id(device_id: str) -> str:
-    """Pairing codes are case-insensitive; registry keys are always uppercased."""
-    return (device_id or "").strip().upper()
+    """Device ids are case-insensitive; registry keys are always in canonical
+    form. One rule for the whole codebase — see `normalize_device_id`."""
+    return normalize_device_id(device_id)
 
 
 def is_agent_unavailable(response: Any) -> bool:

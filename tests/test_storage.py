@@ -293,6 +293,31 @@ class TestDeviceCredentialStore:
         assert (data_dir / "jarvis.db").is_file()
         assert not (data_dir / "device_credentials.json").exists()
 
+    def test_device_ids_are_keyed_exactly_as_the_agent_registry_keys_them(self, tmp_path):
+        """One rule for a Device id — the registry's — wherever it is the key.
+        Otherwise a session or credential could fail to match the laptop it
+        is for by a stray space."""
+        from jarvis.devices.agent_registry import normalize_agent_device_id
+
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        token = store.enroll("  ab12cd\n", "LAPTOP")
+
+        assert normalize_agent_device_id(" ab12cd ") == "AB12CD"
+        assert [d["device_id"] for d in store.list_devices()] == ["AB12CD"]
+        assert store.known(" AB12CD ")
+        assert store.verify("ab12Cd", token)
+        store.touch(" ab12cd ", "LAPTOP-2")
+        assert store.remove("ab12CD")
+        assert not store.known("AB12CD")
+
+    @pytest.mark.parametrize("no_device", ["", "   ", None])
+    def test_a_device_with_no_id_cannot_enroll(self, tmp_path, no_device):
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+
+        with pytest.raises(ValueError, match="device_id"):
+            store.enroll(no_device, "LAPTOP")
+        assert store.list_devices() == []
+
     def test_touch_refreshes_the_device_metadata(self, tmp_path):
         store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
         store.enroll("b2c3d4", "OLD-NAME")
@@ -328,6 +353,29 @@ class TestDeviceCredentialStore:
         assert not store.verify("D4E5F6", None)
         assert not store.verify("D4E5F6", 12345)
         assert not store.verify("D4E5F6", {"device_token": "x"})
+
+    def test_verify_compares_in_constant_time_known_device_or_not(self, tmp_path, monkeypatch):
+        """Timing cannot be observed in a test; the shape that produces it
+        can. An unknown device must go through the same single comparison as a
+        wrong token — against a stand-in hash — so the two cannot be told
+        apart by how long they take."""
+        real_compare = secrets.compare_digest
+        comparisons = []
+
+        def counting_compare(presented, stored):
+            comparisons.append((presented, stored))
+            return real_compare(presented, stored)
+
+        monkeypatch.setattr(secrets, "compare_digest", counting_compare)
+        store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
+        token = store.enroll("d4e5f6", "LAPTOP")
+
+        assert store.verify("D4E5F6", token) is True
+        assert store.verify("D4E5F6", _one_char_changed(token)) is False
+        assert store.verify("UNKNOWN", token) is False
+
+        assert len(comparisons) == 3
+        assert all(len(presented) == len(stored) == 64 for presented, stored in comparisons)
 
     def test_touching_an_unknown_device_does_not_enroll_it(self, tmp_path):
         store = DeviceCredentialRepository(Database(tmp_path / "jarvis.db"))
@@ -658,6 +706,11 @@ class TestPhoneSessions:
             sessions.create("ab12cd", ttl=timedelta(0))
         with pytest.raises(ValueError, match="ttl"):
             sessions.create("ab12cd", ttl=-TEN_MINUTES)
+
+    @pytest.mark.parametrize("no_device", ["", "   ", None])
+    def test_a_session_cannot_be_bound_to_no_device(self, sessions, no_device):
+        with pytest.raises(ValueError, match="device_id"):
+            sessions.create(no_device, ttl=TEN_MINUTES)
 
     @pytest.mark.parametrize("not_a_token", ["", ".", "no-separator", ".secret", "id.", 12345])
     def test_a_supplied_token_must_be_shaped_like_one(self, sessions, not_a_token):

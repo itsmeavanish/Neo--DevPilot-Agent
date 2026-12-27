@@ -15,8 +15,15 @@ import sqlite3
 from datetime import datetime
 from typing import Any
 
+from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
-from jarvis.storage.columns import as_hostname, encode_timestamp, hash_token, utcnow
+from jarvis.storage.columns import (
+    ABSENT_TOKEN_HASH,
+    as_hostname,
+    encode_timestamp,
+    hash_token,
+    utcnow,
+)
 from jarvis.storage.database import Database
 
 logger = get_logger("jarvis.storage.credentials")
@@ -31,6 +38,14 @@ class DeviceAlreadyEnrolledError(ValueError):
     (`remove`) first if it really must enroll again."""
 
 
+def _required_device_id(device_id: str | None) -> str:
+    """The canonical Device id, or a refusal: a device with no id cannot be
+    enrolled or given a session."""
+    did = normalize_device_id(device_id)
+    if not did:
+        raise ValueError("device_id is required — a device cannot be enrolled without one")
+    return did
+
 class DeviceCredentialRepository:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -39,16 +54,19 @@ class DeviceCredentialRepository:
         """Has this device enrolled before?"""
         with self._db.connection() as conn:
             row = conn.execute(
-                "SELECT 1 FROM device_credentials WHERE device_id = ?", (device_id.upper(),)
+                "SELECT 1 FROM device_credentials WHERE device_id = ?",
+                (normalize_device_id(device_id),),
             ).fetchone()
         return row is not None
 
     def verify(self, device_id: str, token: str) -> bool:
         """
-        Constant-time-ish check of a presented device token.
+        Check a presented device token in constant time.
 
         The token arrives in a registration message from the network, so
-        anything that is not a non-empty string is simply not a match.
+        anything that is not a non-empty string is simply not a match. A device
+        that has no credential is checked against a stand-in hash of the same
+        length, so an unknown device costs the same comparison as a wrong token.
         """
         if not isinstance(token, str) or not token:
             return False
@@ -56,12 +74,13 @@ class DeviceCredentialRepository:
         with self._db.connection() as conn:
             row = conn.execute(
                 "SELECT token_hash FROM device_credentials WHERE device_id = ?",
-                (device_id.upper(),),
+                (normalize_device_id(device_id),),
             ).fetchone()
-        # An unknown device compares against the empty string rather than
-        # taking a different (timable) path.
-        stored = row["token_hash"] if row else ""
-        return secrets.compare_digest(presented, stored)
+        stored = row["token_hash"] if row is not None else ABSENT_TOKEN_HASH
+        # Compared on every path — known device or not — so the two cannot be
+        # told apart by how long this takes.
+        matches = secrets.compare_digest(presented, stored)
+        return row is not None and matches
 
     def enroll(self, device_id: str, hostname: str = "unknown") -> str:
         """
@@ -71,7 +90,7 @@ class DeviceCredentialRepository:
         Raises `DeviceAlreadyEnrolledError` if the device already has a
         credential — nothing changes and the existing token keeps working.
         """
-        did = device_id.upper()
+        did = _required_device_id(device_id)
         token = secrets.token_hex(32)
         now = encode_timestamp(utcnow())
         name = as_hostname(hostname)
@@ -110,18 +129,19 @@ class DeviceCredentialRepository:
                 (
                     encode_timestamp(now or utcnow()),
                     as_hostname(hostname) if hostname else None,
-                    device_id.upper(),
+                    normalize_device_id(device_id),
                 ),
             )
 
     def remove(self, device_id: str) -> bool:
         """Forget a device's credential. False if there was none to forget."""
+        did = normalize_device_id(device_id)
         with self._db.transaction() as conn:
             deleted = conn.execute(
-                "DELETE FROM device_credentials WHERE device_id = ?", (device_id.upper(),)
+                "DELETE FROM device_credentials WHERE device_id = ?", (did,)
             ).rowcount
         if deleted:
-            logger.info("Removed device credential for %s", device_id.upper())
+            logger.info("Removed device credential for %s", did)
         return deleted > 0
 
     def list_devices(self) -> list[dict[str, Any]]:

@@ -52,6 +52,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
 from jarvis.storage.columns import as_hostname, as_utc, encode_timestamp, utcnow
 from jarvis.storage.transactions import write_transaction
@@ -146,7 +147,7 @@ def _parse_legacy_store(legacy: Path, *, now: datetime) -> list[tuple[str, str, 
             )
         rows.append(
             (
-                device_id.upper(),
+                normalize_device_id(device_id),
                 token_hash,
                 as_hostname(entry.get("hostname")),
                 encode_timestamp(_legacy_instant(entry.get("first_seen"), now)),

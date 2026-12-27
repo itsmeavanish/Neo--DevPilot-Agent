@@ -24,16 +24,20 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from jarvis.storage.columns import as_utc, decode_timestamp, encode_timestamp, hash_token, utcnow
+from jarvis.core.identifiers import normalize_device_id
+from jarvis.storage.columns import (
+    ABSENT_TOKEN_HASH,
+    as_utc,
+    decode_timestamp,
+    encode_timestamp,
+    hash_token,
+    utcnow,
+)
 from jarvis.storage.database import Database
 
 __all__ = ["IssuedPhoneSession", "PhoneSession", "PhoneSessionRepository"]
 
 _TOKEN_SEPARATOR = "."
-
-#: What a token whose session id has no row compares against — so that "no
-#: such session" costs the same constant-time comparison as "wrong secret".
-_NO_SESSION_HASH = "0" * 64
 
 _SELECT = """
 SELECT id, device_id, phone_name, created_at, expires_at, last_seen_at, revoked_at
@@ -111,6 +115,9 @@ class PhoneSessionRepository:
         """
         if ttl <= timedelta(0):
             raise ValueError(f"ttl must be positive, got {ttl!r}")
+        did = normalize_device_id(device_id)
+        if not did:
+            raise ValueError("device_id is required — a Phone session is bound to one Device")
         if token is None:
             token = f"{uuid.uuid4().hex}{_TOKEN_SEPARATOR}{secrets.token_urlsafe(32)}"
         parsed = _split_token(token)
@@ -123,7 +130,7 @@ class PhoneSessionRepository:
         created_at = as_utc(now) if now is not None else utcnow()
         session = PhoneSession(
             id=session_id,
-            device_id=device_id.upper(),
+            device_id=did,
             phone_name=phone_name or "unknown",
             created_at=created_at,
             expires_at=created_at + ttl,
@@ -164,8 +171,10 @@ class PhoneSessionRepository:
             with self._db.connection() as conn:
                 row = conn.execute(_SELECT_FOR_LOOKUP, (parsed[0],)).fetchone()
         presented = hash_token(parsed[1] if parsed is not None else "")
+        # Compared on every path — row found or not — so none of them can be
+        # told apart by how long this takes.
         matches = secrets.compare_digest(
-            presented, row["token_hash"] if row is not None else _NO_SESSION_HASH
+            presented, row["token_hash"] if row is not None else ABSENT_TOKEN_HASH
         )
         if row is None or not matches:
             return None
@@ -178,7 +187,7 @@ class PhoneSessionRepository:
         with self._db.connection() as conn:
             rows = conn.execute(
                 _SELECT + "WHERE device_id = ? ORDER BY created_at, id",
-                (device_id.upper(),),
+                (normalize_device_id(device_id),),
             ).fetchall()
         return [_session(row) for row in rows]
 
