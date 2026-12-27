@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { apiFetch } from '@/lib/api'
+import { apiFetch, isLockedError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { PageHeader } from '@/components/page-header'
@@ -28,6 +29,7 @@ interface ChatMessage {
 }
 
 export default function PlaygroundPage() {
+  const navigate = useNavigate()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -35,10 +37,17 @@ export default function PlaygroundPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
-  const { data: keyData } = useQuery<{ apiKey: string }>({
+  // Requests are signed with the unified API key, which only the Admin key can
+  // reveal. Until this browser is unlocked (Keys page) the server answers
+  // 401/503 — retrying cannot fix that, so don't; point at Unlock instead.
+  const { data: keyData, error: keyError, refetch: refetchKey } = useQuery<{ apiKey: string }>({
     queryKey: ['unified-key'],
     queryFn: () => apiFetch('/api/settings/api-key'),
+    retry: false,
   })
+  const locked = isLockedError(keyError)
+  // Without the key the proxy would answer "Invalid API key" — never send then.
+  const canSend = !!keyData?.apiKey && !keyError
 
   const { data: fallbackEntries = [] } = useQuery<FallbackEntry[]>({
     queryKey: ['fallback'],
@@ -53,7 +62,7 @@ export default function PlaygroundPage() {
 
   const handleSend = async () => {
     const text = input.trim()
-    if (!text || loading) return
+    if (!text || loading || !canSend) return
 
     const userMsg: ChatMessage = { role: 'user', content: text }
     const newMessages = [...messages, userMsg]
@@ -136,6 +145,25 @@ export default function PlaygroundPage() {
     ? 'Auto (fallback chain)'
     : availableModels.find(m => m.modelId === selectedModel)?.displayName ?? selectedModel
 
+  const keyNotice = keyError && (
+    <div className="flex flex-wrap items-center gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+      <span className="text-muted-foreground">
+        {locked
+          ? 'Locked — the Playground signs requests with the unified API key, which only the Admin key can reveal.'
+          : `Couldn't load the unified API key: ${keyError.message}`}
+      </span>
+      {locked ? (
+        <Button variant="outline" size="sm" onClick={() => navigate('/keys')}>
+          Unlock on the Keys page
+        </Button>
+      ) : (
+        <Button variant="outline" size="sm" onClick={() => refetchKey()}>
+          Retry
+        </Button>
+      )}
+    </div>
+  )
+
   return (
     <div className="flex flex-col h-[calc(100vh-8rem)]">
       <PageHeader
@@ -169,6 +197,7 @@ export default function PlaygroundPage() {
       />
 
       <div className="flex-1 flex flex-col rounded-lg border bg-card overflow-hidden min-h-0">
+        {keyNotice}
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
           {messages.length === 0 ? (
             <div className="flex items-center justify-center h-full text-center">
@@ -227,7 +256,7 @@ export default function PlaygroundPage() {
               value={input}
               onChange={e => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Type a message… (⏎ to send, ⇧⏎ for newline)"
+              placeholder={canSend ? 'Type a message… (⏎ to send, ⇧⏎ for newline)' : 'Unlock on the Keys page to send messages'}
               rows={1}
               className="flex-1 resize-none rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring/50 min-h-[40px] max-h-[160px]"
               style={{ height: 'auto', overflow: 'hidden' }}
@@ -237,7 +266,7 @@ export default function PlaygroundPage() {
                 el.style.height = Math.min(el.scrollHeight, 160) + 'px'
               }}
             />
-            <Button onClick={handleSend} disabled={loading || !input.trim()} size="default">
+            <Button onClick={handleSend} disabled={loading || !input.trim() || !canSend} size="default">
               {loading ? 'Sending…' : 'Send'}
             </Button>
           </div>

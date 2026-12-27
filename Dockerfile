@@ -4,7 +4,7 @@
 # Build: docker build -t jarvis .
 # Run:   docker run -p 8000:8000 jarvis
 
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -22,11 +22,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better caching
-COPY src/requirements.txt .
+# Copy the lock first for better caching
+COPY requirements.lock ./
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+# Install Python dependencies: exact locked versions, verified by hash
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 # Copy application code
 COPY src/ ./src/

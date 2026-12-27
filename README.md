@@ -7,6 +7,47 @@ The phone app and the laptop agent both connect to a hosted backend,
 directly. See [SETUP_GUIDE.txt](SETUP_GUIDE.txt) for the end-to-end
 setup and [DEPLOYMENT.md](DEPLOYMENT.md) for hosting and deploys.
 
+## Toolchain
+
+| Component        | Version              | Pinned by                                                                     |
+| ---------------- | -------------------- | ----------------------------------------------------------------------------- |
+| Python (Backend) | 3.12 baseline        | `requires-python` in `pyproject.toml`; `python:3.12-slim` in both Dockerfiles |
+| Python packages  | exact, hash-verified | `requirements.lock` (runtime), `requirements-dev.lock` (runtime + dev tools)  |
+| Build backend    | setuptools 84.2.1    | `[build-system]` in `pyproject.toml`                                          |
+| Node (Phone app) | 24.x                 | `Frontend/.nvmrc`; `engines` in `Frontend/package.json`                       |
+
+CI, the deploy gate and both Docker images install from the lock files, so every
+environment gets identical package versions. Installing without them
+(`pip install -e ".[dev]"`) resolves whatever is newest that day, which is how
+CI and a dev machine ended up on different FastAPI versions.
+
+### Install the Backend's dependencies
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install --require-hashes -r requirements-dev.lock   # runtime + dev tools
+pip install --no-deps -e .
+```
+
+Production images install `requirements.lock` only.
+
+### Regenerate the lock files
+
+After changing `dependencies` in `pyproject.toml` (requires [uv](https://docs.astral.sh/uv/)),
+run both commands **in this order** — the second is constrained by the first, so
+runtime versions can never differ between CI and production:
+
+```bash
+uv pip compile pyproject.toml --universal --generate-hashes -o requirements.lock
+uv pip compile pyproject.toml --extra dev --universal --generate-hashes -c requirements.lock -o requirements-dev.lock
+```
+
+`--universal` makes one lock serve every platform and Python 3.12+ through
+environment markers, and `--generate-hashes` lets `--require-hashes` verify
+every download. The build backend (setuptools) is pinned separately in
+`[build-system]`; bump it deliberately, like the locks.
+
 ## Quick Start
 
 ### 1. Connect a Laptop
@@ -21,6 +62,8 @@ at a different server, pass the URL: `install.bat http://<host>:8000`.
 
 ### 2. Run the Phone App
 
+Node 24 (see [Toolchain](#toolchain); with nvm: `nvm use`).
+
 `cd Frontend`
 `npm install`
 `npx expo start`
@@ -30,7 +73,10 @@ hosted backend by default; its Server URL can be changed in the app.
 
 ### 3. Run Your Own Backend (optional)
 
-`pip install -e .`
+Python 3.12+; dependencies come from the lock files (see [Toolchain](#toolchain)):
+
+`pip install --require-hashes -r requirements-dev.lock`
+`pip install --no-deps -e .`
 `python run.py`
 
 The default backend URL is defined once per platform, and

@@ -22,9 +22,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from jarvis.config import get_settings
 
-# Shared fixtures (temp data dir, API-key state, test client). Imported rather
-# than redefined so every WS suite exercises the same gates.
-from tests.test_pairing_security import client, fresh_data_dir, no_api_key  # noqa: F401
+# `fresh_data_dir` and `no_admin_key` come from conftest.py. The loader for the
+# Laptop Agent script is shared with the execute-engine suite.
 from tests.test_phase1_reliability import load_agent_module  # noqa: F401
 
 AGENT_FILE = Path(__file__).resolve().parents[1] / "agent-installer" / "jarvis_agent.py"
@@ -33,7 +32,14 @@ _OMIT = object()
 
 
 @pytest.fixture()
-def live_client(fresh_data_dir, no_api_key):
+def client():
+    """A plain per-request client — enough for the handshake itself."""
+    from jarvis.main import app
+    return TestClient(app)
+
+
+@pytest.fixture()
+def live_client(fresh_data_dir, no_admin_key):
     """A context-managed client. Its WebSocket sessions and HTTP requests
     share one event loop, so a phone request can travel through the
     registry to a fake agent on an open socket and back — which the plain
@@ -96,7 +102,7 @@ class TestProtocolVersionGate:
         ],
     )
     def test_out_of_range_protocol_is_denied_with_upgrade_instructions(
-        self, client, no_api_key, offered
+        self, client, no_admin_key, offered
     ):
         with client.websocket_connect("/api/v1/ws/agents/AA11BB") as ws:
             ws.send_text(json.dumps(_register(protocol_version=offered)))
@@ -108,7 +114,7 @@ class TestProtocolVersionGate:
         assert resp["upgrade_url"].startswith("https://")
         assert closed.code == 1008
 
-    def test_denied_agent_is_not_registered(self, client, no_api_key):
+    def test_denied_agent_is_not_registered(self, client, no_admin_key):
         with client.websocket_connect("/api/v1/ws/agents/AA11BB") as ws:
             ws.send_text(json.dumps(_register(protocol_version=2)))
             _denied(ws)
@@ -116,7 +122,7 @@ class TestProtocolVersionGate:
         resp = client.get("/api/v1/ws/agents/AA11BB").json()
         assert resp == {"success": False, "error": "Agent not found"}
 
-    def test_denied_handshake_has_no_side_effects(self, client, no_api_key):
+    def test_denied_handshake_has_no_side_effects(self, client, no_admin_key):
         """An old agent must not be enrolled by a handshake that then fails:
         it would never receive the one-time token and would be locked out as
         'device-token-mismatch' once upgraded."""
@@ -128,7 +134,7 @@ class TestProtocolVersionGate:
 
         assert not dc.known("AA11BB")
 
-    def test_supported_protocol_registers(self, client, no_api_key):
+    def test_supported_protocol_registers(self, client, no_admin_key):
         with client.websocket_connect("/api/v1/ws/agents/AA11BB") as ws:
             ws.send_text(json.dumps(_register()))
             resp = json.loads(ws.receive_text())
@@ -138,7 +144,7 @@ class TestProtocolVersionGate:
         "first_frame",
         ['{"type": "hello", "protocol_version": 3}', "[1, 2, 3]", "not json"],
     )
-    def test_malformed_register_is_denied_with_a_reason(self, client, no_api_key, first_frame):
+    def test_malformed_register_is_denied_with_a_reason(self, client, no_admin_key, first_frame):
         with client.websocket_connect("/api/v1/ws/agents/AA11BB") as ws:
             ws.send_text(first_frame)
             resp, closed = _denied(ws)
@@ -152,7 +158,7 @@ class TestProtocolVersionGate:
 
 
 class TestDeclaredCapabilities:
-    def test_capabilities_are_echoed_in_registered(self, client, no_api_key):
+    def test_capabilities_are_echoed_in_registered(self, client, no_admin_key):
         with client.websocket_connect("/api/v1/ws/agents/BB22CC") as ws:
             ws.send_text(json.dumps(_register(
                 capabilities=["ping", "file_write", "execute", "ping"],
@@ -162,7 +168,7 @@ class TestDeclaredCapabilities:
         assert resp["capabilities"] == ["execute", "file_write", "ping"]
         assert resp["protocol_version"] == 3
 
-    def test_negotiated_details_are_stored_on_the_registered_agent(self, client, no_api_key):
+    def test_negotiated_details_are_stored_on_the_registered_agent(self, client, no_admin_key):
         with client.websocket_connect("/api/v1/ws/agents/BB22CC") as ws:
             ws.send_text(json.dumps(_register(
                 agent_version="3.1.4", capabilities=["ping", "execute"],
@@ -177,7 +183,7 @@ class TestDeclaredCapabilities:
         "declared",
         [_OMIT, "ping", {"ping": True}, ["ping", 3], ["ping", "   "]],
     )
-    def test_malformed_capabilities_are_denied(self, client, no_api_key, declared):
+    def test_malformed_capabilities_are_denied(self, client, no_admin_key, declared):
         with client.websocket_connect("/api/v1/ws/agents/BB22CC") as ws:
             ws.send_text(json.dumps(_register(capabilities=declared)))
             resp, _ = _denied(ws)
@@ -185,14 +191,14 @@ class TestDeclaredCapabilities:
         assert resp["message"]
 
     @pytest.mark.parametrize("declared", [[], ["execute", "file_read"]])
-    def test_agent_that_cannot_be_pinged_is_denied(self, client, no_api_key, declared):
+    def test_agent_that_cannot_be_pinged_is_denied(self, client, no_admin_key, declared):
         with client.websocket_connect("/api/v1/ws/agents/BB22CC") as ws:
             ws.send_text(json.dumps(_register(capabilities=declared)))
             resp, _ = _denied(ws)
         assert resp["reason"] == "missing_required_capabilities"
         assert resp["missing"] == ["ping"]
 
-    def test_capability_the_backend_cannot_send_is_tolerated(self, client, no_api_key):
+    def test_capability_the_backend_cannot_send_is_tolerated(self, client, no_admin_key):
         """Capabilities are how a newer agent opts into optional message
         types; a name this Backend does not know is stored, not refused."""
         with client.websocket_connect("/api/v1/ws/agents/BB22CC") as ws:
@@ -201,7 +207,7 @@ class TestDeclaredCapabilities:
         assert resp["type"] == "registered"
         assert resp["capabilities"] == ["ping", "teleport"]
 
-    def test_undeclared_type_fails_immediately_with_a_typed_error(self, client, no_api_key):
+    def test_undeclared_type_fails_immediately_with_a_typed_error(self, client, no_admin_key):
         """The agent handles ping and execute only. A file write must be
         refused on the Backend — not sent to the laptop to wait out the
         route's 120s timeout."""
@@ -685,7 +691,7 @@ def _agent_with_replies(mod, monkeypatch, replies, connect_log=None):
 
 
 class TestAgentSpeaksProtocol3:
-    def test_real_agent_handshake_is_accepted_by_the_backend(self, client, no_api_key, tmp_path, monkeypatch):
+    def test_real_agent_handshake_is_accepted_by_the_backend(self, client, no_admin_key, tmp_path, monkeypatch):
         """The one test that keeps both sides honest: the register frame the
         real agent builds is fed to the real server handler."""
         from jarvis.devices import protocol

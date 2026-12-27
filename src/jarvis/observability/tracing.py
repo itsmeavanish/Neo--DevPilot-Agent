@@ -7,7 +7,7 @@ Provides span-based tracing compatible with OpenTelemetry concepts.
 import time
 import contextvars
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Iterator
 from uuid import uuid4
@@ -44,7 +44,7 @@ class SpanStatus(Enum):
 class SpanEvent:
     """An event within a span."""
     name: str
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     attributes: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -84,7 +84,7 @@ class Span:
     status: SpanStatus = SpanStatus.UNSET
     status_message: str | None = None
 
-    start_time: datetime = field(default_factory=datetime.utcnow)
+    start_time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     end_time: datetime | None = None
 
     attributes: dict[str, Any] = field(default_factory=dict)
@@ -170,7 +170,7 @@ class Span:
     def end(self) -> "Span":
         """End the span."""
         if self.end_time is None:
-            self.end_time = datetime.utcnow()
+            self.end_time = datetime.now(timezone.utc)
         return self
 
     def to_dict(self) -> dict[str, Any]:

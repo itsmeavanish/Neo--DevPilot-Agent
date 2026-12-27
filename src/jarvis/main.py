@@ -76,7 +76,7 @@ async def lifespan(app: FastAPI):
 
 def _cors_origins(settings) -> list[str]:
     """Explicit JARVIS_CORS_ORIGINS wins; otherwise '*' only while auth is
-    open (dev). Once an API key is configured, browsers get no origins —
+    open (dev). Once an Admin key is configured, browsers get no origins —
     native mobile apps are not affected by CORS."""
     raw = (settings.cors_origins or "").strip()
     if raw:
@@ -112,7 +112,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # API key authentication
+    # Admin key authentication
     app.add_middleware(APIKeyMiddleware)
 
     # Security middleware (rate limiting)

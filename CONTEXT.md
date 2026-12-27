@@ -26,6 +26,16 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 - **Phone session** — the revocable per-phone credential bound to exactly one Device,
   issued after a successful pairing. Stored hashed on the Backend, in SecureStore on the
   phone.
+- **Admin key** — the owner's credential, and the only thing that authorizes owner-only
+  actions (changing the Backend's LLM key, reading or rotating the FreeLLM key). On the
+  Backend it is the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key`
+  header; on the Router it is the env var `FREELLM_ADMIN_KEY`, sent by its dashboard as a
+  bearer token. Surrounding whitespace is never part of it: a whitespace-only value is
+  "not configured", and owner-only routes then fail closed (503) rather than run open.
+  It is never the FreeLLM key.
+- **FreeLLM key** — the Router's own `freellmapi-…` bearer key, which the Backend presents
+  to the Router (`JARVIS_FREELLM_API_KEY`). A secret the owner protects, not a credential
+  for owner-only routes: it unlocks nothing by itself.
 - **Workspace** — a folder on the laptop the user opened (IDE / Files). It must sit
   inside an **Approved root**.
 - **Approved root** — a directory the laptop user granted the Laptop Agent permission to
