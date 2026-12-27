@@ -10,7 +10,7 @@ import platform
 import subprocess
 import sys
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 # Auto-install dependencies
 for pkg in ["websockets", "psutil"]:
@@ -356,17 +356,6 @@ class JarvisAgent:
             self.log(
                 f"The server refused this agent ({AGENT_VERSION}) as it is. "
                 "Update the agent and restart it.", "ERROR")
-
-    async def send_status(self):
-        status = {
-            "type": "status",
-            "hostname": platform.node(),
-            "platform": platform.system(),
-            "cpu_percent": psutil.cpu_percent(),
-            "memory_percent": psutil.virtual_memory().percent,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        await self._send(status)
 
     async def execute(self, cmd, timeout=120, cwd=None):
         """Run a shell command, optionally inside `cwd` (a directory on this
@@ -931,9 +920,6 @@ class JarvisAgent:
                     request_id=request_id,
                     cwd=data.get("cwd"),
                 )
-
-            elif msg_type == "status_request":
-                await self.send_status()
 
             elif msg_type == "directory_list":
                 await self._reply_directory_list(data, request_id)

@@ -789,3 +789,66 @@ class TestAgentSpeaksProtocol3:
         assert agent.session_token is None or agent.registration_denied is False
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Dead message types are gone from both sides
+# (`status_request` had no sender, `status` no server handler, and
+#  `command_response` was never sent by an agent)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _ask(agent, msg_type: str, **fields) -> list:
+    """Send one message to a connected agent as the server would and return
+    everything it sent back."""
+    agent.ws.sent.clear()
+    asyncio.run(agent.handle_message(json.dumps({
+        "type": msg_type, "request_id": "r", "session_token": agent.session_token, **fields,
+    })))
+    return agent.ws.sent
+
+
+class TestDeadMessageTypesAreGone:
+    def test_removed_types_are_out_of_the_protocol_vocabulary(self):
+        from jarvis.devices import protocol
+        assert "status_request" not in protocol.REQUEST_TYPES
+        assert not {"status", "command_response"} & protocol.RESPONSE_TYPES
+
+    def test_status_request_is_refused_by_the_agent(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent = _agent_with_replies(mod, monkeypatch, [[{"type": "registered", "message": "ok"}]])
+        assert asyncio.run(agent.connect()) is True
+
+        replies = _ask(agent, "status_request")
+
+        assert [r["type"] for r in replies] == ["error"]
+        assert replies[0]["error_type"] == "unsupported_capability"
+
+    @pytest.mark.parametrize("dead_type", ["command_response", "status"])
+    def test_a_removed_agent_message_cannot_answer_a_request(self, live_client, dead_type):
+        """`command_response` used to be accepted as a reply. The request must
+        only ever be answered by a frame that is still in the protocol."""
+        client = live_client
+        with client.websocket_connect("/api/v1/ws/agents/EE55HH") as ws:
+            ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
+            assert json.loads(ws.receive_text())["type"] == "registered"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(
+                    client.post,
+                    "/api/v1/ws/agents/EE55HH/execute",
+                    json={"command": "echo hi", "timeout": 5},
+                )
+                frame = json.loads(_next_frame(pool, ws))
+                assert frame["type"] == "execute"
+                # First the removed type posing as the answer, then the real one.
+                ws.send_text(json.dumps({
+                    "type": dead_type, "request_id": frame["request_id"],
+                    "success": True, "stdout": "spoofed", "stderr": "", "exit_code": 0,
+                }))
+                ws.send_text(json.dumps({
+                    "type": "result", "request_id": frame["request_id"],
+                    "success": True, "stdout": "real", "stderr": "", "exit_code": 0,
+                }))
+                resp = pending.result(timeout=15)
+
+        assert resp.json()["stdout"] == "real"
+

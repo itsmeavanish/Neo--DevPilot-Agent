@@ -52,6 +52,23 @@ REQUEST_TYPES: frozenset[str] = frozenset({
 #: so every agent must declare it to register.
 REQUIRED_CAPABILITIES: frozenset[str] = frozenset({"ping"})
 
+#: Message types an agent sends that answer a request (they carry its
+#: request_id). Anything else from an agent is logged and dropped — a frame
+#: of an unknown or removed type can never resolve a pending request.
+RESPONSE_TYPES: frozenset[str] = frozenset({
+    "result",
+    "error",
+    "file_content",
+    "file_result",
+    "directory_listing",
+    "project_info_result",
+    "telemetry_result",
+    "search_result",
+})
+
+#: Message types an agent sends while one `execute_stream` is running.
+STREAM_TYPES: frozenset[str] = frozenset({"stream_chunk", "stream_end"})
+
 #: `error_type` values — the machine-readable kind on a typed error. Every
 #: failure the registry returns is a value with `success: False`, an
 #: `error_type` and a human-readable `error`.
@@ -211,6 +228,8 @@ __all__ = [
     "UPGRADE_URL",
     "REQUEST_TYPES",
     "REQUIRED_CAPABILITIES",
+    "RESPONSE_TYPES",
+    "STREAM_TYPES",
     "UNSUPPORTED_PROTOCOL",
     "INVALID_REGISTRATION",
     "INVALID_CAPABILITIES",

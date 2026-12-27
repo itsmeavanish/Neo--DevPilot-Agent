@@ -45,11 +45,17 @@ async def agent_flow():
             await ws.send(json.dumps(msg))
             return json.loads(await asyncio.wait_for(ws.recv(), 10))
 
-    reg = {"type": "register", "hostname": "SMOKE-LAPTOP", "platform": "Windows"}
+    # Protocol-3 register: version, agent version and declared capabilities.
+    reg = {
+        "type": "register", "hostname": "SMOKE-LAPTOP", "platform": "Windows",
+        "protocol_version": 3, "agent_version": "smoke",
+        "capabilities": ["ping", "execute"],
+    }
 
     # 1. Fresh enrollment → registered + device_token issued
     r1 = await register(WS, reg)
     assert r1.get("type") == "registered", r1
+    assert r1.get("capabilities") == ["execute", "ping"], r1
     token = r1.get("device_token")
     assert token, "fresh enrollment must issue a device token"
     print("PASS fresh enrollment issued device token")

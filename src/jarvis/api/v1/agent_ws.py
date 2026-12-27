@@ -191,25 +191,14 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
                 registry.update_heartbeat(did)
                 logger.debug(f"Heartbeat from {hostname}")
 
-            elif msg_type in ["stream_chunk", "stream_end"]:
+            elif msg_type in protocol.STREAM_TYPES:
                 registry.handle_stream_message(did, message)
 
-            elif msg_type in [
-                "result",
-                "command_response",
-                "file_content",
-                "file_result",
-                "directory_listing",
-                "project_info_result",
-                "telemetry_result",
-                "search_result",
-            ]:
-                registry.handle_agent_response(did, message)
-                logger.debug(f"Command response from {hostname}")
-
-            elif msg_type == "error":
-                error = message.get("error")
-                logger.warning(f"Agent error from {hostname}: {error}")
+            elif msg_type in protocol.RESPONSE_TYPES:
+                if msg_type == "error":
+                    logger.warning(f"Agent error from {hostname}: {message.get('error')}")
+                else:
+                    logger.debug(f"Command response from {hostname}")
                 registry.handle_agent_response(did, message)
 
             else:
