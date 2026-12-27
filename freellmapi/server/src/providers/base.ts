@@ -122,10 +122,9 @@ export abstract class BaseProvider {
 
   private transportError(err: unknown, timeoutMs?: number): ProviderError {
     if (err instanceof Error && err.name === 'AbortError') {
-      return new ProviderError(`${this.name} request timed out after ${timeoutMs ?? 15000}ms`, {
-        kind: 'timeout',
-        cause: err,
-      });
+      // The deadline is known only when the request's own timer fired.
+      const detail = timeoutMs === undefined ? 'timed out' : `timed out after ${timeoutMs}ms`;
+      return new ProviderError(`${this.name} request ${detail}`, { kind: 'timeout', cause: err });
     }
     // undici reports the socket-level reason on `cause.code` (ECONNREFUSED,
     // ECONNRESET, UND_ERR_SOCKET, ...); anything else keeps its own message.

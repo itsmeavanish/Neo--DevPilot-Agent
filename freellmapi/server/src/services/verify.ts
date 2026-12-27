@@ -30,6 +30,8 @@ const FIRST_RUN_DELAY_MS = 15_000;
 
 const PROBE_MESSAGES = [{ role: 'user' as const, content: 'hi' }];
 const PROBE_OPTIONS = { max_tokens: 5 };
+// "hi" plus a few tokens: the smallest request the router's limits let through.
+const PROBE_ESTIMATED_TOKENS = 1;
 
 export interface ProbeOutcome {
   modelDbId: number;
@@ -47,25 +49,29 @@ export interface VerifyOptions {
   force?: boolean;
   /** Pause between probes, to stay under per-minute limits. */
   gapMs?: number;
-  /** Recency window for `isVerified` (default MODEL_VERIFY_TTL_HOURS). */
-  ttlHours?: number;
 }
 
-function envHours(name: string, fallback: number): number {
+/** A non-negative number from the environment, or `fallback` when unset or malformed. */
+function envNumber(name: string, fallback: number): number {
   const raw = process.env[name];
   const parsed = raw === undefined || raw === '' ? NaN : Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function envBatch(): number {
-  const raw = process.env.MODEL_VERIFY_BATCH;
-  const parsed = raw === undefined || raw === '' ? NaN : Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_BATCH;
+function probeIntervalMs(): number {
+  // Zero would mean "always due" — a run that never stops asking. It is a
+  // misconfiguration, so it gets the default rather than a clamp.
+  const hours = envNumber('MODEL_VERIFY_INTERVAL_HOURS', DEFAULT_INTERVAL_HOURS);
+  return (hours > 0 ? hours : DEFAULT_INTERVAL_HOURS) * HOUR_MS;
+}
+
+function batchSize(): number {
+  return Math.floor(envNumber('MODEL_VERIFY_BATCH', DEFAULT_BATCH));
 }
 
 /** A model counts as verified only while its last passing probe is this recent (ms). */
-export function verifiedTtlMs(): number {
-  return envHours('MODEL_VERIFY_TTL_HOURS', DEFAULT_TTL_HOURS) * HOUR_MS;
+function verifiedTtlMs(): number {
+  return envNumber('MODEL_VERIFY_TTL_HOURS', DEFAULT_TTL_HOURS) * HOUR_MS;
 }
 
 /** True when `verifiedAt` (ISO) is set and inside the recency window. */
@@ -90,18 +96,21 @@ interface DueModel {
  */
 export async function verifyModels(options: VerifyOptions = {}): Promise<ProbeOutcome[]> {
   const db = getDb();
-  const limit = options.limit ?? envBatch();
-  const intervalMs = envHours('MODEL_VERIFY_INTERVAL_HOURS', DEFAULT_INTERVAL_HOURS) * HOUR_MS;
+  const limit = options.limit ?? batchSize();
+  const intervalMs = probeIntervalMs();
   const gapMs = options.gapMs ?? DEFAULT_GAP_MS;
   const now = Date.now();
 
+  // Due = probed one interval ago or earlier (inclusive: the last model of a
+  // run is probed at the very instant the run ends, and the next run starts
+  // exactly one interval after that).
   const due = db.prepare(`
     SELECT m.id, m.platform, m.model_id
       FROM models m
       LEFT JOIN fallback_config fc ON fc.model_db_id = m.id
      WHERE m.enabled = 1
        AND EXISTS (SELECT 1 FROM api_keys k WHERE k.platform = m.platform AND k.enabled = 1)
-       AND (:force = 1 OR m.probed_at IS NULL OR m.probed_at < :cutoff)
+       AND (:force = 1 OR m.probed_at IS NULL OR m.probed_at <= :cutoff)
      ORDER BY (m.probed_at IS NULL) DESC, m.probed_at ASC, COALESCE(fc.priority, m.intelligence_rank) ASC, m.id ASC
   `).all({ force: options.force ? 1 : 0, cutoff: new Date(now - intervalMs).toISOString() }) as DueModel[];
 
@@ -121,7 +130,7 @@ export async function verifyModels(options: VerifyOptions = {}): Promise<ProbeOu
 async function probe(model: DueModel): Promise<ProbeOutcome | undefined> {
   let route: ReturnType<typeof routeRequest>;
   try {
-    route = routeRequest(1, undefined, model.id);
+    route = routeRequest(PROBE_ESTIMATED_TOKENS, undefined, model.id);
   } catch {
     return undefined; // nothing routable at all right now
   }
@@ -159,8 +168,12 @@ function sleep(ms: number): Promise<void> {
 
 // ── Schedule ───────────────────────────────────────────────────────────────
 
-let interval: ReturnType<typeof setInterval> | null = null;
-let firstRun: ReturnType<typeof setTimeout> | null = null;
+// One run at a time, each scheduled one interval after the previous run
+// FINISHED. A fixed ticker measured from boot would tick a few seconds before
+// the first run's models become due (the first run starts 15s after boot), so
+// it would find nothing to do every other tick.
+let timer: ReturnType<typeof setTimeout> | null = null;
+let running = false;
 
 async function runScheduled(): Promise<void> {
   try {
@@ -177,24 +190,28 @@ async function runScheduled(): Promise<void> {
   }
 }
 
-/** Probe models shortly after start and then on the interval. Idempotent. */
-export function startModelVerifier(): void {
-  if (interval) return;
-  const intervalMs = envHours('MODEL_VERIFY_INTERVAL_HOURS', DEFAULT_INTERVAL_HOURS) * HOUR_MS;
-  firstRun = setTimeout(() => { void runScheduled(); }, FIRST_RUN_DELAY_MS);
-  interval = setInterval(() => { void runScheduled(); }, intervalMs);
+function schedule(delayMs: number): void {
+  timer = setTimeout(async () => {
+    await runScheduled();
+    if (running) schedule(probeIntervalMs());
+  }, delayMs);
   // Never keep the process alive just for a probe.
-  firstRun.unref();
-  interval.unref();
+  timer.unref();
+}
+
+/** Probe models shortly after start, then one interval after each run. Idempotent. */
+export function startModelVerifier(): void {
+  if (running) return;
+  running = true;
+  schedule(FIRST_RUN_DELAY_MS);
   console.log(
-    `[Verify] model verification: first run in ${FIRST_RUN_DELAY_MS / 1000}s, then every ${intervalMs / HOUR_MS}h, `
-    + `${envBatch() || 'all due'} models per run`,
+    `[Verify] model verification: first run in ${FIRST_RUN_DELAY_MS / 1000}s, then one interval `
+    + `(${probeIntervalMs() / HOUR_MS}h) after each run, ${batchSize() || 'all due'} models per run`,
   );
 }
 
 export function stopModelVerifier(): void {
-  if (firstRun) clearTimeout(firstRun);
-  if (interval) clearInterval(interval);
-  firstRun = null;
-  interval = null;
+  running = false;
+  if (timer) clearTimeout(timer);
+  timer = null;
 }

@@ -234,12 +234,39 @@ const TOOL_PARAMS = new Set(['tools', 'tool_choice', 'parallel_tool_calls', 'fun
 const TOOL_PARAM_WORDS = /\b(tools?|tool_choice|parallel_tool_calls|function_call(?:ing)?|function[ _]declarations?)\b/i;
 const REJECTION_WORDS = /not supported|unsupported|not enabled|does not support|doesn't support|not available|unknown|unrecognized|unexpected|not allowed|not permitted|invalid/i;
 
+/** One failed attempt, classified once. */
+interface Attempt {
+  failure: ProviderError;
+  /** The next model in the chain should be tried for it. */
+  rotates: boolean;
+  /** The model refused the `tools` this request carried. */
+  toolsRejected: boolean;
+}
+
 /** True when a 400/422 happened because the model does not take the `tools` the request carried. */
-export function isToolsRejected(err: ProviderError, toolsSent: boolean): boolean {
+function isToolsRejected(err: ProviderError, toolsSent: boolean): boolean {
   if (!toolsSent || (err.status !== 400 && err.status !== 422)) return false;
   const param = (err.body as { error?: { param?: unknown } } | undefined)?.error?.param;
   if (typeof param === 'string' && TOOL_PARAMS.has(param)) return true;
   return TOOL_PARAM_WORDS.test(err.message) && REJECTION_WORDS.test(err.message);
+}
+
+/**
+ * What a failed attempt was — or undefined when it was not a provider failure
+ * the Router can reason about. This is the only place a failure's shape is
+ * read: failover, the error body and exhaustion all branch on the result.
+ */
+function classifyFailure(err: unknown, context?: { tools?: unknown[] }): Attempt | undefined {
+  const failure = asProviderError(err);
+  if (!failure) return undefined;
+  const toolsRejected = isToolsRejected(failure, (context?.tools?.length ?? 0) > 0);
+  // Timeout / network / protocol failures never produced a response to judge
+  // the request by — the next provider may simply answer.
+  const rotates = toolsRejected
+    || failure.status === undefined
+    || failure.status >= 500
+    || ROTATE_STATUSES.has(failure.status);
+  return { failure, rotates, toolsRejected };
 }
 
 /**
@@ -248,13 +275,12 @@ export function isToolsRejected(err: ProviderError, toolsSent: boolean): boolean
  * response arrived) — an error that carries neither is not retried.
  */
 export function isRetryableError(err: unknown, context?: { tools?: unknown[] }): boolean {
-  const failure = asProviderError(err);
-  if (!failure) return false;
-  // Timeout / network / protocol failures never produced a response to
-  // judge the request by — the next provider may simply answer.
-  if (failure.status === undefined) return true;
-  if (failure.status >= 500 || ROTATE_STATUSES.has(failure.status)) return true;
-  return isToolsRejected(failure, (context?.tools?.length ?? 0) > 0);
+  return classifyFailure(err, context)?.rotates ?? false;
+}
+
+/** `upstream_status` for an error body: present only when a response was received. */
+function upstreamStatus(failure: ProviderError | undefined): { upstream_status?: number } {
+  return failure?.status !== undefined ? { upstream_status: failure.status } : {};
 }
 
 // Public endpoint: returns the permanent API key for device authentication.
@@ -367,7 +393,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   // next one. Nothing has been sent to the client yet (stream headers are set
   // at the first chunk), so the next model can still take over.
   const skipKeys = new Set<string>();
-  const failures: ProviderError[] = [];
+  const failures: Attempt[] = [];
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     let route: RouteResult;
@@ -376,7 +402,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     } catch (err: any) {
       // No more models available
       if (failures.length > 0) {
-        sendExhausted(res, failures, `All models rate-limited. Last error: ${failures[failures.length - 1]!.message}`);
+        sendExhausted(res, failures, `All models rate-limited. Last error: ${failures[failures.length - 1]!.failure.message}`);
       } else {
         res.status(err.status ?? 503).json({
           error: { message: err.message, type: 'routing_error' },
@@ -390,6 +416,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     try {
       if (stream) {
         let totalOutputTokens = 0;
+        // Set at the first chunk: until then nothing has been sent, so a
+        // failure can still hand the request to the next model.
         let streamStarted = false;
         try {
           const gen = route.provider.streamChatCompletion(
@@ -397,7 +425,6 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             { temperature, max_tokens, top_p, tools, tool_choice, parallel_tool_calls },
           );
 
-          let chunks = 0;
           for await (const chunk of gen) {
             const frameError = upstreamFrameError(chunk);
             if (frameError) throw frameError;
@@ -409,13 +436,12 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
               if (attempt > 0) res.setHeader('X-Fallback-Attempts', String(attempt));
               streamStarted = true;
             }
-            chunks++;
             const text = chunk.choices[0]?.delta?.content ?? '';
             totalOutputTokens += Math.ceil(text.length / 4);
             res.write(`data: ${JSON.stringify(chunk)}\n\n`);
           }
 
-          if (chunks === 0) {
+          if (!streamStarted) {
             // A 200 that carried no chunk at all is not an answer. Counting it
             // as success handed the client an empty completion and made this
             // the conversation's sticky model — so it is a failure instead.
@@ -436,12 +462,11 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             // frame — and no `[DONE]` after it, which clients read as
             // "complete". The full upstream message goes to the log only.
             console.error(`[Proxy] Mid-stream error from ${route.displayName}:`, streamErr.message);
-            const failure = asProviderError(streamErr);
             const payload = {
               error: {
                 message: `Provider error (${route.displayName}): stream interrupted`,
                 type: 'stream_error',
-                ...(failure?.status !== undefined ? { upstream_status: failure.status } : {}),
+                ...upstreamStatus(asProviderError(streamErr)),
               },
             };
             try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch { /* socket gone */ }
@@ -479,7 +504,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       const latency = Date.now() - start;
       logRequest(route.platform, route.modelId, route.keyId, 'error', estimatedInputTokens, 0, latency, err.message);
 
-      if (isRetryableError(err, { tools })) {
+      const failed = classifyFailure(err, { tools });
+      if (failed?.rotates) {
         // Put this model+key on cooldown and try the next one
         const skipId = `${route.platform}:${route.modelId}:${route.keyId}`;
         skipKeys.add(skipId);
@@ -490,7 +516,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           getNextCooldownDuration(route.platform, route.modelId, route.keyId),
         );
         recordRateLimitHit(route.modelDbId);
-        failures.push(asProviderError(err)!); // isRetryableError accepted it, so it is one
+        failures.push(failed);
         console.log(`[Proxy] ${err.message.slice(0, 60)} from ${route.displayName}, falling back (attempt ${attempt + 1}/${MAX_RETRIES})`);
         continue;
       }
@@ -498,12 +524,11 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
       // Not retryable (a 400 that is not a tools rejection, or an error that
       // carries no upstream status): fail fast. The upstream status travels
       // next to the message so a client can branch on the code, not the text.
-      const failure = asProviderError(err);
       res.status(502).json({
         error: {
           message: `Provider error (${route.displayName}): ${err.message}`,
           type: 'provider_error',
-          ...(failure?.status !== undefined ? { upstream_status: failure.status } : {}),
+          ...upstreamStatus(failed?.failure),
         },
       });
       return;
@@ -511,7 +536,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   }
 
   const last = failures[failures.length - 1];
-  sendExhausted(res, failures, `All models rate-limited after ${MAX_RETRIES} attempts. Last: ${last?.message}`);
+  sendExhausted(res, failures, `All models rate-limited after ${MAX_RETRIES} attempts. Last: ${last?.failure.message}`);
 });
 
 /**
@@ -519,9 +544,9 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
  * property of the request, not a rate limit, so the client gets a code it can
  * act on (retry without tools) instead of a misleading 429.
  */
-function sendExhausted(res: Response, failures: ProviderError[], rateLimitMessage: string): void {
-  if (failures.length > 0 && failures.every(f => isToolsRejected(f, true))) {
-    const last = failures[failures.length - 1]!;
+function sendExhausted(res: Response, failures: Attempt[], rateLimitMessage: string): void {
+  if (failures.length > 0 && failures.every(f => f.toolsRejected)) {
+    const last = failures[failures.length - 1]!.failure;
     res.status(400).json({
       error: {
         message: `No enabled model supports tool calling (tried ${failures.length}). Last error: ${last.message}`,

@@ -149,3 +149,49 @@ describe('Model catalog', () => {
     expect(row).toEqual({ verified_at: null, probed_at: null });
   });
 });
+
+describe('Model verification schedule', () => {
+  async function scheduledRuns(env: Record<string, string>) {
+    const router = await startRouter([GROQ_UP]);
+    const models = groqByPriority(router.db).length;
+    Object.assign(process.env, env);
+    vi.useFakeTimers(); // time only moves when the test says so
+    const verify = await import('../../services/verify.js');
+    verify.startModelVerifier();
+    /** Advance the clock, letting every run that starts inside the window finish. */
+    const probesAfter = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms);
+      return router.tried.length;
+    };
+    return { verify, probesAfter, models };
+  }
+
+  // The first run starts 15s after boot and pauses between probes.
+  const firstRunWindow = 15_000 + 20 * 1_500;
+
+  it('probes shortly after start, then again one interval after that run', async () => {
+    const { verify, probesAfter, models } = await scheduledRuns({ MODEL_VERIFY_INTERVAL_HOURS: '24' });
+    try {
+      const firstRun = await probesAfter(firstRunWindow);
+      expect(firstRun).toBe(models); // every enabled Groq model, once
+
+      expect(await probesAfter(23 * HOUR)).toBe(firstRun); // not due until a full interval later
+      expect(await probesAfter(2 * HOUR)).toBe(firstRun * 2); // due → probed again
+    } finally {
+      verify.stopModelVerifier();
+    }
+  });
+
+  it('a zero interval is a misconfiguration, not a hot loop of probes', async () => {
+    const { verify, probesAfter, models } = await scheduledRuns({ MODEL_VERIFY_INTERVAL_HOURS: '0' });
+    try {
+      const firstRun = await probesAfter(firstRunWindow);
+      expect(firstRun).toBe(models);
+
+      // Falls back to the default interval: an hour later, nothing more.
+      expect(await probesAfter(1 * HOUR)).toBe(firstRun);
+    } finally {
+      verify.stopModelVerifier();
+    }
+  });
+});

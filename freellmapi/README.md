@@ -327,8 +327,8 @@ Every probe spends quota, so the schedule is bounded:
 | `MODEL_VERIFY_TTL_HOURS`      | `48`    | How long a passing probe keeps a model verified.                   |
 | `MODEL_VERIFY_BATCH`          | `12`    | Most models probed per run (`0` = every due model).                |
 
-A run starts 15s after boot (skipped if nothing is due) and then every
-interval. Due models are probed never-probed first, then least recently
+A run starts 15s after boot (it makes no requests if nothing is due) and the
+next one is scheduled one interval after it finishes. Due models are probed never-probed first, then least recently
 probed, in fallback-chain order — so a bounded batch always covers your top
 routing candidates. On an ephemeral deployment (fresh DB on every wake-up,
 e.g. Render's free tier) that keeps each wake-up to one batch.
