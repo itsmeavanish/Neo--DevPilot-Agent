@@ -30,11 +30,16 @@ from jarvis.security.redact import (
     register_secret,
     unregister_secret,
 )
+from tests.redaction_fixtures import (
+    FAKE_ROUTER_KEY,
+    PASSWORD,
+    PEM,
+    PEM_MASKED,
+    curl_user,
+)
 
-# Shape of the Router's keys. Not a real key.
-FAKE_ROUTER_KEY = "freellmapi-FAKE00000000000000000000000000000000000000000000000000000000"
-PASSWORD = "hunter2hunter2"
-OPAQUE = "Lm1" * 6  # digits, lower and upper case; base64-shaped, not hex
+# Fake, low-entropy placeholders, assembled at run time where a literal would
+# trip the secret scanner — see tests/redaction_fixtures.py.
 
 
 @pytest.fixture
@@ -239,12 +244,16 @@ class TestVendorKeys:
 
 
 class TestCliForms:
+    CURL_PASSWORD = curl_user(f"alice:{PASSWORD}")
+    CURL_PASSWORD_MASKED = curl_user(f"alice:{REDACTED}")
+
     @pytest.mark.parametrize(
         "command, expected",
         [
-            ("curl -u alice:hunter2hunter2 https://h", "curl -u alice:[REDACTED] https://h"),
-            ("curl --user=alice:hunter2hunter2 https://h", "curl --user=alice:[REDACTED] https://h"),
-            ("curl -u hunter2hunter2 https://h", "curl -u [REDACTED] https://h"),
+            (CURL_PASSWORD, CURL_PASSWORD_MASKED),
+            (curl_user(f"alice:{PASSWORD}", flag="--user", sep="="),
+             curl_user(f"alice:{REDACTED}", flag="--user", sep="=")),
+            (curl_user(PASSWORD), curl_user(REDACTED)),
             ("mysql -u root -phunter2hunter2 db", "mysql -u root -p[REDACTED] db"),
             ("mysqldump -uroot -phunter2hunter2 db > dump.sql", "mysqldump -uroot -p[REDACTED] db > dump.sql"),
             ("sshpass -p hunter2hunter2 ssh h", "sshpass -p [REDACTED] ssh h"),
@@ -267,7 +276,7 @@ class TestCliForms:
         "text",
         [
             "git push -u origin main",  # -u, but not curl
-            "curl -u $CI_USER:$CI_TOKEN https://h",  # references, not values
+            curl_user("$CI_USER:$CI_TOKEN"),  # references, not values
             "mysql -u root -p",  # prompts; no password on the line
             "docker login --password-stdin",
             "run --max-tokens 1000",
@@ -351,12 +360,6 @@ class TestSerialisedJsonSurvivesRedaction:
     """Every audit row and SSE frame is `redact_obj(payload)` serialised once.
     Whatever the payload, the result must still load."""
 
-    PEM = (
-        "-----BEGIN PRIVATE KEY-----\n"
-        + "\n".join("AbCdEf1234567890" * 4 for _ in range(4))
-        + "\n-----END PRIVATE KEY-----\n"
-    )
-
     @pytest.mark.parametrize(
         "payload",
         [
@@ -377,10 +380,10 @@ class TestSerialisedJsonSurvivesRedaction:
         assert json.loads(wire) == redact_obj(payload)
 
     def test_private_key_body_is_masked_and_its_frame_loads(self):
-        wire = json.dumps(redact_obj({"key": self.PEM}), ensure_ascii=False)
+        wire = json.dumps(redact_obj({"key": PEM}), ensure_ascii=False)
 
-        assert wire.count("AbCdEf") == 0
-        assert json.loads(wire) == {"key": "-----BEGIN PRIVATE KEY-----\n[REDACTED]\n-----END PRIVATE KEY-----\n"}
+        assert "AbCdEf" not in wire
+        assert json.loads(wire) == {"key": PEM_MASKED}
 
     def test_a_gho_key_on_its_own_line(self):
         assert json.loads(json.dumps(redact_obj({"line": "gho_FAKE000000000000000000000000000000\n"}))) == {
