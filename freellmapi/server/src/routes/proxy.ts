@@ -232,7 +232,7 @@ const TOOL_PARAMS = new Set(['tools', 'tool_choice', 'parallel_tool_calls', 'fun
 // off the structured `error.param` where providers set it, and otherwise off
 // a message that names a tool parameter AND says the provider won't take it.
 const TOOL_PARAM_WORDS = /\b(tools?|tool_choice|parallel_tool_calls|function_call(?:ing)?|function[ _]declarations?)\b/i;
-const REJECTION_WORDS = /not supported|unsupported|not enabled|does not support|doesn't support|not available|unknown|unrecognized|unexpected|not allowed|not permitted|invalid/i;
+const REJECTION_WORDS = /not supported|unsupported|not enabled|does not support|doesn't support|not available|unknown|unrecognized|unexpected|not allowed|not permitted|invalid|use the appropriate model/i;
 
 /** One failed attempt, classified once. */
 interface Attempt {

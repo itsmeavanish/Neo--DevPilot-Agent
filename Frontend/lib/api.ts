@@ -663,7 +663,17 @@ export interface AIModelsResponse {
  * caller can say why instead of showing an empty list.
  */
 export async function getAIModels(): Promise<AIModelsResponse> {
-  return apiGet<AIModelsResponse>('/project/ai/models');
+  try {
+    return await apiGet<AIModelsResponse>('/project/ai/models');
+  } catch (error: unknown) {
+    // The Router sleeps between uses; the first catalog request after that
+    // usually loses the race with our timeout. Say so in the words the rest
+    // of the app uses rather than surfacing a raw abort.
+    if (isAbortError(error)) {
+      throw new Error(describeNetworkError(error, configManager.backendUrl));
+    }
+    throw error;
+  }
 }
 
 export interface ChatMessage {

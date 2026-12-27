@@ -59,11 +59,16 @@ describe('isRetryableError (failover decided by the upstream status code)', () =
   });
 
   describe('tools rejected', () => {
-    it('a 400 that rejects tool calling rotates to a model that supports tools', () => {
-      expect(isRetryableError(
-        http(400, 'Groq API error 400: tool calling is not supported for this model'),
-        { tools },
-      )).toBe(true);
+    // Real 400s providers send when a model cannot take tools.
+    it.each([
+      'Groq API error 400: Tool calling is not supported for model \'llama-3.1-8b-instant\'. Please use a model that supports tool calling.',
+      'OpenRouter API error 400: Endpoint qwen/qwen3-coder:free does not support tools.',
+      'Cohere API error 400: invalid request: tools is not supported for this model',
+      'Google API error 400: * GenerateContentRequest.tools: function declarations are not enabled for models/gemini-2.5-flash-lite',
+      'Google API error 400: Please use the appropriate model for tool use and refer to the function calling documentation.',
+      'GitHub Models API error 400: Unsupported parameter: \'tools\' is not supported with this model.',
+    ])('rotates: %s', (message) => {
+      expect(isRetryableError(http(400, message), { tools })).toBe(true);
     });
 
     it('a 400 naming the tools parameter rotates', () => {
