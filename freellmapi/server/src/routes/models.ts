@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getDb } from '../db/index.js';
 import { hasProvider } from '../providers/index.js';
+import { isVerified } from '../services/verify.js';
 
 export const modelsRouter = Router();
 
@@ -40,6 +41,9 @@ modelsRouter.get('/', (_req: Request, res: Response) => {
     monthlyTokenBudget: m.monthly_token_budget,
     contextWindow: m.context_window,
     enabled: m.enabled === 1,
+    // Observation, unlike `enabled` (an operator decision): answered a recent probe.
+    verified: isVerified(m.verified_at),
+    verifiedAt: m.verified_at ?? null,
     priority: m.priority,
     fallbackEnabled: m.fallback_enabled === 1,
     hasProvider: hasProvider(m.platform),
