@@ -9,7 +9,8 @@ No provider account or network is involved.
 
 It is the shared input for two consumers: the Repair loop (a run whose test
 command fails, then succeeds after one Repair) and the CI end-to-end
-approval/rejection check.
+approval/rejection check. The intended fix travels as DATA — a file plus the
+old and new text — so a scripted model can apply it without an LLM.
 
 Rules for anyone editing the fixture content:
 
@@ -36,6 +37,26 @@ _TEST_TIMEOUT_S = 120
 TEST_COMMAND = ("python", "-m", "pytest", "-q")
 # The one test that fails before the fix, as a pytest node id.
 FAILING_TEST = "tests/test_delivery.py::test_order_at_500_ships_free"
+
+
+@dataclass(frozen=True)
+class IntendedFix:
+    """The fix as data: in ``file`` (repo-relative, POSIX), replace ``old``
+    with ``new``. Both are single-line fragments without a line terminator,
+    so the replacement holds whatever line endings the working tree has."""
+
+    file: str
+    old: str
+    new: str
+    summary: str
+
+
+INTENDED_FIX = IntendedFix(
+    file="shop/delivery.py",
+    old="if order_total > FREE_DELIVERY_FROM:",
+    new="if order_total >= FREE_DELIVERY_FROM:",
+    summary="Free delivery starts AT Rs. 500, not above it: `>` becomes `>=`.",
+)
 
 # Every tracked file of the fixture repo, keyed by its repo-relative POSIX path.
 _FILES: dict[str, str] = {
@@ -113,11 +134,18 @@ def _git(root: Path, *args: str) -> None:
 
 @dataclass(frozen=True)
 class FixtureRepo:
-    """A built fixture: where the repository lives and how to exercise it."""
+    """A built fixture: where the repository lives, how to exercise it, and
+    what a correct Repair looks like."""
 
     path: Path
     test_command: tuple[str, ...]
     failing_test: str
+    intended_fix: IntendedFix
+
+    @property
+    def file_to_change(self) -> Path:
+        """Absolute path of the file the fix edits."""
+        return self.path / self.intended_fix.file
 
 
 def make_fixture(root: Path) -> FixtureRepo:
@@ -144,7 +172,9 @@ def make_fixture(root: Path) -> FixtureRepo:
     _git(root, "config", "core.autocrlf", "false")
     _git(root, "add", "--", *_FILES)
     _git(root, "commit", "--quiet", "-m", "Add the shop package with a delivery-fee rule and tests")
-    return FixtureRepo(path=root, test_command=TEST_COMMAND, failing_test=FAILING_TEST)
+    return FixtureRepo(
+        path=root, test_command=TEST_COMMAND, failing_test=FAILING_TEST, intended_fix=INTENDED_FIX
+    )
 
 
 def run_tests(fixture: FixtureRepo) -> subprocess.CompletedProcess[str]:
@@ -167,3 +197,15 @@ def run_tests(fixture: FixtureRepo) -> subprocess.CompletedProcess[str]:
         env,
         _TEST_TIMEOUT_S,
     )
+
+
+def apply_fix(fixture: FixtureRepo) -> None:
+    """Apply the intended fix to the working tree. Nothing is committed."""
+    target = fixture.file_to_change
+    data = target.read_bytes()
+    old = fixture.intended_fix.old.encode("utf-8")
+    if data.count(old) != 1:
+        raise ValueError(
+            f"expected exactly one occurrence of {fixture.intended_fix.old!r} in {target}"
+        )
+    target.write_bytes(data.replace(old, fixture.intended_fix.new.encode("utf-8")))

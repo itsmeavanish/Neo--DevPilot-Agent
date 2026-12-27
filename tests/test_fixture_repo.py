@@ -14,7 +14,7 @@ import subprocess
 import pytest
 
 from jarvis.security.command_policy import assess_agent_command
-from tests.fixture_repo import make_fixture, run_tests
+from tests.fixture_repo import apply_fix, make_fixture, run_tests
 
 
 def _git(fixture, *args: str) -> str:
@@ -98,3 +98,60 @@ class TestTestCommand:
         run_tests(fixture)
 
         assert _git(fixture, "status", "--porcelain") == ""
+
+
+class TestIntendedFix:
+    def test_makes_all_three_pass(self, tmp_path):
+        fixture = make_fixture(tmp_path)
+
+        apply_fix(fixture)
+        result = run_tests(fixture)
+
+        assert result.returncode == 0
+        assert _tally(result.stdout) == {"passed": 3}
+
+    def test_is_a_one_line_change_to_the_declared_file(self, tmp_path):
+        fixture = make_fixture(tmp_path)
+
+        apply_fix(fixture)
+
+        assert _git(fixture, "diff", "--numstat").splitlines() == [
+            f"1\t1\t{fixture.intended_fix.file}"
+        ]
+
+
+class TestPortability:
+    def test_tracked_files_are_ascii_with_lf_line_endings(self, tmp_path):
+        fixture = make_fixture(tmp_path)
+
+        tracked = _git(fixture, "ls-files").splitlines()
+
+        assert tracked, "the fixture must track its files"
+        for name in tracked:
+            content = (tmp_path / name).read_bytes()
+            assert content.isascii(), name
+            assert b"\r" not in content, name
+
+    def test_ids_and_paths_use_posix_separators(self, tmp_path):
+        fixture = make_fixture(tmp_path)
+
+        assert "\\" not in fixture.failing_test
+        assert "\\" not in fixture.intended_fix.file
+        assert fixture.file_to_change == tmp_path / "shop" / "delivery.py"
+        assert fixture.file_to_change.is_file()
+
+    def test_fix_fragments_carry_no_line_terminator(self, tmp_path):
+        # Keeps the fix applicable to a working tree with LF or with CRLF.
+        fixture = make_fixture(tmp_path)
+
+        assert "\n" not in fixture.intended_fix.old + fixture.intended_fix.new
+
+    def test_the_repo_does_not_give_the_fix_away(self, tmp_path):
+        # A model under Repair has to derive the fix from the failing test.
+        fixture = make_fixture(tmp_path)
+
+        for name in _git(fixture, "ls-files").splitlines():
+            content = (tmp_path / name).read_text(encoding="utf-8")
+            assert fixture.intended_fix.new not in content, name
+            assert ">=" not in content, name
+        assert fixture.intended_fix.old in fixture.file_to_change.read_text(encoding="utf-8")
