@@ -17,6 +17,8 @@ Fixtures are fake, low-entropy placeholders — gitleaks scans this tree too.
 
 import dataclasses
 import json
+from datetime import datetime, timezone
+from enum import IntEnum
 from uuid import uuid4
 
 import pytest
@@ -352,8 +354,29 @@ class TestRedactObj:
         assert redact_obj(Key(api_key=PASSWORD)) == {"api_key": REDACTED}
 
     def test_scalars_pass_through(self):
+        class Level(IntEnum):
+            LOW = 1
+
         assert redact_obj(7) == 7
+        assert redact_obj(1.5) == 1.5
+        assert redact_obj(True) is True
         assert redact_obj(None) is None
+        assert redact_obj(Level.LOW) is Level.LOW  # json writes it as 1, not as its name
+
+    def test_an_object_json_cannot_write_is_redacted_as_its_text(self):
+        """Both consumers serialise with `default=str`, and that text would be
+        written AFTER redaction: an exception in an audit row's detail, say.
+        So the text form is what the object becomes, redacted."""
+        error = RuntimeError(f"clone failed: https://alice:{PASSWORD}@h/r.git")
+
+        assert redact_obj({"error": error}) == {"error": "clone failed: https://alice:[REDACTED]@h/r.git"}
+        assert redact_obj({"at": datetime(2026, 1, 2, tzinfo=timezone.utc)}) == {
+            "at": "2026-01-02 00:00:00+00:00"
+        }
+        # …and serialising it writes exactly that, no str() afterwards.
+        assert json.loads(json.dumps(redact_obj({"error": error}), default=str)) == {
+            "error": "clone failed: https://alice:[REDACTED]@h/r.git"
+        }
 
 
 class TestSerialisedJsonSurvivesRedaction:

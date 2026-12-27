@@ -24,6 +24,7 @@ import dataclasses
 import logging
 import re
 import threading
+import traceback
 from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
 
@@ -378,6 +379,10 @@ def redact_obj(value: Any) -> Any:
     the bare nouns ``token``/``secret`` unless it looks like a credential.
     Keys, numbers, booleans and ``None`` are never touched, so a structure
     that went in comes back with the same shape.
+
+    Anything JSON cannot write (an exception in an audit row's detail, a
+    datetime) becomes its text form, redacted — the very text
+    ``json.dumps(..., default=str)`` would otherwise write *after* redaction.
     """
     if isinstance(value, str):
         return redact(value)
@@ -392,7 +397,9 @@ def redact_obj(value: Any) -> Any:
     model_dump = getattr(value, "model_dump", None)  # pydantic
     if callable(model_dump):
         return redact_obj(model_dump())
-    return value
+    if value is None or isinstance(value, (int, float)):
+        return value  # bool included: it is an int
+    return redact(str(value))
 
 
 def _mask_member(key: object, value: Any) -> Any:
@@ -412,7 +419,9 @@ class RedactingFilter(logging.Filter):
 
     Attach with :func:`install_redaction` — on the emitting logger, where the
     record is fixed before it reaches any handler (pytest's caplog included).
-    Applying it twice is harmless: the placeholder has no secret shape.
+    A traceback is rendered and redacted here too, into the ``exc_text`` cache
+    every formatter reads. Applying the filter twice is harmless: the
+    placeholder has no secret shape.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -420,6 +429,8 @@ class RedactingFilter(logging.Filter):
         redacted = redact(message)
         if redacted != message:
             record.msg, record.args = redacted, ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = redact("".join(traceback.format_exception(*record.exc_info)))
         return True
 
 
