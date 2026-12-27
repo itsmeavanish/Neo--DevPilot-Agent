@@ -42,7 +42,7 @@ describe('Keys API', () => {
   it('POST /api/keys creates a new key', async () => {
     const { status, body } = await request(app, 'POST', '/api/keys', {
       platform: 'groq',
-      key: 'gsk_test123456789',
+      key: 'gsk_fake_groq_key_for_tests',
       label: 'My Groq Key',
     });
 
@@ -56,7 +56,7 @@ describe('Keys API', () => {
     // First create a key
     await request(app, 'POST', '/api/keys', {
       platform: 'groq',
-      key: 'gsk_test123456789',
+      key: 'gsk_fake_groq_key_for_tests',
     });
 
     const { status, body } = await request(app, 'GET', '/api/keys');
@@ -83,7 +83,7 @@ describe('Keys API', () => {
   it('DELETE /api/keys/:id removes a key', async () => {
     const { body: created } = await request(app, 'POST', '/api/keys', {
       platform: 'groq',
-      key: 'gsk_test123456789',
+      key: 'gsk_fake_groq_key_for_tests',
     });
 
     const { status } = await request(app, 'DELETE', `/api/keys/${created.id}`);

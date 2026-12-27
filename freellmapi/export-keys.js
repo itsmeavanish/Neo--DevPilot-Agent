@@ -7,7 +7,7 @@
  *      docker cp <container_id>:/app/server/data/freeapi.db ./freeapi.db
  *
  *   2. Run this script:
- *      ENCRYPTION_KEY=682a53939b6f09531ada7bb13b6f84a68e7e91e95e3f5e14ce4f3418ed428ca5 node export-keys.js
+ *      ENCRYPTION_KEY=<64 hex chars from your .env> node export-keys.js
  *
  *   3. Copy the output JSON and set it as SEED_API_KEYS env var on Render.
  *

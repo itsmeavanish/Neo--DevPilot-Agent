@@ -28,8 +28,9 @@ Open http://localhost:3001, add provider keys on the **Keys** page, then use the
 ## Example API Call
 
 ```bash
+# FREELLM_KEY is the key shown on the Keys page
 curl http://localhost:3001/v1/chat/completions \
-  -H "Authorization: Bearer freellmapi-your-unified-key" \
+  -H "Authorization: Bearer $FREELLM_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "auto",
