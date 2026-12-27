@@ -3,7 +3,7 @@ name = "jarvis"
 version = "2.0.0"
 description = "JARVIS: Autonomous Developer Operating System"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = {text = "MIT"}
 authors = [{name = "DevPilot Team"}]
 keywords = ["ai", "agent", "development", "automation"]
@@ -45,14 +45,14 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true
