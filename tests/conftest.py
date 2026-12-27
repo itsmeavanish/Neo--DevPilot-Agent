@@ -74,3 +74,27 @@ def with_admin_key(monkeypatch, fresh_data_dir):
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The real app's rate limiter
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def untouched_rate_limit_budget():
+    """Start every test with an untouched rate-limit budget.
+
+    Every TestClient request comes from the same IP (`testclient`) and the
+    limiter is a process-global 60-a-minute bucket, so without this the 61st
+    HTTP request anywhere in a session is refused with 429 — whichever test
+    happens to send it, which is not a property of that test. The limiter
+    itself is not under test here; a test of it would build its own
+    `RateLimiter`.
+    """
+    from jarvis.api.middleware.security import get_rate_limiter
+
+    limiter = get_rate_limiter()
+    limiter.minute_requests.clear()
+    limiter.hour_requests.clear()
+    yield

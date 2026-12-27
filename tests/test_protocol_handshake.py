@@ -783,6 +783,27 @@ class TestReregisterNeverStalls:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# The suite against the real app
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestRateLimitBudgetIsPerTest:
+    def test_a_test_starts_with_an_untouched_budget(self):
+        """Every TestClient request comes from one IP (`testclient`), and the
+        limiter is a process-global 60-a-minute bucket: without the reset in
+        conftest, the 61st HTTP request anywhere in a session is refused with
+        429 — whichever test happens to send it. (That was the phone test in
+        TestReregisterFailsOldWaiters, once main carried enough HTTP tests to
+        spend the budget first.) Meaningful in a full-suite run, where the
+        files before this one have made requests; vacuous when run alone."""
+        from jarvis.api.middleware.security import get_rate_limiter
+
+        limiter = get_rate_limiter()
+        assert sum(len(stamps) for stamps in limiter.minute_requests.values()) == 0
+        assert sum(len(stamps) for stamps in limiter.hour_requests.values()) == 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Laptop Agent: `cwd`
 # ─────────────────────────────────────────────────────────────────────────────
 
