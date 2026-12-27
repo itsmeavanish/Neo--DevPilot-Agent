@@ -47,6 +47,10 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   by `protocol_version`. Both sides must negotiate a supported version at `register`.
 - **Capabilities** — the message types an agent handles and the Backend may send to it.
   Negotiated at registration; enforced on both ends.
+- **Typed error** — how the Backend and the Laptop Agent refuse each other: a value with
+  `success: false`, a machine-readable `error_type` (`reason` on a `registration_denied`)
+  and a human-readable `error`. Never a bare string, and never a timeout standing in for a
+  refusal.
 - **Manual terminal** (human channel) — commands typed by the phone user in the IDE
   terminal. Shell semantics, typo-guarded, granted separately on the laptop.
 - **Agent channel** — commands issued by an agent path rather than typed by a human.

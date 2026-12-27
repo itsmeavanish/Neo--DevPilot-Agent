@@ -1,66 +1,39 @@
 /**
- * Probe every enabled model with a minimal request to find broken model IDs.
+ * Probe every enabled model with a minimal request and record which ones
+ * still answer — the "verified" half of the Model catalog.
+ *
+ * This is the same probe the server runs on a schedule (services/verify.ts);
+ * the script simply runs it over the whole catalog, on demand, and prints
+ * every result. Each probe is a real request against the provider's quota.
+ *
  * Usage: npx tsx src/scripts/test-all-models.ts
  */
 import { initDb, getDb } from '../db/index.js';
-import { decrypt } from '../lib/crypto.js';
-import { getProvider } from '../providers/index.js';
+import { verifyModels, type ProbeOutcome } from '../services/verify.js';
 
 initDb();
-const db = getDb();
+const results: ProbeOutcome[] = await verifyModels({ limit: 0, force: true });
 
-interface Row {
-  id: number;
-  platform: string;
-  model_id: string;
-  display_name: string;
-}
-interface Key {
-  encrypted_key: string;
-  iv: string;
-  auth_tag: string;
-}
-
-const models = db.prepare(`
-  SELECT m.id, m.platform, m.model_id, m.display_name
-    FROM models m
+// Probes go through the router, so a model that is on cooldown or out of
+// quota right now is not probed. Say so instead of leaving it unmentioned.
+const probed = new Set(results.map(r => r.modelDbId));
+const skipped = (getDb().prepare(`
+  SELECT m.id, m.platform, m.model_id FROM models m
    WHERE m.enabled = 1
      AND EXISTS (SELECT 1 FROM api_keys k WHERE k.platform = m.platform AND k.enabled = 1)
-   ORDER BY m.intelligence_rank, m.platform
-`).all() as Row[];
-
-const keyStmt = db.prepare(`
-  SELECT encrypted_key, iv, auth_tag FROM api_keys
-   WHERE platform = ? AND enabled = 1 ORDER BY id LIMIT 1
-`);
-
-const results: { row: Row; ok: boolean; ms: number; error?: string; reply?: string }[] = [];
-
-for (const row of models) {
-  const keyRow = keyStmt.get(row.platform) as Key | undefined;
-  if (!keyRow) { results.push({ row, ok: false, ms: 0, error: 'no key' }); continue; }
-  const apiKey = decrypt(keyRow.encrypted_key, keyRow.iv, keyRow.auth_tag);
-  const provider = getProvider(row.platform as any);
-  if (!provider) { results.push({ row, ok: false, ms: 0, error: 'no provider' }); continue; }
-
-  const start = Date.now();
-  try {
-    const res = await provider.chatCompletion(apiKey, [{ role: 'user', content: 'hi' }], row.model_id, { max_tokens: 5 });
-    const raw = res.choices?.[0]?.message?.content;
-    const reply = typeof raw === 'string' ? raw.slice(0, 40) : '';
-    results.push({ row, ok: true, ms: Date.now() - start, reply });
-  } catch (err: any) {
-    results.push({ row, ok: false, ms: Date.now() - start, error: String(err?.message ?? err).slice(0, 200) });
-  }
-}
+   ORDER BY m.platform, m.model_id
+`).all() as Array<{ id: number; platform: string; model_id: string }>).filter(m => !probed.has(m.id));
 
 console.log('\n=== Results ===\n');
 const pad = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + '…' : s.padEnd(n);
 for (const r of results) {
-  const status = r.ok ? '✓' : '✗';
-  console.log(`${status} ${pad(r.row.platform, 12)} ${pad(r.row.model_id, 52)} ${String(r.ms).padStart(5)}ms  ${r.ok ? `"${r.reply}"` : r.error}`);
+  const outcome = r.ok ? `${r.latencyMs}ms` : (r.error ?? 'failed').slice(0, 80);
+  console.log(`${r.ok ? '✓' : '✗'} ${pad(r.platform, 12)} ${pad(r.modelId, 52)} ${outcome}`);
+}
+for (const m of skipped) {
+  console.log(`- ${pad(m.platform, 12)} ${pad(m.model_id, 52)} not probed: on cooldown or out of quota right now`);
 }
 const okCount = results.filter(r => r.ok).length;
-console.log(`\n${okCount}/${results.length} models working\n`);
+console.log(`\n${okCount}/${results.length} probed models are verified (${skipped.length} not probed)\n`);
 
 process.exit(0);

@@ -11,6 +11,7 @@ A leaky source is driven through each of the four emitters:
 Every secret is a fake, low-entropy placeholder (tests/redaction_fixtures.py).
 """
 
+import asyncio
 import json
 
 import pytest
@@ -228,13 +229,16 @@ class TestClaudeCodeRelay:
     ANSWER = "Your service key is freellmapi-[REDACTED]."
 
     def test_tool_results_and_text_from_the_laptop_are_redacted(self, client, no_admin_key, fresh_data_dir):
+        from jarvis.devices import protocol
         from jarvis.devices.agent_registry import get_agent_registry
 
         registry = get_agent_registry()
-        registry.register_agent(
+        asyncio.run(registry.register_agent(  # the handshake is covered elsewhere; it only needs to register
             device_id=DEVICE, hostname="LAPTOP-1", platform="Windows",
             websocket=LaptopFake(registry, self.STREAM_LINES),
-        )
+            protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+            capabilities=protocol.REQUEST_TYPES,
+        ))
         try:
             with client.stream(
                 "POST",

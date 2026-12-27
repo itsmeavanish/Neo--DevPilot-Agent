@@ -12,7 +12,8 @@ import subprocess
 import sys
 import secrets
 import signal
-from datetime import datetime, timezone
+from datetime import datetime
+from enum import Enum
 from pathlib import Path
 # Auto-install dependencies
 for pkg in ["websockets", "psutil"]:
@@ -66,10 +67,62 @@ def get_pairing_code():
     return code
 PAIRING_CODE = get_pairing_code()
 
-# Bump when the agent/server message protocol changes incompatibly.
-# The server logs it (and warns on old agents) but keeps accepting —
-# compatibility is managed per-message, not per-connection.
-PROTOCOL_VERSION = 2
+# ── Protocol ────────────────────────────────────────────────────────────────
+# `register` negotiates the protocol with the server: it refuses any version
+# but its own and only sends the message types declared below. Bump the
+# version with every incompatible change, together with the server's
+# `jarvis.devices.protocol`.
+PROTOCOL_VERSION = 3
+# Shown to the phone/ops in the device list — bump with each agent release.
+AGENT_VERSION = "3.0.0"
+# Every message type this agent handles — sent as its capabilities at
+# `register`. The server sends nothing else. Keep in step with the dispatch
+# table in handle_message(): tests/test_protocol_handshake.py checks both.
+CAPABILITIES = [
+    "ping",
+    "execute",
+    "execute_stream",
+    "directory_list",
+    "project_info",
+    "file_read",
+    "file_write",
+    "file_search",
+    "telemetry_request",
+]
+# Registration denials that retrying can never fix: only a different agent
+# file can register. Anything else may be repaired server-side, so it is
+# retried after the long cool-down.
+_DENIALS_ONLY_AN_UPDATE_FIXES = {
+    "unsupported_protocol",
+    "invalid_registration",
+    "invalid_capabilities",
+    "missing_required_capabilities",
+}
+
+
+class Denial(Enum):
+    """What the reconnect loop does after the server refuses registration."""
+
+    COOLDOWN = "cooldown"  # may be fixed server-side; retried after the long cool-down
+    UPGRADE = "upgrade"    # no retry can ever succeed; only a new agent file can register
+
+
+def build_register_message(hostname, platform_name, device_id, device_token=None) -> dict:
+    """The `register` frame: protocol version, agent version and the message
+    types this agent handles (its capabilities)."""
+    msg = {
+        "type": "register",
+        "hostname": hostname,
+        "platform": platform_name,
+        "device_id": device_id,
+        "pairing_code": device_id,
+        "protocol_version": PROTOCOL_VERSION,
+        "agent_version": AGENT_VERSION,
+        "capabilities": list(CAPABILITIES),
+    }
+    if device_token:
+        msg["device_token"] = device_token
+    return msg
 
 
 def _file_extension(filename: str) -> str:
@@ -237,6 +290,13 @@ async def _kill_and_reap(proc, wait_s: float = 5) -> bool:
         return False
 
 
+async def _pause(seconds: float) -> None:
+    """Wait before the next connection attempt. The one thing the reconnect
+    loop waits on, so a test can replace time here instead of patching
+    asyncio.sleep for the whole process."""
+    await asyncio.sleep(seconds)
+
+
 async def _timeout_report(proc, timeout) -> str:
     """The timeout error, worded only by what is actually known about the
     process: "killed" appears solely when its exit has been confirmed."""
@@ -245,6 +305,98 @@ async def _timeout_report(proc, timeout) -> str:
     if await _kill_and_reap(proc):
         return f"Timeout after {timeout}s (process killed)"
     return f"Timeout after {timeout}s (kill issued; exit not confirmed)"
+
+
+# ── Typed errors ────────────────────────────────────────────────────────────
+# Every failure frame carries `error_type` — for the server to branch on —
+# next to `error`, for a human. The names match the server's own vocabulary
+# (jarvis.devices.protocol) wherever both describe the same thing.
+ERR_INVALID_REQUEST = "invalid_request"     # the message cannot be acted on as sent
+ERR_NOT_FOUND = "not_found"                 # no such file or directory
+ERR_NOT_A_DIRECTORY = "not_a_directory"     # a directory was asked for; a file answered
+ERR_PERMISSION_DENIED = "permission_denied"
+ERR_TOO_LARGE = "too_large"
+ERR_IO_ERROR = "io_error"                   # any other filesystem failure
+ERR_FAILED = "failed"                       # anything else
+ERR_INVALID_CWD = "invalid_cwd"
+ERR_REJECTED_COMMAND = "rejected_command"
+ERR_TIMEOUT = "timeout"
+ERR_SPAWN_FAILED = "spawn_failed"
+ERR_UNAUTHORIZED = "unauthorized"
+ERR_UNSUPPORTED_CAPABILITY = "unsupported_capability"
+
+
+def _failure(error_type: str, error: str, **extra) -> dict:
+    """A typed failure of a command: no output was produced. `error_type` is
+    for the server to branch on, `error` is for a human."""
+    return {
+        "success": False,
+        "error_type": error_type,
+        "error": error,
+        "stdout": "",
+        "stderr": "",
+        "exit_code": -1,
+        **extra,
+    }
+
+
+def _reply_failure(reply_type: str, request_id, error_type: str, error: str, **extra) -> dict:
+    """A typed failure in the shape of the reply it answers: a file
+    operation's result, or an `error` frame for a message that could not be
+    handled at all."""
+    return {
+        "type": reply_type,
+        "request_id": request_id,
+        "success": False,
+        "error_type": error_type,
+        "error": error,
+        **extra,
+    }
+
+
+class _InvalidCwd(ValueError):
+    """The server named a working directory that is not one on this laptop."""
+
+
+def _working_dir(cwd) -> "str | None":
+    """The directory a command must run in, or None for the agent's own.
+
+    Only this laptop can see its own filesystem, so this is where a `cwd` is
+    judged. It has to be absolute — a relative one would resolve against
+    wherever the agent happened to be started, and the autostart task and a
+    manual launch do not start in the same place — and it has to name an
+    existing directory. `~` is expanded here, not on the server. Anything
+    else raises _InvalidCwd: a cwd the server should not have sent is
+    answered, never left to time out.
+    """
+    if cwd is None:
+        return None
+    if not isinstance(cwd, str) or not cwd.strip():
+        raise _InvalidCwd("must be a non-empty path")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in cwd):
+        raise _InvalidCwd("contains control characters")
+    try:
+        path = Path(cwd).expanduser()
+        if not path.is_absolute():
+            raise _InvalidCwd("must be an absolute path")
+        if not path.is_dir():
+            raise _InvalidCwd(f"not an existing directory: {cwd[:256]}")
+    except _InvalidCwd:
+        raise
+    except (RuntimeError, OSError, ValueError) as e:
+        # `~nobody` (no such home), a path the OS rejects outright.
+        raise _InvalidCwd(f"cannot be used as a directory ({e})") from e
+    return str(path)
+
+
+def _spawn_error_type(error: Exception, cwd) -> str:
+    """`invalid_cwd` only when the OS says the directory itself is gone or is
+    not a directory — it can vanish between the check and the spawn. Anything
+    else that fails at spawn (permissions, a missing shell) is not the cwd's
+    doing, even when one was given."""
+    if cwd is not None and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        return ERR_INVALID_CWD
+    return ERR_SPAWN_FAILED
 
 
 class JarvisAgent:
@@ -265,9 +417,8 @@ class JarvisAgent:
         self.hmac_secret = None
         self.capabilities = []
         self.device_token = get_device_token()
-        # Set by connect() when the server rejects our device token — retried
-        # on a long cool-down instead of the fast loop.
-        self.registration_denied = False
+        # Set by connect() when the server refuses registration (a Denial).
+        self.denied = None
         # Serializes WS sends: message handlers run as concurrent tasks, and
         # interleaved partial writes would corrupt the stream.
         self._send_lock = asyncio.Lock()
@@ -279,7 +430,7 @@ class JarvisAgent:
         print(f"[{ts}] [{level}] {_redact_urls(msg)}")
     async def connect(self):
         self.log(f"Connecting to JARVIS server at {self.ws_url} ...")
-        self.registration_denied = False
+        self.denied = None
         try:
             # Generous timeout: the server may be cold-starting (free-tier
             # deploys can take ~60s to answer the first request).
@@ -287,17 +438,10 @@ class JarvisAgent:
                 websockets.connect(self.ws_url, ping_interval=30, close_timeout=10),
                 timeout=75
             )
-            # Send registration message with pairing code
-            reg_msg = {
-                "type": "register",
-                "hostname": self.name,
-                "platform": platform.system(),
-                "device_id": PAIRING_CODE,
-                "pairing_code": PAIRING_CODE,
-                "protocol_version": PROTOCOL_VERSION,
-            }
-            if self.device_token:
-                reg_msg["device_token"] = self.device_token
+            # Negotiate the protocol: version, agent version, capabilities.
+            reg_msg = build_register_message(
+                self.name, platform.system(), PAIRING_CODE, self.device_token
+            )
             await self.ws.send(json.dumps(reg_msg))
             # Wait for confirmation
             response = await asyncio.wait_for(self.ws.recv(), timeout=5)
@@ -305,6 +449,7 @@ class JarvisAgent:
             if data.get("type") == "registered":
                 self.session_token = data.get("session_token")
                 self.hmac_secret = data.get("hmac_secret")
+                # The server echoes the capabilities it will hold us to.
                 self.capabilities = data.get("capabilities", [])
                 new_token = data.get("device_token")
                 if new_token:
@@ -312,18 +457,13 @@ class JarvisAgent:
                     self.device_token = new_token
                     self.log("Device token issued by server and saved to ~/.jarvis/device_token", "INFO")
                 hmac_status = "HMAC enabled" if self.hmac_secret else "no HMAC"
-                self.log(f"Connected! {data.get('message', '')} ({hmac_status})", "SUCCESS")
+                self.log(
+                    f"Connected! protocol {data.get('protocol_version', PROTOCOL_VERSION)}, "
+                    f"agent {AGENT_VERSION}, {len(self.capabilities)} capabilities "
+                    f"({hmac_status})", "SUCCESS")
                 return True
             elif data.get("type") == "registration_denied":
-                self.registration_denied = True
-                self.log(f"REGISTRATION DENIED: {data.get('message', data.get('reason', 'unknown reason'))}", "ERROR")
-                self.log(
-                    "The server has pinned this pairing code to another device enrollment. "
-                    "Ask the server admin to clear it (DELETE /api/v1/ws/agents/"
-                    f"{PAIRING_CODE}/credentials) or generate a fresh pairing code and "
-                    "delete ~/.jarvis/pairing_code to re-pair.",
-                    "ERROR",
-                )
+                self._report_denial(data)
                 return False
             else:
                 self.log(f"Registration failed: {data}", "ERROR")
@@ -341,23 +481,43 @@ class JarvisAgent:
         async with self._send_lock:
             await self.ws.send(json.dumps(payload))
 
-    async def send_status(self):
-        status = {
-            "type": "status",
-            "hostname": platform.node(),
-            "platform": platform.system(),
-            "cpu_percent": psutil.cpu_percent(),
-            "memory_percent": psutil.virtual_memory().percent,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        await self._send(status)
+    def _report_denial(self, data: dict):
+        """The server refused registration. Say why in the operator's terms
+        and remember whether retrying could ever change the answer."""
+        reason = data.get("reason") or "unknown"
+        self.denied = (
+            Denial.UPGRADE if reason in _DENIALS_ONLY_AN_UPDATE_FIXES else Denial.COOLDOWN
+        )
+        self.log(f"REGISTRATION DENIED ({reason}): {data.get('message', '')}", "ERROR")
+        if reason == "unsupported_protocol":
+            self.log(
+                f"This agent ({AGENT_VERSION}) speaks protocol {PROTOCOL_VERSION}; "
+                f"the server speaks {data.get('supported', [])}.", "ERROR")
+            self.log(f"Get a newer agent: {data.get('upgrade_url', '(no upgrade URL given)')}", "ERROR")
+        elif reason == "device-token-mismatch":
+            self.log(
+                "The server has pinned this pairing code to another device enrollment. "
+                "Restore ~/.jarvis/device_token, or ask the server admin to clear it "
+                f"(DELETE /api/v1/ws/agents/{PAIRING_CODE}/credentials), or pair again "
+                "with a fresh code.", "ERROR")
+        else:
+            self.log(
+                f"The server refused this agent ({AGENT_VERSION}) as it is. "
+                "Update the agent and restart it.", "ERROR")
+
     async def execute(self, cmd, timeout=120, cwd=None):
+        """Run a shell command, optionally inside `cwd` (a directory on this
+        laptop). Failures are typed: `error_type` says which kind."""
         self.log(f"Running: {cmd[:60]}...")
         # Defense in depth: the server canonicalizes agent commands, but
         # this agent never trusts the channel blindly. Embedded control
         # characters are refused outright.
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
-            return {"success": False, "error": "Rejected: control characters in command", "stdout": "", "stderr": "", "exit_code": -1}
+            return _failure(ERR_REJECTED_COMMAND, "Rejected: control characters in command")
+        try:
+            workdir = _working_dir(cwd)
+        except _InvalidCwd as e:
+            return _failure(ERR_INVALID_CWD, f"Invalid cwd: {e}")
         proc = None
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -365,7 +525,7 @@ class JarvisAgent:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
-                cwd=cwd,
+                cwd=workdir,
                 **_OWN_SESSION,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
@@ -377,19 +537,24 @@ class JarvisAgent:
             }
         except asyncio.TimeoutError:
             error = await _timeout_report(proc, timeout)
-            return {"success": False, "error": error, "stdout": "", "stderr": "", "exit_code": -1}
+            return _failure(ERR_TIMEOUT, error)
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 await _kill_and_reap(proc)
-            return {"success": False, "error": str(e), "stdout": "", "stderr": "", "exit_code": -1}
+            return _failure(_spawn_error_type(e, cwd), str(e))
 
-    async def execute_stream(self, cmd, timeout=300, request_id=None):
+    async def execute_stream(self, cmd, timeout=300, request_id=None, cwd=None):
         """Streaming variant of execute: emit stream_chunk per stdout line and
         a final stream_end. Used by the Claude Code relay for live output."""
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": "Rejected: control characters",
-                              "exit_code": -1, "stderr": ""})
+                              **_failure(ERR_REJECTED_COMMAND, "Rejected: control characters")})
+            return
+        try:
+            workdir = _working_dir(cwd)
+        except _InvalidCwd as e:
+            await self._send({"type": "stream_end", "request_id": request_id,
+                              **_failure(ERR_INVALID_CWD, f"Invalid cwd: {e}")})
             return
         proc = None
         try:
@@ -398,6 +563,7 @@ class JarvisAgent:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
+                cwd=workdir,
                 **_OWN_SESSION,
             )
             stderr_task = asyncio.create_task(proc.stderr.read())
@@ -431,13 +597,12 @@ class JarvisAgent:
         except asyncio.TimeoutError:
             error = await _timeout_report(proc, timeout)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": error,
-                              "exit_code": -1, "stderr": ""})
+                              **_failure(ERR_TIMEOUT, error)})
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 await _kill_and_reap(proc)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": str(e), "exit_code": -1, "stderr": ""})
+                              **_failure(_spawn_error_type(e, cwd), str(e))})
 
     async def _reply_directory_list(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
@@ -449,26 +614,16 @@ class JarvisAgent:
             pass
 
         if not path.exists():
-            await self._send({
-                "type": "directory_listing",
-                "request_id": request_id,
-                "success": False,
-                "error": f"Path not found: {raw}",
-                "path": raw,
-                "files": [],
-                "count": 0,
-            })
+            await self._send(_reply_failure(
+                "directory_listing", request_id, ERR_NOT_FOUND, f"Path not found: {raw}",
+                path=raw, files=[], count=0,
+            ))
             return
         if not path.is_dir():
-            await self._send({
-                "type": "directory_listing",
-                "request_id": request_id,
-                "success": False,
-                "error": f"Not a directory: {path}",
-                "path": str(path),
-                "files": [],
-                "count": 0,
-            })
+            await self._send(_reply_failure(
+                "directory_listing", request_id, ERR_NOT_A_DIRECTORY, f"Not a directory: {path}",
+                path=str(path), files=[], count=0,
+            ))
             return
 
         files_out = []
@@ -493,15 +648,10 @@ class JarvisAgent:
                 except (OSError, PermissionError):
                     continue
         except PermissionError:
-            await self._send({
-                "type": "directory_listing",
-                "request_id": request_id,
-                "success": False,
-                "error": "Permission denied",
-                "path": str(path),
-                "files": [],
-                "count": 0,
-            })
+            await self._send(_reply_failure(
+                "directory_listing", request_id, ERR_PERMISSION_DENIED, "Permission denied",
+                path=str(path), files=[], count=0,
+            ))
             return
 
         await self._send({
@@ -520,55 +670,31 @@ class JarvisAgent:
         path = Path(raw).expanduser()
 
         if not path.exists() or not path.is_file():
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "content": "",
-                        "lines": 0,
-                        "language": "text",
-                        "size": 0,
-                        "error": f"File not found: {raw}",
-                    })
+            await self._send(_reply_failure(
+                "file_content", request_id, ERR_NOT_FOUND, f"File not found: {raw}",
+                path=raw, content="", lines=0, language="text", size=0,
+            ))
             return
 
         try:
             size = path.stat().st_size
         except OSError as e:
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": str(e),
-                    })
+            await self._send(_reply_failure("file_content", request_id, ERR_IO_ERROR, str(e), path=raw))
             return
 
         if size > 5 * 1024 * 1024:
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": str(path),
-                        "content": "",
-                        "lines": 0,
-                        "language": _detect_language(str(path)),
-                        "size": size,
-                        "error": "File too large (>5MB)",
-                    })
+            await self._send(_reply_failure(
+                "file_content", request_id, ERR_TOO_LARGE, "File too large (>5MB)",
+                path=str(path), content="", lines=0, language=_detect_language(str(path)), size=size,
+            ))
             return
 
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": str(path),
-                        "error": str(e),
-                    })
+            await self._send(_reply_failure(
+                "file_content", request_id, ERR_IO_ERROR, str(e), path=str(path),
+            ))
             return
 
         all_lines = text.splitlines(keepends=True)
@@ -610,13 +736,9 @@ class JarvisAgent:
         create_backup = bool(data.get("create_backup", True))
 
         if content is None:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": "content is required",
-                    })
+            await self._send(_reply_failure(
+                "file_result", request_id, ERR_INVALID_REQUEST, "content is required", path=raw,
+            ))
             return
 
         path = Path(raw).expanduser()
@@ -627,13 +749,9 @@ class JarvisAgent:
 
         blocked = self._path_write_blocked(path)
         if blocked:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": blocked,
-                    })
+            await self._send(_reply_failure(
+                "file_result", request_id, ERR_PERMISSION_DENIED, blocked, path=raw,
+            ))
             return
 
         backup_path = None
@@ -658,33 +776,24 @@ class JarvisAgent:
                         "bytes_written": nbytes,
                     })
         except PermissionError:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": str(path),
-                        "error": "Permission denied",
-                    })
+            await self._send(_reply_failure(
+                "file_result", request_id, ERR_PERMISSION_DENIED, "Permission denied", path=str(path),
+            ))
         except OSError as e:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": str(e),
-                    })
+            await self._send(_reply_failure("file_result", request_id, ERR_IO_ERROR, str(e), path=raw))
 
     async def _reply_project_info(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
         path = Path(raw).expanduser()
-        if not path.exists() or not path.is_dir():
-            await self._send({
-                        "type": "project_info_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": f"Path not found: {raw}",
-                    })
+        if not path.exists():
+            await self._send(_reply_failure(
+                "project_info_result", request_id, ERR_NOT_FOUND, f"Path not found: {raw}", path=raw,
+            ))
+            return
+        if not path.is_dir():
+            await self._send(_reply_failure(
+                "project_info_result", request_id, ERR_NOT_A_DIRECTORY, f"Not a directory: {raw}", path=raw,
+            ))
             return
 
         p = path
@@ -735,26 +844,18 @@ class JarvisAgent:
         file_pattern = data.get("file_pattern")  # e.g. "*.py"
 
         if not query:
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": "Empty search query",
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_INVALID_REQUEST, "Empty search query",
+                results=[], total_matches=0,
+            ))
             return
 
         path = Path(search_path).expanduser()
         if not path.exists():
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": f"Path not found: {search_path}",
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_NOT_FOUND, f"Path not found: {search_path}",
+                results=[], total_matches=0,
+            ))
             return
 
         results = []
@@ -836,24 +937,15 @@ class JarvisAgent:
                     })
 
         except asyncio.TimeoutError:
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": "Search timed out after 30s",
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_TIMEOUT, "Search timed out after 30s",
+                results=[], total_matches=0,
+            ))
             return
         except Exception as e:
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": str(e),
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_FAILED, str(e), results=[], total_matches=0,
+            ))
             return
 
         await self._send({
@@ -875,12 +967,9 @@ class JarvisAgent:
                 self.log(f"Unauthorized message received (invalid token): {msg_type}", "ERROR")
                 # Still reply with an error if there's a request_id
                 if request_id:
-                    await self._send({
-                        "type": "error",
-                        "request_id": request_id,
-                        "success": False,
-                        "error": "Unauthorized: invalid session token"
-                    })
+                    await self._send(_reply_failure(
+                        "error", request_id, ERR_UNAUTHORIZED, "Unauthorized: invalid session token",
+                    ))
                 return
 
             if msg_type == "ping":
@@ -901,10 +990,8 @@ class JarvisAgent:
                     data.get("command", ""),
                     data.get("timeout", 300),
                     request_id=request_id,
+                    cwd=data.get("cwd"),
                 )
-
-            elif msg_type == "status_request":
-                await self.send_status()
 
             elif msg_type == "directory_list":
                 await self._reply_directory_list(data, request_id)
@@ -923,6 +1010,16 @@ class JarvisAgent:
 
             elif msg_type == "telemetry_request":
                 await self._reply_telemetry(request_id)
+
+            else:
+                # Capabilities hold on this end too: the server promised to
+                # send only what this agent declared at register.
+                self.log(f"Refusing message type this agent does not handle: {msg_type}", "WARN")
+                if request_id:
+                    await self._send(_reply_failure(
+                        "error", request_id, ERR_UNSUPPORTED_CAPABILITY,
+                        f"Agent {AGENT_VERSION} does not handle '{msg_type}'",
+                    ))
 
         except Exception as e:
             self.log(f"Error: {e}", "ERROR")
@@ -975,12 +1072,19 @@ class JarvisAgent:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def _wait_until_stopped(self):
+        """Idle until the process is stopped. Deliberately not an exit: the
+        agent's launcher restarts an exited agent every 10 seconds, which
+        would turn "stop retrying" into a tight retry loop."""
+        await asyncio.Event().wait()
+
     async def run(self):
         print("\n" + "="*50)
         print("       JARVIS Remote Agent")
         print("="*50)
         print(f"Laptop: {self.name}")
         print(f"Server: {SERVER_URL}")
+        print(f"Agent: {AGENT_VERSION} (protocol {PROTOCOL_VERSION})")
         print("="*50)
         print("")
         print("  YOUR PAIRING CODE:")
@@ -1008,8 +1112,19 @@ class JarvisAgent:
                     self.log("Connection closed by server. Reconnecting...", "WARN")
                 else:
                     failures += 1
-                    if self.registration_denied:
-                        # Will not fix itself in seconds — long cool-down.
+                    if self.denied is Denial.UPGRADE:
+                        # No retry can change the answer: only a different
+                        # agent file can register. Stop asking — see
+                        # _wait_until_stopped for why that means idling, not exiting.
+                        self.log(
+                            "This agent version cannot register with the server. "
+                            "NOT retrying — update jarvis_agent.py and restart the agent.",
+                            "ERROR",
+                        )
+                        self.running = False
+                        await self._wait_until_stopped()
+                        break
+                    if self.denied is Denial.COOLDOWN:
                         delay = 300.0
                     elif failures <= 3:
                         delay = 5.0
@@ -1037,7 +1152,7 @@ class JarvisAgent:
 
             if self.running and delay > 0:
                 try:
-                    await asyncio.sleep(delay)
+                    await _pause(delay)
                 except KeyboardInterrupt:
                     self.running = False
 

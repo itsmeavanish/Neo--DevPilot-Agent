@@ -3,6 +3,7 @@ Phase 0 security boundary tests: pairing/device-token auth, WS API-key gate,
 phone↔device binding, CORS/docs lockdown.
 """
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -76,7 +77,16 @@ class TestDeviceCredentials:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _register_msg(token=None):
-    msg = {"type": "register", "hostname": "TEST-LAPTOP", "platform": "Windows"}
+    """A protocol-3 register message (the handshake is covered in
+    test_protocol_handshake.py; here it only needs to negotiate)."""
+    msg = {
+        "type": "register",
+        "hostname": "TEST-LAPTOP",
+        "platform": "Windows",
+        "protocol_version": 3,
+        "agent_version": "test",
+        "capabilities": ["ping"],
+    }
     if token:
         msg["device_token"] = token
     return msg
@@ -151,9 +161,11 @@ class TestAgentDeviceTokenGate:
         from jarvis.devices import device_credentials as dc
         dc.enroll("EE33FF", "REAL-LAPTOP")
         with client.websocket_connect("/api/v1/ws/agents/EE33FF") as ws:
-            ws.send_text(json.dumps({"type": "register", "hostname": "ATTACKER", "platform": "Linux"}))
+            # A valid protocol-3 handshake with someone else's hostname, no token.
+            ws.send_text(json.dumps({**_register_msg(), "hostname": "ATTACKER", "platform": "Linux"}))
             resp = json.loads(ws.receive_text())
             assert resp["type"] == "registration_denied"
+            assert resp["reason"] == "device-token-mismatch"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -181,8 +193,15 @@ class TestPhoneDeviceBinding:
         m, phone_id, own_code = self._verified_session()
         # Two agents online: the phone's own + someone else's
         reg = get_agent_registry()
-        reg.register_agent(own_code, "MY-LAPTOP", "Windows", websocket=object())
-        reg.register_agent("ZZZZ99", "FOREIGN", "Linux", websocket=object())
+
+        def register(device_id, hostname, platform):
+            asyncio.run(reg.register_agent(
+                device_id=device_id, hostname=hostname, platform=platform, websocket=object(),
+                protocol_version=3, agent_version="test", capabilities=["ping"],
+            ))
+
+        register(own_code, "MY-LAPTOP", "Windows")
+        register("ZZZZ99", "FOREIGN", "Linux")
         resp = client.get(f"/api/v1/pairing/devices?phone_id={phone_id}")
         assert resp.status_code == 200
         devices = resp.json()["devices"]

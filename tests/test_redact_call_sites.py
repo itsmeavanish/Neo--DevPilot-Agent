@@ -128,10 +128,17 @@ class FakeWS:
         pass
 
 
-def _registered(registry, device_id=DEVICE):
-    return registry.register_agent(
-        device_id=device_id, hostname="LAPTOP-1", platform="Windows", websocket=FakeWS()
-    )
+def _registered(registry, device_id=DEVICE, websocket=None):
+    """A negotiated agent in `registry` — the handshake itself is covered by
+    test_protocol_handshake.py; here it only needs to register."""
+    from jarvis.devices import protocol
+
+    return asyncio.run(registry.register_agent(
+        device_id=device_id, hostname="LAPTOP-1", platform="Windows",
+        websocket=websocket if websocket is not None else FakeWS(),
+        protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+        capabilities=protocol.REQUEST_TYPES,
+    ))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -242,9 +249,7 @@ class TestEveryLogRecordIsRedacted:
         from jarvis.devices.agent_registry import AgentRegistry
 
         registry = AgentRegistry()
-        registry.register_agent(
-            device_id=DEVICE, hostname="LAPTOP-1", platform="Windows", websocket=FakeWS(registry)
-        )
+        _registered(registry, websocket=FakeWS(registry))
         jarvis_logs.clear()
 
         asyncio.run(registry.send_command_to_agent(DEVICE, curl_user(f"alice:{PASSWORD}"), timeout=5))
@@ -263,7 +268,7 @@ class TestEveryLogRecordIsRedacted:
         assert f"Agent registered: LAPTOP-1 ({DEVICE}) on Windows" in jarvis_logs.text
         assert f"Agent unregistered: {DEVICE}" in jarvis_logs.text
 
-    def test_reregistering_closes_the_old_connection(self, jarvis_logs):
+    def test_reregistering_names_the_superseded_device(self, jarvis_logs):
         from jarvis.devices.agent_registry import AgentRegistry
 
         registry = AgentRegistry()
@@ -271,18 +276,7 @@ class TestEveryLogRecordIsRedacted:
         jarvis_logs.clear()
         _registered(registry)  # same device connects again
 
-        assert f"Closing old agent connection for {DEVICE} before registering new one" in jarvis_logs.text
-
-    def test_error_closing_the_old_websocket_is_logged_with_its_device(self, jarvis_logs):
-        from jarvis.devices.agent_registry import AgentRegistry
-
-        registry = AgentRegistry()
-        _registered(registry)
-        registry.agents[DEVICE].websocket = None  # no send target: the close raises
-
-        _registered(registry)
-
-        assert f"Error closing old websocket for {DEVICE}:" in jarvis_logs.text
+        assert f"Agent {DEVICE} re-registered: superseding its previous connection" in jarvis_logs.text
 
     def test_a_logger_created_tomorrow_is_covered_too(self, jarvis_logs):
         _say("jarvis.test.brand_new", f"clone failed for https://alice:{PASSWORD}@h/r.git")
@@ -478,7 +472,11 @@ class TestPairingLogLines:
 
 
 def _register(ws, token=None):
-    message = {"type": "register", "hostname": "LAPTOP-1", "platform": "Windows"}
+    """Send a protocol-3 register message and return the server's reply."""
+    message = {
+        "type": "register", "hostname": "LAPTOP-1", "platform": "Windows",
+        "protocol_version": 3, "agent_version": "test", "capabilities": ["ping"],
+    }
     if token:
         message["device_token"] = token
     ws.send_text(json.dumps(message))
@@ -494,16 +492,26 @@ class TestAgentWebSocketLogLines:
         assert f"Agent connection attempt: {DEVICE} (path='e69b43')" in jarvis_logs.text
         assert f"Agent disconnected: {DEVICE}" in jarvis_logs.text
 
-    def test_denied_registration_names_the_device_and_no_secret(self, client, no_admin_key, jarvis_logs):
+    def test_denied_registration_names_the_device_and_no_secret(
+        self, client, no_admin_key, fresh_data_dir, jarvis_logs
+    ):
         from jarvis.devices import device_credentials
 
         device_credentials.enroll(DEVICE, "LAPTOP-1")  # pinned: the code alone is no longer enough
         jarvis_logs.clear()
         with client.websocket_connect("/api/v1/ws/agents/E69B43") as ws:
-            ws.send_text(json.dumps({"type": "register", "hostname": "IMPOSTOR", "platform": "Windows"}))
+            ws.send_text(json.dumps({
+                "type": "register", "hostname": "IMPOSTOR", "platform": "Windows",
+                "protocol_version": 3, "agent_version": "test", "capabilities": ["ping"],
+            }))
             assert json.loads(ws.receive_text())["type"] == "registration_denied"
 
-        assert f"Rejected registration for known device {DEVICE}: missing/invalid device token" in jarvis_logs.text
+        assert f"Rejected registration for {DEVICE}: device-token-mismatch" in jarvis_logs.text
+        # The denial is audited too: the row still says which laptop, and carries no token.
+        (row,) = _audit_rows(fresh_data_dir)
+        assert row["action"] == "agent_registration_denied"
+        assert row["pairing_code"] == DEVICE
+        assert row["success"] is False
 
     def test_missing_api_key_rejection_names_the_device(self, client, with_admin_key, jarvis_logs):
         with client.websocket_connect("/api/v1/ws/agents/E69B43") as ws:

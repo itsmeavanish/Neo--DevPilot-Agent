@@ -6,9 +6,15 @@ Agents connect via WebSocket to receive commands and send status updates.
 Connection gates (in order):
   1. API key (header or query param) — WS handshakes bypass the HTTP
      middleware, so it is enforced here.
-  2. Device token on registration — a device that has enrolled before must
+  2. Protocol negotiation (`register`) — version and declared capabilities
+     are parsed once, by `jarvis.devices.protocol`; an unsupported protocol
+     is refused before anything with a side effect happens.
+  3. Device token on registration — a device that has enrolled before must
      present the token it was issued; a bare pairing code can no longer
      steal an established laptop's session.
+
+After registration the Backend only sends an agent the message types it
+declared (its capabilities) — see `AgentRegistry`.
 """
 
 import json
@@ -18,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocketDisconnect, WebS
 from pydantic import BaseModel, Field
 
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
-from jarvis.devices import device_credentials
+from jarvis.devices import device_credentials, protocol
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
 
@@ -29,6 +35,32 @@ router = APIRouter(prefix="/ws", tags=["WebSocket"])
 
 def _norm_id(device_id: str) -> str:
     return device_id.strip().upper()
+
+
+async def _deny_registration(
+    websocket: WebSocket,
+    device_id: str,
+    denial: protocol.RegistrationDenied,
+    detail: dict | None = None,
+) -> None:
+    """Refuse a handshake the same way every time: audit it, tell the agent
+    why (typed `registration_denied`), close 1008."""
+    from jarvis.security.audit import audit_log
+
+    audit_log(
+        "agent_registration_denied",
+        pairing_code=device_id,
+        detail={"reason": denial.reason, "message": denial.message, **(detail or {})},
+        success=False,
+    )
+    logger.warning(
+        "Rejected registration for %s: %s (%s)", device_id, denial.reason, denial.message
+    )
+    try:
+        await websocket.send_text(json.dumps(denial.to_wire()))
+        await websocket.close(code=1008, reason=denial.reason)
+    except Exception as e:
+        logger.debug("Could not deliver registration denial to %s: %s", device_id, e)
 
 
 @router.websocket("/agents/{device_id}")
@@ -55,84 +87,99 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
 
     try:
         await websocket.accept()
-        logger.info(f"Agent connection attempt: {did} (path={device_id!r})")
+        logger.info("Agent connection attempt: %s (path=%.64r)", did, device_id)
 
-        # Wait for registration message
-        registration_msg = await websocket.receive_text()
-        reg_data = json.loads(registration_msg)
+        # Wait for the registration frame. Read it raw: a peer can send
+        # anything first — binary, oversized, not JSON — and every bit of it
+        # is refused by protocol.parse_registration_frame with a typed denial.
+        first = await websocket.receive()
+        if first["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(first.get("code", 1000))
+        outcome = protocol.parse_registration_frame(first.get("text"))
 
-        if reg_data.get("type") != "register":
-            await websocket.send_text(json.dumps({
-                "error": "First message must be registration"
-            }))
-            await websocket.close()
+        # Gate 2: protocol negotiation. It runs before anything with a side
+        # effect: an agent refused here is neither enrolled (it would never
+        # receive the one-time token) nor registered.
+        if isinstance(outcome, protocol.RegistrationDenied):
+            await _deny_registration(websocket, did, outcome)
             return
+        reg = outcome
+        hostname, platform = reg.hostname, reg.platform
 
-        # Register the agent
-        hostname = reg_data.get("hostname", "unknown")
-        platform = reg_data.get("platform", "unknown")
-        presented_token = reg_data.get("device_token")
-
-        # Gate 2: device credential. A known (already-enrolled) device must
+        # Gate 3: device credential. A known (already-enrolled) device must
         # present the token it was issued at enrollment.
         from jarvis.security.audit import audit_log
 
         fresh_device_token = None
-        if device_credentials.known(did):
-            if presented_token and device_credentials.verify(did, presented_token):
-                device_credentials.touch(did, hostname)
+        try:
+            if device_credentials.known(did):
+                if reg.device_token and device_credentials.verify(did, reg.device_token):
+                    device_credentials.touch(did, hostname)
+                else:
+                    await _deny_registration(
+                        websocket,
+                        did,
+                        protocol.RegistrationDenied(
+                            reason=protocol.DEVICE_TOKEN_MISMATCH,
+                            message=(
+                                "This pairing code is already pinned to a device. "
+                                "Restore that device's token file, or ask the admin to clear the "
+                                "credential (DELETE /api/v1/ws/agents/{device_id}/credentials), "
+                                "or pair again with a fresh code."
+                            ),
+                        ),
+                        detail={"hostname": hostname},
+                    )
+                    return
             else:
+                fresh_device_token = device_credentials.enroll(did, hostname)
                 audit_log(
-                    "agent_registration_denied",
+                    "agent_enrolled",
                     pairing_code=did,
-                    detail={"reason": "device-token-mismatch", "hostname": hostname},
-                    success=False,
+                    detail={"hostname": hostname, "platform": platform},
+                    success=True,
                 )
-                logger.warning(
-                    "Rejected registration for known device %s: missing/invalid device token", did
-                )
-                await websocket.send_text(json.dumps({
-                    "type": "registration_denied",
-                    "reason": "device-token-mismatch",
-                    "message": (
-                        "This pairing code is already pinned to a device. "
-                        "Restore that device's token file, or ask the admin to clear the "
-                        "credential (DELETE /api/v1/ws/agents/{device_id}/credentials), "
-                        "or pair again with a fresh code."
-                    ),
-                }))
-                await websocket.close(code=1008, reason="device-token-mismatch")
-                return
-        else:
-            fresh_device_token = device_credentials.enroll(did, hostname)
-            audit_log(
-                "agent_enrolled",
-                pairing_code=did,
-                detail={"hostname": hostname, "platform": platform},
-                success=True,
+
+            agent = await registry.register_agent(
+                device_id=did,
+                hostname=hostname,
+                platform=platform,
+                websocket=websocket,
+                protocol_version=reg.protocol_version,
+                agent_version=reg.agent_version,
+                capabilities=reg.capabilities,
             )
 
-        agent = registry.register_agent(
-            device_id=did,
-            hostname=hostname,
-            platform=platform,
-            websocket=websocket
-        )
-
-        # Send confirmation with HMAC secret for message signing
-        confirmation = {
-            "type": "registered",
-            "device_id": did,
-            "message": f"Welcome {hostname}",
-            "session_token": agent.session_token,
-            "hmac_secret": agent.hmac_secret,
-            "capabilities": ["shell", "read_fs", "write_fs", "git", "network"]
-        }
-        if fresh_device_token is not None:
-            # Issued exactly once — the agent must persist it and present it
-            # on every future registration.
-            confirmation["device_token"] = fresh_device_token
-        await websocket.send_text(json.dumps(confirmation))
+            # Send confirmation with HMAC secret for message signing. The
+            # capabilities are the agent's own declaration, echoed back.
+            confirmation = {
+                "type": "registered",
+                "device_id": did,
+                "message": f"Welcome {hostname}",
+                "session_token": agent.session_token,
+                "hmac_secret": agent.hmac_secret,
+                "protocol_version": protocol.PROTOCOL_VERSION,
+                "capabilities": sorted(agent.capabilities),
+            }
+            if fresh_device_token is not None:
+                # Issued exactly once — the agent must persist it and present it
+                # on every future registration.
+                confirmation["device_token"] = fresh_device_token
+            await websocket.send_text(json.dumps(confirmation))
+        except BaseException as exc:
+            # Enrolling and telling the agent are one step. The token is shown
+            # exactly once, in the frame that just failed to go out (or was
+            # cancelled); an enrollment the agent never learned about would
+            # lock the laptop out as device-token-mismatch for good.
+            if fresh_device_token is not None:
+                device_credentials.remove(did)
+                audit_log(
+                    "agent_enrolled_rolled_back",
+                    pairing_code=did,
+                    detail={"hostname": hostname, "cause": type(exc).__name__},
+                    success=False,
+                )
+            raise
 
         logger.info(f"Agent {hostname} registered successfully (HMAC enabled)")
 
@@ -159,25 +206,14 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
                 registry.update_heartbeat(did)
                 logger.debug(f"Heartbeat from {hostname}")
 
-            elif msg_type in ["stream_chunk", "stream_end"]:
+            elif msg_type in protocol.STREAM_TYPES:
                 registry.handle_stream_message(did, message)
 
-            elif msg_type in [
-                "result",
-                "command_response",
-                "file_content",
-                "file_result",
-                "directory_listing",
-                "project_info_result",
-                "telemetry_result",
-                "search_result",
-            ]:
-                registry.handle_agent_response(did, message)
-                logger.debug(f"Command response from {hostname}")
-
-            elif msg_type == "error":
-                error = message.get("error")
-                logger.warning(f"Agent error from {hostname}: {error}")
+            elif msg_type in protocol.RESPONSE_TYPES:
+                if msg_type == "error":
+                    logger.warning(f"Agent error from {hostname}: {message.get('error')}")
+                else:
+                    logger.debug(f"Command response from {hostname}")
                 registry.handle_agent_response(did, message)
 
             else:
@@ -245,6 +281,7 @@ async def execute_on_agent(device_id: str, request: dict):
 
     command = request.get("command")
     timeout = request.get("timeout", 60)
+    cwd = request.get("cwd")
 
     if not command or not isinstance(command, str):
         return {
@@ -265,13 +302,14 @@ async def execute_on_agent(device_id: str, request: dict):
     result = await registry.send_command_to_agent(
         device_id.strip().upper(),
         command,
-        timeout
+        timeout,
+        cwd=cwd,
     )
 
     audit_log(
         "direct_execute",
         pairing_code=device_id,
-        detail={"command": command, "timeout": timeout},
+        detail={"command": command, "timeout": timeout, "cwd": cwd},
         success=bool(result.get("success")),
     )
     return result
@@ -344,6 +382,7 @@ async def agent_fs_list(device_id: str, body: FsListBody) -> dict[str, Any]:
             "files": [],
             "count": 0,
             "error": err,
+            "error_type": raw.get("error_type"),
         }
     files = raw.get("files") or []
     return {
@@ -380,6 +419,7 @@ async def agent_fs_read(device_id: str, body: FsReadBody) -> dict[str, Any]:
             "language": "text",
             "size": 0,
             "error": raw.get("error") or "Failed to read file",
+            "error_type": raw.get("error_type"),
         }
     return {
         "path": raw.get("path") or body.path,
@@ -415,6 +455,7 @@ async def agent_fs_write(device_id: str, body: FsWriteBody) -> dict[str, Any]:
             "success": False,
             "path": body.path,
             "message": raw.get("error") or "Failed to write file",
+            "error_type": raw.get("error_type"),
             "backup_path": raw.get("backup_path"),
         }
     return {
@@ -450,6 +491,7 @@ async def agent_fs_info(device_id: str, body: FsInfoBody) -> dict[str, Any]:
             "has_package_json": False,
             "has_requirements": False,
             "error": raw.get("error") or "Failed to read project info",
+            "error_type": raw.get("error_type"),
         }
     return {
         "path": raw.get("path") or body.path,
@@ -497,6 +539,7 @@ async def agent_fs_search(device_id: str, body: FsSearchBody) -> dict[str, Any]:
             "results": [],
             "total_matches": 0,
             "error": raw.get("error") or "Search failed",
+            "error_type": raw.get("error_type"),
         }
     return {
         "results": raw.get("results") or [],

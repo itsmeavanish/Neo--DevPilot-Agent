@@ -143,6 +143,20 @@ function createTables(db: Database.Database) {
   `);
 
   ensureRequestKeyIdColumn(db);
+  ensureModelProbeColumns(db);
+}
+
+/**
+ * Model verification (the "verified" half of the catalog): when a model last
+ * passed a probe (`verified_at`) and when it was last probed at all
+ * (`probed_at`, success or not — drives the probe schedule). NULL = never.
+ */
+function ensureModelProbeColumns(db: Database.Database) {
+  const columns = (db.prepare('PRAGMA table_info(models)').all() as { name: string }[]).map(col => col.name);
+  for (const column of ['verified_at', 'probed_at']) {
+    // Identifier, not a value — SQLite takes no parameters in DDL. Fixed names.
+    if (!columns.includes(column)) db.exec(`ALTER TABLE models ADD COLUMN ${column} TEXT`);
+  }
 }
 
 function ensureRequestKeyIdColumn(db: Database.Database) {

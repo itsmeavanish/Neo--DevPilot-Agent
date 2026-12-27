@@ -125,6 +125,10 @@ class AgentStreamRequest(BaseModel):
     pairing_code: Optional[str] = None
     workspace_root: Optional[str] = None
     max_steps: int = Field(default=8, ge=1, le=30)
+    # A model id from GET /project/ai/models. Pins the Router to that model
+    # (it still fails over if the model cannot serve the request); omitted or
+    # None lets the Router pick.
+    model: Optional[str] = Field(default=None, max_length=200)
 
 class AIKeysRequest(BaseModel):
     freellm_api_key: Optional[str] = None

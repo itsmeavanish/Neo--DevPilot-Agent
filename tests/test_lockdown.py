@@ -77,10 +77,15 @@ def padded_admin_key(monkeypatch, isolated_home, admin_key):
 @pytest.fixture()
 def agent_online():
     """One registered Device, removed again afterwards."""
+    from jarvis.devices import protocol
     from jarvis.devices.agent_registry import get_agent_registry
 
     registry = get_agent_registry()
-    registry.register_agent("ABC123", "MY-LAPTOP", "Windows", websocket=object())
+    asyncio.run(registry.register_agent(
+        "ABC123", "MY-LAPTOP", "Windows", websocket=object(),
+        protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+        capabilities=protocol.REQUEST_TYPES,
+    ))
     yield "ABC123"
     registry.unregister_agent("ABC123")
 

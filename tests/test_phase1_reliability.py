@@ -37,10 +37,16 @@ class FakeWS:
 
 
 def _registered(device_id, heartbeat_age_s=None):
+    """A fully capable, online agent (every message type the Backend can send)."""
+    from jarvis.devices import protocol
     from jarvis.devices.agent_registry import AgentRegistry
     reg = AgentRegistry()
     ws = FakeWS()
-    agent = reg.register_agent(device_id=device_id, hostname="H", platform="Windows", websocket=ws)
+    agent = asyncio.run(reg.register_agent(
+        device_id=device_id, hostname="H", platform="Windows", websocket=ws,
+        protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+        capabilities=protocol.REQUEST_TYPES,
+    ))
     if heartbeat_age_s is not None:
         agent.last_heartbeat = (
             datetime.now(timezone.utc) - timedelta(seconds=heartbeat_age_s)
@@ -91,8 +97,13 @@ class TestPingAgent:
         assert agent.status == "offline"
 
     def test_ping_all_counts_only_successes(self):
+        from jarvis.devices import protocol
         reg, agent_ok, _ = _registered("OKAY01")
-        reg.register_agent(device_id="BAD001", hostname="H2", platform="Linux", websocket=FakeWS(fail=True))
+        asyncio.run(reg.register_agent(
+            device_id="BAD001", hostname="H2", platform="Linux", websocket=FakeWS(fail=True),
+            protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+            capabilities=protocol.REQUEST_TYPES,
+        ))
         sent = asyncio.run(reg.ping_all())
         assert sent == 1
         assert agent_ok.status == "online"
@@ -132,7 +143,7 @@ class TestApiMessagesPassthrough:
 # Laptop agent: execute engine (imported as a standalone module)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _load_agent_module(tmp_path, monkeypatch):
+def load_agent_module(tmp_path, monkeypatch):
     """Import agent-installer/jarvis_agent.py with HOME redirected so it
     never touches the real ~/.jarvis."""
     import importlib.util
@@ -233,7 +244,7 @@ class TestAgentExecuteEngine:
         return agent, sent
 
     def test_execute_stream_emits_chunks_and_end(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = self._bare_agent(mod)
         asyncio.run(agent.execute_stream(
             "echo line1 && echo line2", timeout=20, request_id="r1"))
@@ -244,7 +255,7 @@ class TestAgentExecuteEngine:
         assert ends and ends[0]["success"] is True and ends[0]["exit_code"] == 0
 
     def test_execute_stream_timeout_kills_and_reports(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, sent = self._bare_agent(mod)
         marker = f"jarvis-kill-test-{uuid4().hex}"
         call = _AgentCall(agent.execute_stream(
@@ -258,7 +269,7 @@ class TestAgentExecuteEngine:
             "the timed-out command's child outlived it"
 
     def test_execute_timeout_kills_process(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = self._bare_agent(mod)
         marker = f"jarvis-kill-test-{uuid4().hex}"
         call = _AgentCall(agent.execute(_sleeper_command(marker), timeout=_KILL_TIMEOUT_S))
@@ -273,7 +284,7 @@ class TestAgentExecuteEngine:
     def test_execute_timeout_does_not_claim_an_unconfirmed_kill(self, tmp_path, monkeypatch):
         """When the process outlives the kill, the report must say so instead
         of asserting 'process killed'."""
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent, _ = self._bare_agent(mod)
         marker = f"jarvis-kill-test-{uuid4().hex}"
         # Neutralise the platform's kill primitive so the command survives the
@@ -303,7 +314,7 @@ class TestAgentExecuteEngine:
         assert survived, "the command was expected to survive the neutered kill"
 
     def test_decode_output_cascades_codepages(self, tmp_path, monkeypatch):
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         assert mod._decode_output("héllo".encode("utf-8")) == "héllo"
         assert mod._decode_output(b"\xe9t\xe9") == "été"  # cp1252
         assert mod._decode_output(b"") == ""
@@ -324,7 +335,7 @@ class TestAgentNeverLogsItsKey:
         """A real JarvisAgent built with JARVIS_API_KEY set; the network is the
         only thing replaced — it raises whatever `exc_factory(url)` returns."""
         monkeypatch.setenv("JARVIS_API_KEY", self.KEY)
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         if exc_factory is not None:
             async def fake_connect(url, **kwargs):
                 raise exc_factory(url)
@@ -358,7 +369,7 @@ class TestAgentNeverLogsItsKey:
 
     def test_without_a_key_the_url_and_log_are_untouched(self, tmp_path, monkeypatch, capsys):
         monkeypatch.delenv("JARVIS_API_KEY", raising=False)
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent = mod.JarvisAgent()
 
         agent.log(f"Connecting to {agent.ws_url}")
@@ -368,7 +379,7 @@ class TestAgentNeverLogsItsKey:
 
     def test_only_credential_parameters_are_masked(self, tmp_path, monkeypatch, capsys):
         monkeypatch.delenv("JARVIS_API_KEY", raising=False)
-        mod = _load_agent_module(tmp_path, monkeypatch)
+        mod = load_agent_module(tmp_path, monkeypatch)
         agent = mod.JarvisAgent()
 
         agent.log("GET https://api.test/v1?timeout=60&token=AbCdEf1234567890&page=2 done")
@@ -398,13 +409,13 @@ class TestAgentUrlSanitizerParity:
     def test_both_sides_agree(self, tmp_path, monkeypatch, url):
         from jarvis.security.redact import redact_url
 
-        agent = _load_agent_module(tmp_path, monkeypatch)
+        agent = load_agent_module(tmp_path, monkeypatch)
 
         assert agent._redact_url(url) == redact_url(url)
 
     def test_and_the_agreed_output_is_this(self, tmp_path, monkeypatch):
         """Parity of two no-ops would be worthless: the rule must also mask."""
-        agent = _load_agent_module(tmp_path, monkeypatch)
+        agent = load_agent_module(tmp_path, monkeypatch)
         urls = self.URLS
 
         assert agent._redact_url(urls[4]) == (

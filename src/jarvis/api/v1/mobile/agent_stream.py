@@ -91,9 +91,10 @@ async def agent_stream(request: AgentStreamRequest):
                 router = get_model_router()
                 route = router.route(request.message, has_code_context=False)
 
+                # A model the phone picked wins over the tier's default.
                 llm = await get_streaming_llm_client(
                     preferred_provider="auto",
-                    model=route.model,
+                    model=request.model or route.model,
                 )
                 if not llm:
                     yield sse_frame({"type": "error", "content": "No AI provider available. Configure FreeLLM or Ollama in Settings."})

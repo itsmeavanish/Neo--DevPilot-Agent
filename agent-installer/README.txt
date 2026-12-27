@@ -53,6 +53,13 @@ STEP 3: Pair Your Phone
   -> Make sure you entered the code exactly as shown
   -> Restart the agent and try the new code
 
+"REGISTRATION DENIED (unsupported_protocol)"
+  -> The server is newer than this agent (or the other way round).
+  -> Get the latest jarvis_agent.py from the project's Releases page (the
+     agent prints the link), copy it over ~/.jarvis/jarvis_agent.py, then
+     close the agent window and start it again.
+  -> The agent does not retry on its own after this message.
+
 ============================================
               REQUIREMENTS
 ============================================
