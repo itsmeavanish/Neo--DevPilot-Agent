@@ -161,6 +161,25 @@ MIGRATIONS: tuple[Migration, ...] = (
         data=_import_legacy_device_credentials,
         after_commit=_retire_legacy_device_credentials,
     ),
+    Migration(
+        2,
+        "phone_sessions",
+        statements=(
+            """
+            CREATE TABLE phone_sessions (
+                id           TEXT PRIMARY KEY,
+                device_id    TEXT NOT NULL,
+                token_hash   TEXT NOT NULL UNIQUE,
+                phone_name   TEXT NOT NULL DEFAULT 'unknown',
+                created_at   TEXT NOT NULL,
+                expires_at   TEXT NOT NULL,
+                revoked_at   TEXT,
+                last_seen_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX phone_sessions_device_id ON phone_sessions(device_id)",
+        ),
+    ),
 )
 
 

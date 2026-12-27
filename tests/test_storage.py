@@ -9,6 +9,7 @@ itself ("tokens are never stored in plaintext") they read the raw bytes.
 """
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -24,8 +25,10 @@ from jarvis.storage import (
     DeviceCredentialRepository,
     Migration,
     MigrationError,
+    PhoneSessionRepository,
     default_database,
     default_database_path,
+    hash_token,
 )
 
 
@@ -396,3 +399,130 @@ class TestLegacyCredentialImport:
 
         assert not legacy.exists()
         assert (tmp_path / "device_credentials.json.imported").read_text(encoding="utf-8") == original
+
+
+TEN_MINUTES = timedelta(minutes=10)
+
+
+class TestPhoneSessions:
+    """The repository behind Phone sessions (pairing handshake #27, route
+    authorisation #28). Built here; wired there."""
+
+    @pytest.fixture()
+    def sessions(self, tmp_path) -> PhoneSessionRepository:
+        return PhoneSessionRepository(Database(tmp_path / "jarvis.db"))
+
+    def test_create_lookup_list_revoke_lookup(self, sessions):
+        """The acceptance flow from the ticket, end to end."""
+        created = sessions.create("ab12cd", token_hash=hash_token("phone-token"), ttl=TEN_MINUTES)
+
+        found = sessions.lookup(hash_token("phone-token"))
+        assert found is not None
+        assert found.id == created.id
+        assert found.device_id == "AB12CD"
+
+        assert [s.id for s in sessions.list_for_device("ab12cd")] == [created.id]
+
+        assert sessions.revoke(created.id) is True
+
+        assert sessions.lookup(hash_token("phone-token")) is None
+
+    def test_lookup_is_by_hash_only(self, sessions):
+        sessions.create("ab12cd", token_hash=hash_token("phone-token"), ttl=TEN_MINUTES)
+
+        # The plaintext never matches anything — not even the session it minted.
+        assert sessions.lookup("phone-token") is None
+        assert sessions.lookup("") is None
+
+    def test_a_session_belongs_to_exactly_one_device(self, sessions):
+        sessions.create("ab12cd", token_hash=hash_token("one"), ttl=TEN_MINUTES)
+        sessions.create("ef34gh", token_hash=hash_token("two"), ttl=TEN_MINUTES)
+
+        assert sessions.lookup(hash_token("one")).device_id == "AB12CD"
+        assert sessions.lookup(hash_token("two")).device_id == "EF34GH"
+        assert [s.device_id for s in sessions.list_for_device("AB12CD")] == ["AB12CD"]
+        assert sessions.list_for_device("ZZZZZZ") == []
+
+    def test_revoking_twice_reports_nothing_left_to_revoke(self, sessions):
+        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+
+        assert sessions.revoke(created.id) is True
+        assert sessions.revoke(created.id) is False
+        assert sessions.revoke("no-such-session") is False
+
+    def test_revoked_sessions_stay_listed_with_the_revocation_time(self, sessions):
+        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        revoked_at = created.created_at + timedelta(minutes=1)
+
+        sessions.revoke(created.id, now=revoked_at)
+
+        [session] = sessions.list_for_device("AB12CD")
+        assert session.revoked_at == revoked_at
+        assert session.created_at == created.created_at
+
+    def test_expired_sessions_are_invalid(self, sessions):
+        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+
+        # Live right up to the last microsecond, dead at the instant of expiry.
+        just_before = created.expires_at - timedelta(microseconds=1)
+        assert sessions.lookup(hash_token("t"), now=just_before) is not None
+        assert sessions.lookup(hash_token("t"), now=created.expires_at) is None
+        assert sessions.lookup(hash_token("t"), now=created.expires_at + TEN_MINUTES) is None
+
+    def test_database_file_holds_the_hash_and_no_plaintext(self, tmp_path, sessions):
+        sessions.create("ab12cd", token_hash=hash_token("phone-secret-token"), ttl=TEN_MINUTES)
+
+        raw = _store_bytes(tmp_path)
+
+        assert b"phone-secret-token" not in raw
+        assert hashlib.sha256(b"phone-secret-token").hexdigest().encode() in raw
+
+    def test_expire_removes_sessions_past_their_expiry(self, sessions):
+        t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        expired = sessions.create("ab12cd", token_hash=hash_token("expired"), ttl=TEN_MINUTES, now=t0)
+        stale = sessions.create("ab12cd", token_hash=hash_token("stale"), ttl=timedelta(days=1), now=t0)
+        sessions.revoke(stale.id, now=t0 + timedelta(minutes=1))
+        fresh = sessions.create(
+            "ab12cd", token_hash=hash_token("fresh"), ttl=timedelta(days=1), now=t0 + timedelta(minutes=5)
+        )
+
+        assert sessions.expire(now=expired.expires_at + timedelta(seconds=1)) == 1
+
+        # Removed outright — history and all — and only those past expiry: the
+        # revoked session (not yet expired) and the fresh one are untouched.
+        assert [s.id for s in sessions.list_for_device("AB12CD")] == [stale.id, fresh.id]
+
+    def test_expire_with_nothing_to_do_removes_nothing(self, sessions):
+        sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+
+        assert sessions.expire() == 0
+        assert len(sessions.list_for_device("AB12CD")) == 1
+
+    def test_touch_records_when_a_session_was_last_used(self, sessions):
+        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+        used_at = created.created_at + timedelta(minutes=2)
+
+        assert sessions.touch(created.id, now=used_at) is True
+
+        assert sessions.lookup(hash_token("t")).last_seen_at == used_at
+        # Nothing to record for a session that is not live.
+        assert sessions.touch("no-such-session", now=used_at) is False
+        sessions.revoke(created.id)
+        assert sessions.touch(created.id, now=used_at) is False
+
+    def test_a_session_that_would_be_dead_on_arrival_is_rejected(self, sessions):
+        with pytest.raises(ValueError, match="ttl"):
+            sessions.create("ab12cd", token_hash=hash_token("t"), ttl=timedelta(0))
+        with pytest.raises(ValueError, match="ttl"):
+            sessions.create("ab12cd", token_hash=hash_token("t"), ttl=-TEN_MINUTES)
+
+    def test_a_session_needs_a_token_hash(self, sessions):
+        with pytest.raises(ValueError, match="token_hash"):
+            sessions.create("ab12cd", token_hash="", ttl=TEN_MINUTES)
+
+    def test_sessions_survive_a_restart(self, tmp_path, sessions):
+        created = sessions.create("ab12cd", token_hash=hash_token("t"), ttl=TEN_MINUTES)
+
+        restarted = PhoneSessionRepository(Database(tmp_path / "jarvis.db"))
+
+        assert restarted.lookup(hash_token("t")).id == created.id
