@@ -21,7 +21,7 @@ import json
 import pytest
 
 from jarvis.api.v1.mobile.external_agents import JulesRequest, run_jules_agent
-from jarvis.devices import agent_registry
+from jarvis.devices import agent_registry, protocol
 
 DEVICE_ID = "JULES01"
 REPO = "acme/repo"
@@ -99,12 +99,14 @@ class FakeLaptop:
 @pytest.fixture
 def pair_laptop(monkeypatch):
     """Register a scripted fake laptop and make it the one the endpoint finds."""
-    def register(platform_name="Windows", issue_replies=(ISSUE_CREATED,)):
+    async def register(platform_name="Windows", issue_replies=(ISSUE_CREATED,)):
         registry = agent_registry.AgentRegistry()
         monkeypatch.setattr(agent_registry, "get_agent_registry", lambda: registry)
         laptop = FakeLaptop(registry, platform_name, issue_replies)
-        registry.register_agent(
-            device_id=DEVICE_ID, hostname="LAPTOP", platform=platform_name, websocket=laptop
+        await registry.register_agent(
+            device_id=DEVICE_ID, hostname="LAPTOP", platform=platform_name, websocket=laptop,
+            protocol_version=protocol.PROTOCOL_VERSION, agent_version="test",
+            capabilities=protocol.REQUEST_TYPES,
         )
         return laptop
 
@@ -122,7 +124,7 @@ def _expected(*issue_commands: str) -> list[str]:
 
 class TestIssueCreated:
     async def test_response_reports_the_created_issue(self, pair_laptop):
-        laptop = pair_laptop("Windows")
+        laptop = await pair_laptop("Windows")
 
         response = await run_jules_agent(_request())
 
@@ -131,14 +133,14 @@ class TestIssueCreated:
         assert laptop.commands == _expected(WINDOWS_ISSUE_ASSIGNED)
 
     async def test_windows_laptop_receives_exactly_one_assigned_command(self, pair_laptop):
-        laptop = pair_laptop("Windows")
+        laptop = await pair_laptop("Windows")
 
         await run_jules_agent(_request())
 
         assert laptop.commands == _expected(WINDOWS_ISSUE_ASSIGNED)
 
     async def test_linux_laptop_receives_exactly_the_posix_form(self, pair_laptop):
-        laptop = pair_laptop("Linux")
+        laptop = await pair_laptop("Linux")
 
         await run_jules_agent(_request())
 
@@ -162,7 +164,7 @@ class TestAssigneeFailure:
     async def test_issue_is_retried_without_an_assignee(
         self, pair_laptop, platform_name, assigned, unassigned, assignee_error
     ):
-        laptop = pair_laptop(platform_name, issue_replies=[assignee_error, ISSUE_CREATED])
+        laptop = await pair_laptop(platform_name, issue_replies=[assignee_error, ISSUE_CREATED])
 
         response = await run_jules_agent(_request())
 
@@ -172,7 +174,7 @@ class TestAssigneeFailure:
         assert laptop.commands == _expected(assigned, unassigned)
 
     async def test_any_other_failure_is_not_retried(self, pair_laptop):
-        laptop = pair_laptop("Windows", issue_replies=[NETWORK_UNREACHABLE])
+        laptop = await pair_laptop("Windows", issue_replies=[NETWORK_UNREACHABLE])
 
         response = await run_jules_agent(_request())
 
@@ -183,7 +185,7 @@ class TestAssigneeFailure:
 
 class TestAssigneeSetting:
     async def test_custom_assignee_reaches_the_laptop(self, pair_laptop):
-        laptop = pair_laptop("Windows")
+        laptop = await pair_laptop("Windows")
 
         await run_jules_agent(_request(assignee="@me"))
 
