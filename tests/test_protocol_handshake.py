@@ -404,6 +404,17 @@ class TestRegistryCapabilityGate:
         assert result["error_type"] == "invalid_request"
         assert ws.sent == []
 
+    async def test_execute_results_never_leak_the_internal_offline_marker(self):
+        """`_offline` is how send_agent_request flags an unavailable laptop
+        to the routes; it never was part of a phone-facing execute result."""
+        reg, _ = await _registered("CAP00009", capabilities=("ping", "execute"))
+        reg.get_agent("CAP00009").status = "offline"
+
+        result = await reg.send_command_to_agent("CAP00009", "echo hi", timeout=5)
+
+        assert result["error_type"] == "agent_offline"
+        assert "_offline" not in result
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # `cwd` on execute / execute_stream

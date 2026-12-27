@@ -41,8 +41,11 @@ def is_agent_unavailable(response: Any) -> bool:
 
 def _no_process_result(failure: dict) -> dict:
     """A failure in the shape callers of execute expect: no process ran, so
-    there is no output. The typed error (and any offline marker) is kept."""
-    return {**failure, "stdout": "", "stderr": "", "exit_code": -1}
+    there is no output. The typed error is kept. The `_offline` sentinel is
+    not: it is how `send_agent_request` flags an unavailable laptop to the
+    routes, and it is not part of a result the phone ever sees."""
+    public = {key: value for key, value in failure.items() if key != "_offline"}
+    return {**public, "stdout": "", "stderr": "", "exit_code": -1}
 
 
 async def _close_quietly(websocket: Any) -> None:
