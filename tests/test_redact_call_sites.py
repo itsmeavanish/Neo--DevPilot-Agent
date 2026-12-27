@@ -121,8 +121,8 @@ class TestAuditRows:
 
 # Modules under test are imported here, before the jarvis_logs fixture runs, so
 # their loggers already exist when it switches propagation on.
-import jarvis.api.v1.pairing  # noqa: E402,F401
 import jarvis.api.v1.agent_ws  # noqa: E402,F401
+import jarvis.api.v1.pairing  # noqa: E402,F401
 import jarvis.devices.agent_registry  # noqa: E402,F401
 import jarvis.devices.device_credentials  # noqa: E402,F401
 

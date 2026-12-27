@@ -168,9 +168,9 @@ _NAMED_ASSIGNMENT = re.compile(
 # A flag whose name ends in the credential word: `--password x`, but not
 # `--max-tokens 1000`.
 _CLI_FLAG = re.compile(
-    rf"""(?x)
+    r"""(?x)
     (?P<name>(?<!\S)--?[A-Za-z0-9-]*(?i:key|token|password|secret))(?P<sep>\s+)
-    (?P<bare>\S{{8,}})
+    (?P<bare>\S{8,})
     """
 )
 # "…_key" names that are not credentials, by the word in front of "key".
