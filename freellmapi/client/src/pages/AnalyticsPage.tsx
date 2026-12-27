@@ -5,7 +5,7 @@ import {
   LineChart, Line, Legend,
 } from 'recharts'
 import { apiFetch } from '@/lib/api'
-import { lockedError } from '@/lib/admin'
+import { findLock } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { AdminPage } from '@/components/admin-page'
@@ -84,7 +84,7 @@ export default function AnalyticsPage() {
 
   // Six requests per range; if the Router refuses the Admin key, each of them
   // says so — and one lock notice replaces the whole dashboard of zeros.
-  const lock = lockedError(summaryQuery, byPlatformQuery, timelineQuery, byModelQuery, errorsQuery, errorDistQuery)
+  const lock = findLock(summaryQuery, byPlatformQuery, timelineQuery, byModelQuery, errorsQuery, errorDistQuery)
 
   return (
     <AdminPage

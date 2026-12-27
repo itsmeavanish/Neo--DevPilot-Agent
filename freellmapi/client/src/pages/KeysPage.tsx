@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { apiFetch, isLockedError } from '@/lib/api'
-import { lockedError, useAdminAccess } from '@/lib/admin'
+import { findLock, useAdminAccess } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -174,7 +174,7 @@ export default function KeysPage() {
   const keys = keysQuery.data ?? []
   const healthData = healthQuery.data
   const isLoading = keysQuery.isLoading
-  const lock = lockedError(unifiedKey, keysQuery, healthQuery)
+  const lock = findLock(unifiedKey, keysQuery, healthQuery)
 
   const addKey = useMutation({
     mutationFn: (body: { platform: string; key: string; label?: string }) =>

@@ -18,7 +18,7 @@ import {
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { apiFetch } from '@/lib/api'
-import { lockedError } from '@/lib/admin'
+import { findLock } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { AdminPage } from '@/components/admin-page'
@@ -215,7 +215,7 @@ export default function FallbackPage() {
   })
   const tokenUsage = tokenUsageQuery.data
 
-  const lock = lockedError(entriesQuery, tokenUsageQuery)
+  const lock = findLock(entriesQuery, tokenUsageQuery)
 
   const saveMutation = useMutation({
     mutationFn: (data: { modelDbId: number; priority: number; enabled: boolean }[]) =>

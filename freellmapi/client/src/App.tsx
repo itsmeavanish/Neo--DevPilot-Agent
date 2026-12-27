@@ -1,22 +1,14 @@
 import { useEffect, useState } from 'react'
 import { BrowserRouter, Routes, Route, Navigate, NavLink } from 'react-router-dom'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
-import { isLockedError } from '@/lib/api'
+import { createQueryClient } from '@/lib/admin'
 import KeysPage from '@/pages/KeysPage'
 import PlaygroundPage from '@/pages/PlaygroundPage'
 import FallbackPage from '@/pages/FallbackPage'
 import AnalyticsPage from '@/pages/AnalyticsPage'
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      // Every page is behind the Admin key. When the Router answers 401/503
-      // to that, retrying cannot change the answer — unlock instead.
-      retry: (failureCount, error) => !isLockedError(error) && failureCount < 3,
-    },
-  },
-})
+const queryClient = createQueryClient()
 
 function NavItem({ to, children }: { to: string; children: React.ReactNode }) {
   return (

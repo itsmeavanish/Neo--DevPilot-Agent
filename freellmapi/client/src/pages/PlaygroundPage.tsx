@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
-import { lockedError, useAdminAccess } from '@/lib/admin'
+import { findLock, useAdminAccess } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { PageHeader } from '@/components/page-header'
@@ -55,7 +55,7 @@ export default function PlaygroundPage() {
   })
   const fallbackEntries = fallbackQuery.data ?? []
 
-  const lock = lockedError(keyQuery, fallbackQuery)
+  const lock = findLock(keyQuery, fallbackQuery)
 
   const availableModels = fallbackEntries.filter(e => e.keyCount > 0 && e.enabled)
 
@@ -156,7 +156,7 @@ export default function PlaygroundPage() {
           title="Playground"
           description="Send a chat completion through the router and see which provider serves it."
         />
-        <LockedNotice error={lock} onUnlock={admin.unlock} onRetry={admin.retry} />
+        <LockedNotice lock={lock} onUnlock={admin.unlock} onRetry={admin.retry} />
       </div>
     )
   }

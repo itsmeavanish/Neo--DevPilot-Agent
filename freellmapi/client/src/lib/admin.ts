@@ -1,12 +1,48 @@
-import { useQueryClient } from '@tanstack/react-query'
-import { getAdminKey, isLockedError, setAdminKey } from '@/lib/api'
+import { MutationCache, QueryClient, useQueryClient, type QueryClient as Client } from '@tanstack/react-query'
+import { getAdminKey, isLockedError, setAdminKey, toLock, type Lock } from '@/lib/api'
 
 /**
- * The error that locked the page, if one did: the first locked error among
- * the given query results, or undefined while they are fine.
+ * The dashboard's query client. Two rules live here, once, for every page:
+ *
+ * - a locked answer is never retried — the Router will say it again; and
+ * - a mutation refused by the gate starts every query over. The Admin key
+ *   stopped working between one read and the next (rotated on the server);
+ *   the reads would only notice on their next refetch, and nothing read
+ *   before may stay on screen. The lock notice that takes the page's place
+ *   is how the failure is shown.
  */
-export function lockedError(...results: { error: unknown }[]): unknown | undefined {
-  return results.map(result => result.error).find(isLockedError)
+export function createQueryClient(): Client {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: (failureCount, error) => !isLockedError(error) && failureCount < 3 },
+    },
+    mutationCache: new MutationCache({
+      onError: (error) => {
+        if (isLockedError(error)) startQueriesOver(queryClient)
+      },
+    }),
+  })
+  return queryClient
+}
+
+/**
+ * The lock among the given query results — the first whose error says the
+ * Router refused — or undefined while they are fine.
+ */
+export function findLock(...results: { error: unknown }[]): Lock | undefined {
+  for (const result of results) {
+    const lock = toLock(result.error)
+    if (lock) return lock
+  }
+  return undefined
+}
+
+/**
+ * Start every query over: a page must never keep showing what it read before
+ * the Admin key changed, or after the Router has refused one.
+ */
+export function startQueriesOver(queryClient: Client) {
+  void queryClient.resetQueries()
 }
 
 // The last key submitted from an Unlock form in this page session. It lives
@@ -25,24 +61,22 @@ export function unlockAttemptWasRejected(): boolean {
 
 /**
  * Unlock, Lock and "try again" all come down to the same thing: change which
- * Admin key (if any) this browser holds, then start every query over. A page
- * must never keep showing what it read before the key changed.
+ * Admin key (if any) this browser holds, then start every query over.
  */
 export function useAdminAccess() {
   const queryClient = useQueryClient()
-  const startOver = () => { void queryClient.resetQueries() }
 
   return {
     unlock(key: string) {
       lastUnlockAttempt = key
       setAdminKey(key)
-      startOver()
+      startQueriesOver(queryClient)
     },
     lock() {
       lastUnlockAttempt = ''
       setAdminKey('')
-      startOver()
+      startQueriesOver(queryClient)
     },
-    retry: startOver,
+    retry: () => startQueriesOver(queryClient),
   }
 }

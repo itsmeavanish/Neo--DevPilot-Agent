@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ApiError } from '@/lib/api'
+import type { Lock } from '@/lib/api'
 import { unlockAttemptWasRejected } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -9,22 +9,20 @@ import { Input } from '@/components/ui/input'
  * the Admin key — an explanation and the way back in, never a raw error or
  * a list that merely looks empty.
  *
- * 503 admin_not_configured: no Admin key is set on this Router, so no key
- * can work here — say what the server said, and offer to look again.
- * 401: a key is configured; ask for it.
+ * `not_configured`: no Admin key is set on this Router, so no key can work
+ * here — say what the server said, and offer to look again.
+ * `key_refused`: a key is configured; ask for it.
  */
 export function LockedNotice({
-  error,
+  lock,
   onUnlock,
   onRetry,
 }: {
-  error: unknown
+  lock: Lock
   onUnlock: (key: string) => void
   onRetry: () => void
 }) {
   const [input, setInput] = useState('')
-
-  const notConfigured = error instanceof ApiError && error.type === 'admin_not_configured'
   const rejected = unlockAttemptWasRejected()
 
   function unlock(event: React.FormEvent) {
@@ -38,9 +36,9 @@ export function LockedNotice({
   return (
     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-5 text-sm">
       <p className="font-medium">Admin key required</p>
-      {notConfigured ? (
+      {lock.reason === 'not_configured' ? (
         <>
-          <p className="text-muted-foreground mt-1">{error.message}</p>
+          <p className="text-muted-foreground mt-1">{lock.message}</p>
           <Button variant="outline" size="sm" className="mt-3" onClick={onRetry}>
             Check again
           </Button>
