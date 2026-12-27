@@ -314,12 +314,17 @@ class TestSessionRoute:
 # ─────────────────────────────────────────────────────────────────────────────
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SKIPPED_DIRS = {"__pycache__", "node_modules", "data", ".git"}
-TEXT_SUFFIXES = {".py", ".yml", ".yaml", ".json", ".toml", ".sql", ".sh", ".bat", ".txt", ".md"}
+SKIPPED_DIRS = {"__pycache__", "node_modules", "dist", "data", ".git"}
+TEXT_SUFFIXES = {
+    ".py", ".ts", ".tsx", ".js", ".yml", ".yaml", ".json", ".toml", ".sql", ".sh", ".bat", ".txt", ".md",
+}
 RETIRED_SECRETS = (
     "jarvis-dev-insecure-change-me",  # session-token signing fallback
     "jarvis_secret",                  # Postgres password default
+    "freellmapi-local-dev-permanent-key-2024",  # Router compose's default FreeLLM key
 )
+# Backend source, infra compose files, and the vendored Router.
+SECRET_SOURCE_ROOTS = ("src", "docker", "freellmapi")
 
 
 def _source_files(*roots, suffixes=TEXT_SUFFIXES, names=frozenset({".env", ".env.example"})):
@@ -346,9 +351,17 @@ def _files_containing(literal, *roots, **kwargs):
 class TestNoFallbackSecrets:
     @pytest.mark.parametrize("literal", RETIRED_SECRETS)
     def test_retired_default_secret_is_gone(self, literal):
-        offenders = _files_containing(literal, "src", "docker")
+        offenders = _files_containing(literal, *SECRET_SOURCE_ROOTS)
 
         assert offenders == [], f"{literal!r} is a public default, not a secret"
+
+    def test_the_guard_actually_scans_the_router(self):
+        """Not vacuous: the vendored Router's compose and env files are read."""
+        scanned = {p.relative_to(REPO_ROOT).as_posix() for p in _source_files(*SECRET_SOURCE_ROOTS)}
+
+        assert "freellmapi/docker-compose.yml" in scanned
+        assert "freellmapi/.env.example" in scanned
+        assert "docker/docker-compose.yml" in scanned
 
     def test_database_url_has_no_default(self, monkeypatch):
         monkeypatch.delenv("JARVIS_DATABASE_URL", raising=False)
