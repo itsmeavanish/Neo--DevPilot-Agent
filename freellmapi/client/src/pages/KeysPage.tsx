@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiFetch } from '@/lib/api'
+import { apiFetch, setAdminKey } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -63,11 +63,16 @@ function UnifiedKeySection() {
   const queryClient = useQueryClient()
   const [showKey, setShowKey] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [adminKeyInput, setAdminKeyInput] = useState('')
 
-  const { data } = useQuery<{ apiKey: string }>({
+  // Admin-gated on the server: without the right admin key it answers
+  // 401/503, which retrying cannot fix — so don't.
+  const { data, error, refetch } = useQuery<{ apiKey: string }>({
     queryKey: ['unified-key'],
     queryFn: () => apiFetch('/api/settings/api-key'),
+    retry: false,
   })
+  const locked = !!error
 
   const regenerate = useMutation({
     mutationFn: () => apiFetch('/api/settings/api-key/regenerate', { method: 'POST' }),
@@ -86,6 +91,13 @@ function UnifiedKeySection() {
     setTimeout(() => setCopied(false), 1500)
   }
 
+  function unlock(event: React.FormEvent) {
+    event.preventDefault()
+    setAdminKey(adminKeyInput)
+    setAdminKeyInput('')
+    refetch()
+  }
+
   return (
     <section className="rounded-lg border bg-card p-5">
       <div className="flex items-start justify-between gap-4 mb-3">
@@ -99,20 +111,38 @@ function UnifiedKeySection() {
           variant="ghost"
           size="sm"
           onClick={() => regenerate.mutate()}
-          disabled={regenerate.isPending}
+          disabled={regenerate.isPending || locked}
         >
           Regenerate
         </Button>
       </div>
 
+      {error && (
+        <div className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+          <p className="text-muted-foreground">{error.message}</p>
+          <form onSubmit={unlock} className="mt-2 flex gap-2">
+            <Input
+              type="password"
+              placeholder="Admin key (FREELLM_ADMIN_KEY)"
+              value={adminKeyInput}
+              onChange={(e) => setAdminKeyInput(e.target.value)}
+              autoComplete="off"
+            />
+            <Button type="submit" variant="outline" size="sm" disabled={!adminKeyInput.trim()}>
+              Unlock
+            </Button>
+          </form>
+        </div>
+      )}
+
       <div className="flex items-center gap-2">
         <code className="flex-1 font-mono text-xs bg-muted px-3 py-2 rounded-md select-all truncate tabular-nums">
           {showKey ? apiKey : masked}
         </code>
-        <Button variant="outline" size="sm" onClick={() => setShowKey(!showKey)}>
+        <Button variant="outline" size="sm" onClick={() => setShowKey(!showKey)} disabled={locked}>
           {showKey ? 'Hide' : 'Show'}
         </Button>
-        <Button variant="outline" size="sm" onClick={copy}>
+        <Button variant="outline" size="sm" onClick={copy} disabled={locked}>
           {copied ? 'Copied' : 'Copy'}
         </Button>
       </div>

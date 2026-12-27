@@ -35,9 +35,12 @@ export default function PlaygroundPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
+  // Admin-gated: until the key is unlocked on the Keys page the server
+  // answers 401/503, which retrying cannot fix.
   const { data: keyData } = useQuery<{ apiKey: string }>({
     queryKey: ['unified-key'],
     queryFn: () => apiFetch('/api/settings/api-key'),
+    retry: false,
   })
 
   const { data: fallbackEntries = [] } = useQuery<FallbackEntry[]>({

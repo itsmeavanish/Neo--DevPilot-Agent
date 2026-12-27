@@ -104,12 +104,16 @@ cd freellmapi
 
 # Generate an encryption key for at-rest key storage
 ENCRYPTION_KEY="$(openssl rand -hex 32)"
-printf "ENCRYPTION_KEY=%s\nPORT=3001\n" "$ENCRYPTION_KEY" > .env
+# Owner credential for reading / regenerating the unified API key
+FREELLM_ADMIN_KEY="$(openssl rand -hex 24)"
+printf "ENCRYPTION_KEY=%s\nFREELLM_ADMIN_KEY=%s\nPORT=3001\n" "$ENCRYPTION_KEY" "$FREELLM_ADMIN_KEY" > .env
 
 docker compose up -d
 ```
 
-Open http://localhost:3001, add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and grab your unified API key from the **Keys** page header. That unified key is what you point your OpenAI SDK at.
+Open http://localhost:3001, add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and grab your unified API key from the **Keys** page header — enter `FREELLM_ADMIN_KEY` there once to unlock it. That unified key is what you point your OpenAI SDK at.
+
+The unified key is admin-only: without `FREELLM_ADMIN_KEY` configured on the server the Keys page cannot show or rotate it (the routes answer `503`), and there is no unauthenticated endpoint that hands it out.
 
 ### Local development
 
@@ -129,7 +133,7 @@ npm run dev
 database-stored development key when `DEV_MODE=true` and `NODE_ENV` is not
 `production`; do not use that fallback with real provider keys.
 
-Open http://localhost:5173 (the Vite dev UI), add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and grab your unified API key from the **Keys** page header. That unified key is what you point your OpenAI SDK at.
+Open http://localhost:5173 (the Vite dev UI), add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and grab your unified API key from the **Keys** page header — it is admin-only, so set `FREELLM_ADMIN_KEY` in `.env` and enter it there once to unlock. That unified key is what you point your OpenAI SDK at.
 
 For a production build without Docker:
 
