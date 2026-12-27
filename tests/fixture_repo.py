@@ -1,0 +1,133 @@
+"""
+The ₹500 delivery fixture: a disposable git repository with one failing test.
+
+``make_fixture`` builds, in a temp directory, a tiny Python package whose
+delivery-fee function returns the wrong fee for a ₹500 order. The repo holds
+three pytest tests; exactly that one fails, and a one-line change fixes it.
+The bug: free delivery starts strictly ABOVE Rs. 500 instead of AT Rs. 500.
+No provider account or network is involved.
+
+Rules for anyone editing the fixture content:
+
+- Keep the fix OUT of the repository. The repo must not give the answer away;
+  a model under Repair has to derive it from the failing test.
+- ASCII only, LF line endings, POSIX separators in every path. The fixture
+  must be byte-identical on Windows and on Linux CI.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+_GIT_TIMEOUT_S = 60
+
+# Every tracked file of the fixture repo, keyed by its repo-relative POSIX path.
+_FILES: dict[str, str] = {
+    ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    "pyproject.toml": (
+        "[project]\n"
+        'name = "shop"\n'
+        'version = "0.1.0"\n'
+        "\n"
+        "[tool.pytest.ini_options]\n"
+        'pythonpath = ["."]\n'
+        'testpaths = ["tests"]\n'
+    ),
+    "shop/__init__.py": "",
+    "shop/delivery.py": (
+        '"""Delivery fees for the shop."""\n'
+        "\n"
+        "FREE_DELIVERY_FROM = 500\n"
+        "STANDARD_FEE = 40\n"
+        "\n"
+        "\n"
+        "def delivery_fee(order_total: int) -> int:\n"
+        '    """Return the delivery fee (in rupees) for an order."""\n'
+        "    if order_total > FREE_DELIVERY_FROM:\n"
+        "        return 0\n"
+        "    return STANDARD_FEE\n"
+    ),
+    "tests/test_delivery.py": (
+        '"""Orders of Rs. 500 or more ship free; smaller orders pay a flat fee."""\n'
+        "\n"
+        "from shop.delivery import delivery_fee\n"
+        "\n"
+        "\n"
+        "def test_small_order_pays_the_standard_fee():\n"
+        "    assert delivery_fee(499) == 40\n"
+        "\n"
+        "\n"
+        "def test_order_at_500_ships_free():\n"
+        "    assert delivery_fee(500) == 0\n"
+        "\n"
+        "\n"
+        "def test_large_order_ships_free():\n"
+        "    assert delivery_fee(501) == 0\n"
+    ),
+}
+
+
+def _run(
+    argv: list[str], cwd: Path, env: Mapping[str, str], timeout: float, check: bool = False
+) -> subprocess.CompletedProcess[str]:
+    """Run ``argv`` in ``cwd`` without a shell: captured, UTF-8, time-bounded."""
+    return subprocess.run(
+        argv,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=check,
+        timeout=timeout,
+    )
+
+
+def _git(root: Path, *args: str) -> None:
+    """Run git in ``root`` without a shell, failing loudly on a non-zero exit."""
+    # Drop the caller's git context: inside a hook GIT_DIR / GIT_INDEX_FILE
+    # point at the OUTER repository, and `git add` would stage into it.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        _run(["git", *args], root, env, _GIT_TIMEOUT_S, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"git {' '.join(args)} failed:\n{exc.stderr}") from exc
+
+
+@dataclass(frozen=True)
+class FixtureRepo:
+    """A built fixture: where the repository lives."""
+
+    path: Path
+
+
+def make_fixture(root: Path) -> FixtureRepo:
+    """Build the fixture repository at ``root`` and return its handle.
+
+    ``root`` is ``tmp_path``, or a fresh subdirectory of it when the caller
+    needs scratch space outside the repository.
+    """
+    if (root / ".git").exists():
+        raise FileExistsError(f"make_fixture needs a fresh directory, not a repository: {root}")
+    for name, content in _FILES.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Bytes, not write_text: text mode would turn LF into CRLF on Windows.
+        target.write_bytes(content.encode("utf-8"))
+
+    _git(root, "-c", "init.defaultBranch=main", "init", "--quiet")
+    # Local config: a CI runner has no global identity, and a dev machine may
+    # have a global signing key or line-ending setting that the fixture must
+    # neither depend on nor be blocked by.
+    _git(root, "config", "user.name", "Jarvis Fixture")
+    _git(root, "config", "user.email", "jarvis-fixture@example.invalid")
+    _git(root, "config", "commit.gpgsign", "false")
+    _git(root, "config", "core.autocrlf", "false")
+    _git(root, "add", "--", *_FILES)
+    _git(root, "commit", "--quiet", "-m", "Add the shop package with a delivery-fee rule and tests")
+    return FixtureRepo(path=root)
