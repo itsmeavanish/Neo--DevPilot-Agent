@@ -21,7 +21,6 @@ import {
   getAIProviders,
   getFreeLLMStatus,
   setFreeLLMConfig,
-  autoConfigureFreeLLM,
   executeCommand,
 } from '@/lib/api';
 
@@ -81,18 +80,11 @@ export default function SettingsScreen() {
       const providers = await getAIProviders();
       setAiProviders(providers);
 
-      let freellmStat = await getFreeLLMStatus();
+      // Provider status only. The app never fetches the FreeLLM key: the
+      // Router no longer serves it, and setting it on the backend is
+      // admin-only (manual entry below).
+      const freellmStat = await getFreeLLMStatus();
       setFreellmStatus(freellmStat);
-
-      // Auto-configure FreeLLM in background if not already configured
-      if (!freellmStat.success) {
-        autoConfigureFreeLLM().then(async (autoResult) => {
-          if (autoResult.success) {
-            const updated = await getFreeLLMStatus();
-            setFreellmStatus(updated);
-          }
-        }).catch(() => {});
-      }
     } catch (error) {
       console.warn('Failed to load AI status:', error);
     } finally {
@@ -136,21 +128,6 @@ export default function SettingsScreen() {
       }
     } catch (error: any) {
       Alert.alert('Error', error.message || 'Failed to configure FreeLLM');
-    }
-  };
-
-  const handleFreellmAutoConfig = async () => {
-    try {
-      const result = await autoConfigureFreeLLM();
-      if (result.success) {
-        setShowFreellmModal(false);
-        await loadAIStatus();
-        Alert.alert('Success', 'FreeLLM auto-configured with permanent device key.');
-      } else {
-        Alert.alert('Error', result.message);
-      }
-    } catch (error: any) {
-      Alert.alert('Error', error.message || 'Failed to auto-configure FreeLLM');
     }
   };
 
@@ -421,12 +398,10 @@ export default function SettingsScreen() {
               </TouchableOpacity>
             </View>
             <Text style={styles.modalDescription}>
-              Tap "Auto Configure" to get a permanent device key, or enter one manually.
+              Enter the FreeLLM key and server URL. Changing the server's key is an admin action — it
+              uses the API key saved under Server Connection.
             </Text>
-            <TouchableOpacity style={[styles.modalButton, { marginBottom: 16, backgroundColor: Colors.green }]} onPress={handleFreellmAutoConfig}>
-              <Text style={styles.modalButtonText}>Auto Configure (Recommended)</Text>
-            </TouchableOpacity>
-            <Text style={[styles.inputLabel, { textAlign: 'center', marginBottom: 8 }]}>— or enter manually —</Text>
+            <Text style={styles.inputLabel}>API Key</Text>
             <TextInput
               style={styles.modalInput}
               placeholder="freellmapi-..."

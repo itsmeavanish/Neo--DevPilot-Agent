@@ -998,6 +998,15 @@ export interface FreeLLMConfigResponse {
   model?: string;
 }
 
+/**
+ * Sets the server-wide FreeLLM key and URL on the backend.
+ *
+ * Admin-only on the server (`POST /project/ai/keys`): it succeeds only when
+ * the API key saved under Settings → Server Connection is also configured on
+ * the backend (buildHeaders already sends it). Otherwise the server answers
+ * 401/503 and the server's message is returned. The app never fetches the key
+ * from the Router.
+ */
 export async function setFreeLLMConfig(
   apiKey: string,
   apiUrl: string = 'https://neo-devpilot-agent.onrender.com/v1',
@@ -1033,32 +1042,6 @@ export async function getFreeLLMStatus(): Promise<FreeLLMConfigResponse> {
     return {
       success: false,
       message: error instanceof Error ? error.message : 'Failed to check FreeLLM status',
-    };
-  }
-}
-
-const FREELLM_BASE_URL = 'https://neo-devpilot-agent.onrender.com/v1';
-
-/**
- * Fetches the permanent device API key from the FreeLLM server and
- * auto-configures it on the Jarvis backend. Call this once on app startup
- * to ensure the device always has a valid, permanent key.
- */
-export async function autoConfigureFreeLLM(): Promise<FreeLLMConfigResponse> {
-  try {
-    const resp = await fetchWithTimeout(`${FREELLM_BASE_URL}/device-key`, {}, 8000);
-    if (!resp.ok) {
-      return { success: false, message: 'Failed to fetch device key from FreeLLM server' };
-    }
-    const data = await resp.json() as { apiKey: string; permanent: boolean };
-    if (!data.apiKey) {
-      return { success: false, message: 'FreeLLM server returned empty key' };
-    }
-    return await setFreeLLMConfig(data.apiKey, FREELLM_BASE_URL, 'auto');
-  } catch (error: unknown) {
-    return {
-      success: false,
-      message: error instanceof Error ? error.message : 'Failed to auto-configure FreeLLM',
     };
   }
 }

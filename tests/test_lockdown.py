@@ -203,6 +203,14 @@ class TestNoFallbackSecrets:
         assert Settings(_env_file=None).database_url is None
 
 
+class TestPhoneAppNeverFetchesTheRouterKey:
+    def test_no_app_code_path_calls_the_retired_device_key_route(self):
+        offenders = _files_containing(
+            "device-key", "Frontend", suffixes={".ts", ".tsx", ".js"}, names=frozenset()
+        )
+
+        assert offenders == [], "the Router no longer serves its key to devices"
+
 
 class TestLLMKeySource:
     def test_missing_key_is_reported_as_not_configured(self, monkeypatch, no_api_key):
