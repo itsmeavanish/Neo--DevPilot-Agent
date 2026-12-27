@@ -9,6 +9,8 @@ That is also why the base64 fixture spells "Lm1": every letter of "Ab1" is a
 hex digit, so the long-hex rule would claim it before the base64 rule ran.
 """
 
+import json
+
 import pytest
 
 from jarvis.security.redact import REDACTED, redact, redact_url
@@ -252,3 +254,55 @@ class TestRedactIsSafeToApplyEverywhere:
     def test_applying_twice_changes_nothing(self):
         once = redact(f"a {FAKE_ROUTER_KEY} b 0123456789abcdef0123456789abcdef0123456789")
         assert redact(once) == once
+
+
+class TestRedactKeepsSerialisedJsonParseable:
+    """Audit rows and SSE frames are redacted as TEXT, after json.dumps. There a
+    string's own quotes appear backslash-escaped and the string ends at a bare
+    double quote. A rule that ate one escape's backslash, or a closing quote,
+    would turn the row or the frame into something no reader could parse."""
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"command": 'set "OPENAI_API_KEY=Lm1Lm1Lm1Lm1"'},  # Windows set "VAR=value"
+            {"command": "run --password hunter2hunter2"},  # the value ends the string
+            {"command": 'run --password "hunter2hunter2"'},
+            {"error": 'bad key=Lm1Lm1Lm1" really'},  # an escaped quote right after a value
+            {"password": 'abcdefgh"ijklmn'},  # an escaped quote inside a quoted value
+            {"command": "OPENAI_API_KEY=Lm1Lm1Lm1Lm1"},
+            {"path": "C:\\Users\\me\\x", "token": "Lm1Lm1Lm1Lm1"},  # backslashes that are content
+            {"text": "line1\nline2 é — \t tab"},
+            {"code": "E69B43", "msg": "Agent disconnected: E69B43"},
+            {"url": "https://alice:hunter2hunter2@h/x?timeout=60"},
+        ],
+    )
+    def test_round_trip(self, payload):
+        result = json.loads(redact(json.dumps(payload, ensure_ascii=False)))
+
+        assert result.keys() == payload.keys()
+        assert all(isinstance(value, str) for value in result.values())
+
+    @pytest.mark.parametrize(
+        "payload, expected",
+        [
+            (
+                {"command": 'set "OPENAI_API_KEY=Lm1Lm1Lm1Lm1"'},
+                {"command": 'set "OPENAI_API_KEY=[REDACTED]'},
+            ),
+            ({"command": "run --password hunter2hunter2"}, {"command": "run --password [REDACTED]"}),
+            (
+                {"command": 'run --password "hunter2hunter2"'},
+                {"command": 'run --password "[REDACTED]"'},
+            ),
+            ({"password": 'abcdefgh"ijklmn', "note": "x"}, {"password": "[REDACTED]", "note": "x"}),
+            # A secret stored under a JSON key — tool output streaming to the phone.
+            ({"token": "Lm1Lm1Lm1Lm1"}, {"token": "[REDACTED]"}),
+            (
+                {"result": {"api_key": "Lm1Lm1Lm1Lm1", "page": 2}, "ok": True},
+                {"result": {"api_key": "[REDACTED]", "page": 2}, "ok": True},
+            ),
+        ],
+    )
+    def test_and_the_secret_is_gone(self, payload, expected):
+        assert json.loads(redact(json.dumps(payload, ensure_ascii=False))) == expected

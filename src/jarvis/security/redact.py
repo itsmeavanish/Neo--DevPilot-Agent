@@ -156,21 +156,33 @@ def redact_url(url: str) -> str:
 _SECRET_NAME = (
     r"(?<![A-Za-z0-9])[A-Za-z0-9_-]*(?i:key|token|secret|password|passwd)(?![A-Za-z0-9])"
 )
+# A value is a run of content characters, and a backslash only ever counts as
+# half of a two-character escape — never on its own. That is what keeps
+# redacted JSON parseable: audit rows and SSE frames are redacted after
+# json.dumps, where a string's own quotes appear backslash-escaped and the
+# string ends at a bare quote. An escape is consumed whole or left whole, so
+# that boundary stays where it was. A quoted value may open backslash-escaped
+# for the same reason (a quoted flag inside a serialised command).
+_VALUE = r'''
+    (?:
+        (?P<quote>\\?["'])(?P<quoted>(?:[^"'\\\n]|\\.){8,})(?P=quote)
+      | (?P<bare>(?:[^\s"'\\;&|{}<>\[\]()]|\\.){8,})
+    )
+'''
+# `key_quote` is the closing quote of a serialised object key, so that
+# `{"token": "…"}` is read as token = "…" and not skipped over.
 _NAMED_ASSIGNMENT = re.compile(
     rf"""(?x)
-    (?P<name>{_SECRET_NAME})(?P<sep>\s*[:=]\s*)
-    (?:
-        (?P<quote>["'])(?P<quoted>[^"'\n]{{8,}})(?P=quote)
-      | (?P<bare>[^\s"';&|{{}}<>\[\]()]{{8,}})
-    )
+    (?P<name>{_SECRET_NAME})(?P<key_quote>\\?["'])?(?P<sep>\s*[:=]\s*)
+    {_VALUE}
     """
 )
 # A flag whose name ends in the credential word: `--password x`, but not
 # `--max-tokens 1000`.
 _CLI_FLAG = re.compile(
-    r"""(?x)
+    rf"""(?x)
     (?P<name>(?<!\S)--?[A-Za-z0-9-]*(?i:key|token|password|secret))(?P<sep>\s+)
-    (?P<bare>\S{8,})
+    {_VALUE}
     """
 )
 # "…_key" names that are not credentials, by the word in front of "key".
@@ -202,7 +214,8 @@ def _mask_assignment(match: re.Match[str]) -> str:
     if not _is_credential_name(groups["name"]) or not _is_secret_value(value):
         return match.group(0)
     quote = groups.get("quote") or ""
-    return f"{groups['name']}{groups['sep']}{quote}{REDACTED}{quote}"
+    key_quote = groups.get("key_quote") or ""
+    return f"{groups['name']}{key_quote}{groups['sep']}{quote}{REDACTED}{quote}"
 
 
 #: (pattern, replacement) applied in order. Earlier rules see the raw text, so
