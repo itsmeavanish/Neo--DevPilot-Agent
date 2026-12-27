@@ -178,10 +178,13 @@ describe('Key-serving routes need the Admin key (#18 lockdown)', () => {
   });
 
   it('chat completions are unaffected by the Admin key gate', async () => {
+    // Seeding a provider key is an owner action (#47); the proxy call below is not.
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY;
     const added = await request(app, 'POST', '/api/keys', {
       platform: 'groq', key: 'gsk_lockdown_test', label: 'lockdown',
-    });
+    }, adminHeaders());
     expect(added.status).toBe(201);
+    delete process.env.FREELLM_ADMIN_KEY;
 
     // Fake upstream: the request must clear proxy auth and reach routing
     // with no Admin key configured and no admin header sent.

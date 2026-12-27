@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { initDb, getDb } from '../../db/index.js';
+import { ADMIN_KEY, adminHeaders } from '../helpers/routerHarness.js';
 
+// Owner-only since #47: every call here speaks as the owner.
 async function request(app: Express, method: string, path: string, body?: any) {
   const server = app.listen(0);
   const addr = server.address() as any;
@@ -10,7 +12,7 @@ async function request(app: Express, method: string, path: string, body?: any) {
 
   const res = await fetch(url, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...adminHeaders() },
     body: body ? JSON.stringify(body) : undefined,
   });
 
@@ -24,8 +26,13 @@ describe('Keys API', () => {
 
   beforeAll(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    process.env.FREELLM_ADMIN_KEY = ADMIN_KEY;
     initDb(':memory:');
     app = createApp();
+  });
+
+  afterAll(() => {
+    delete process.env.FREELLM_ADMIN_KEY;
   });
 
   beforeEach(() => {
