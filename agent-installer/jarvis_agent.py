@@ -10,6 +10,7 @@ import platform
 import subprocess
 import sys
 import secrets
+import signal
 from datetime import datetime, timezone
 from pathlib import Path
 # Auto-install dependencies
@@ -141,9 +142,14 @@ def _decode_output(b: bytes) -> str:
     return b.decode("utf-8", errors="replace")
 
 
+# POSIX: every command runs in its own session (= its own process group), so
+# a timeout can take the whole tree down at once — see _kill_process_tree.
+_OWN_SESSION = {"start_new_session": True} if os.name == "posix" else {}
+
+
 def _kill_process_tree(proc):
-    """Kill a subprocess and (on Windows) its children — a timed-out dev
-    server must not keep running orphaned on the laptop."""
+    """Kill a subprocess and its children — a timed-out dev server must not
+    keep running orphaned on the laptop."""
     try:
         if platform.system() == "Windows":
             subprocess.run(
@@ -151,8 +157,24 @@ def _kill_process_tree(proc):
                 capture_output=True,
             )
         else:
-            proc.kill()
+            # Signaling the group reaches the shell and every child it
+            # spawned. proc.kill() alone would only reach the shell.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # already gone
+            except OSError:
+                proc.kill()  # no group to signal: at least the shell
     except Exception:
+        pass
+
+
+async def _reap(proc):
+    """Wait for a killed process to exit, so reporting it killed is a fact
+    rather than an intention."""
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:
         pass
 
 
@@ -275,6 +297,7 @@ class JarvisAgent:
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
                 cwd=cwd,
+                **_OWN_SESSION,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
             return {
@@ -286,10 +309,12 @@ class JarvisAgent:
         except asyncio.TimeoutError:
             if proc is not None:
                 _kill_process_tree(proc)
+                await _reap(proc)
             return {"success": False, "error": f"Timeout after {timeout}s (process killed)", "stdout": "", "stderr": "", "exit_code": -1}
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 _kill_process_tree(proc)
+                await _reap(proc)
             return {"success": False, "error": str(e), "stdout": "", "stderr": "", "exit_code": -1}
 
     async def execute_stream(self, cmd, timeout=300, request_id=None):
@@ -307,6 +332,7 @@ class JarvisAgent:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
+                **_OWN_SESSION,
             )
             stderr_task = asyncio.create_task(proc.stderr.read())
             # Deadline caps EVERY readline, so a silent process (output
@@ -339,12 +365,14 @@ class JarvisAgent:
         except asyncio.TimeoutError:
             if proc is not None:
                 _kill_process_tree(proc)
+                await _reap(proc)
             await self._send({"type": "stream_end", "request_id": request_id,
                               "success": False, "error": f"Timeout after {timeout}s (process killed)",
                               "exit_code": -1, "stderr": ""})
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 _kill_process_tree(proc)
+                await _reap(proc)
             await self._send({"type": "stream_end", "request_id": request_id,
                               "success": False, "error": str(e), "exit_code": -1, "stderr": ""})
 

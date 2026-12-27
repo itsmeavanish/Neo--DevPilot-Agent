@@ -1,13 +1,17 @@
 """
 Phase 1 reliability tests: agent staleness sweep + pings, FreeLLM tool-message
-passthrough, durable chat DB path.
+passthrough, durable chat DB path, and the agent's process-tree kill.
 """
 
 import asyncio
 import json
+import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
-import pytest
+import psutil
 
 from jarvis.config import get_settings
 
@@ -140,6 +144,64 @@ def _load_agent_module(tmp_path, monkeypatch):
     return mod
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Laptop Agent: timed-out commands are killed root to leaf
+# ─────────────────────────────────────────────────────────────────────────────
+
+_KILL_TIMEOUT_S = 5
+
+
+def _sleeper_command(marker: str) -> str:
+    """A long-running command shaped like `npm run dev`: a shell blocking on a
+    child it started. The child carries `marker` in its argv so a test can ask
+    whether it is still alive. Same shape on cmd.exe and on /bin/sh."""
+    sleeper = f'"{sys.executable}" -c "import time; time.sleep(60)" -- {marker}'
+    if sys.platform == "win32":
+        return f'start /b "" {sleeper} & ping -n 60 127.0.0.1 > nul'
+    return f'{sleeper} & wait'
+
+
+def _process_with(marker: str) -> bool:
+    """Is any process still running with `marker` in its command line?"""
+    for proc in psutil.process_iter(["cmdline"]):
+        try:
+            if any(marker in arg for arg in (proc.info["cmdline"] or [])):
+                return True
+        except psutil.Error:
+            continue
+    return False
+
+
+def _wait_until(condition, timeout_s: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
+
+
+class _AgentCall:
+    """Runs an agent coroutine on a worker thread (its own event loop) so a
+    test can watch the process tree while the command is still running."""
+
+    def __init__(self, coro):
+        self._coro = coro
+        self.result = None
+        self._thread = threading.Thread(target=self._run)
+
+    def _run(self) -> None:
+        self.result = asyncio.run(self._coro)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._thread.join(timeout=60)
+        assert not self._thread.is_alive(), "agent call did not return"
+
+
 class TestAgentExecuteEngine:
     def _bare_agent(self, mod):
         agent = mod.JarvisAgent.__new__(mod.JarvisAgent)
@@ -167,22 +229,29 @@ class TestAgentExecuteEngine:
     def test_execute_stream_timeout_kills_and_reports(self, tmp_path, monkeypatch):
         mod = _load_agent_module(tmp_path, monkeypatch)
         agent, sent = self._bare_agent(mod)
-        if mod.platform.system() != "Windows":
-            pytest.skip("windows-specific sleep command")
-        asyncio.run(agent.execute_stream(
-            "ping -n 30 127.0.0.1 > nul", timeout=2, request_id="r2"))
+        marker = f"jarvis-kill-test-{uuid4().hex}"
+        call = _AgentCall(agent.execute_stream(
+            _sleeper_command(marker), timeout=_KILL_TIMEOUT_S, request_id="r2"))
+        with call:
+            assert _wait_until(lambda: _process_with(marker)), "long-running child never started"
         ends = [m for m in sent if m["type"] == "stream_end"]
         assert ends and ends[0]["success"] is False
         assert "killed" in ends[0]["error"].lower()
+        assert _wait_until(lambda: not _process_with(marker)), \
+            "the timed-out command's child outlived it"
 
     def test_execute_timeout_kills_process(self, tmp_path, monkeypatch):
         mod = _load_agent_module(tmp_path, monkeypatch)
         agent, _ = self._bare_agent(mod)
-        if mod.platform.system() != "Windows":
-            pytest.skip("windows-specific ping command")
-        result = asyncio.run(agent.execute("ping -n 30 127.0.0.1 > nul", timeout=2))
+        marker = f"jarvis-kill-test-{uuid4().hex}"
+        call = _AgentCall(agent.execute(_sleeper_command(marker), timeout=_KILL_TIMEOUT_S))
+        with call:
+            assert _wait_until(lambda: _process_with(marker)), "long-running child never started"
+        result = call.result
         assert result["success"] is False
         assert "killed" in result["error"].lower()
+        assert _wait_until(lambda: not _process_with(marker)), \
+            "the timed-out command's child outlived it"
 
     def test_decode_output_cascades_codepages(self, tmp_path, monkeypatch):
         mod = _load_agent_module(tmp_path, monkeypatch)
