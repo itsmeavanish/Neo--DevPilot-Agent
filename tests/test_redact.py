@@ -37,6 +37,7 @@ from tests.redaction_fixtures import (
     PASSWORD,
     PEM,
     PEM_MASKED,
+    UNSHAPED_KEY,
     curl_user,
 )
 
@@ -295,6 +296,80 @@ class TestCliForms:
         assert redact(text) == text
 
 
+class TestEnvironmentAssignments:
+    """`NAME=value` as a shell sees it: on a line of its own, or prefixing the
+    command that reads it (`PGPASSWORD=… psql`). The names are the ones tools
+    document for passing a credential without putting it in argv."""
+
+    def test_pgpassword_prefixing_a_command(self):
+        assert redact("PGPASSWORD=s3cr3t psql -h db -U app") == "PGPASSWORD=[REDACTED] psql -h db -U app"
+
+    def test_mysql_pwd(self):
+        assert redact("MYSQL_PWD=s3cr3t mysql -u root") == "MYSQL_PWD=[REDACTED] mysql -u root"
+        assert redact("MYSQL_PWD=s3cr3t") == "MYSQL_PWD=[REDACTED]"
+
+    def test_rediscli_auth(self):
+        assert redact("REDISCLI_AUTH=s3cr3t redis-cli ping") == "REDISCLI_AUTH=[REDACTED] redis-cli ping"
+        assert redact("export REDISCLI_AUTH=s3cr3t") == "export REDISCLI_AUTH=[REDACTED]"
+
+    def test_any_credential_named_variable_prefixing_a_command(self):
+        # No vendor prefix to give the value away: only the form masks it.
+        command = f"AWS_SECRET_ACCESS_KEY={UNSHAPED_KEY} aws s3 ls"
+
+        assert redact(command) == "AWS_SECRET_ACCESS_KEY=[REDACTED] aws s3 ls"
+
+    def test_a_quoted_value_with_spaces(self):
+        assert redact('export PGPASSWORD="two words" psql') == 'export PGPASSWORD="[REDACTED]" psql'
+
+    def test_each_line_of_a_script(self):
+        script = "PGPASSWORD=s3cr3t psql -c '\\dt'\nMYSQL_PWD=s3cr3t mysqldump app\n"
+
+        assert redact(script) == "PGPASSWORD=[REDACTED] psql -c '\\dt'\nMYSQL_PWD=[REDACTED] mysqldump app\n"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "GOOGLE_APPLICATION_CREDENTIALS=/home/me/svc.json gcloud auth list",  # a path, not a secret
+            "PATH=/usr/local/bin:/usr/bin python3",
+            "PWD=/home/me1/bin",  # PWD is where you are, not a password
+            "PGPASSWORD=$PG_PASS psql -h db",  # a reference
+            "PGPASSWORD=hunter psql -h db",  # a plain word: no more a credential than `password = x` is
+            "    password=req.form.get('pw')\n",  # code, not an environment
+            "    password=user.password1; next()\n",
+        ],
+    )
+    def test_lookalikes_are_left_alone(self, text):
+        assert redact(text) == text
+
+
+class TestRedisCliPassword:
+    """redis-cli takes its password with `-a` / `--pass`. Its port flag is
+    `-p` — and a spaced bare `-p <value>` stays alone everywhere, because it
+    is a port at least as often as a password."""
+
+    @pytest.mark.parametrize(
+        "command, expected",
+        [
+            ("redis-cli -a s3cr3t ping", "redis-cli -a [REDACTED] ping"),
+            ("redis-cli --no-auth-warning -a s3cr3t --scan", "redis-cli --no-auth-warning -a [REDACTED] --scan"),
+            ("redis-cli --pass=s3cr3t ping", "redis-cli --pass=[REDACTED] ping"),
+        ],
+    )
+    def test_password_flag(self, command, expected):
+        assert redact(command) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "redis-cli -h cache -p 6379 ping",  # the port
+            "pg_dump -h db -p 5432 -U app",  # a port on another tool
+            "redis-cli -a $REDIS_PASSWORD ping",  # a reference
+        ],
+    )
+    def test_port_flags_and_references_are_left_alone(self, text):
+        assert redact(text) == text
+
+
 class TestRedactObj:
     def test_string_values_under_credential_named_keys(self):
         payload = {
@@ -318,6 +393,18 @@ class TestRedactObj:
 
     def test_keys_are_never_changed(self):
         assert list(redact_obj({"password": PASSWORD})) == ["password"]
+
+    def test_well_known_credential_variables_name_a_credential(self):
+        # One predicate drives the text rules and the key masking alike.
+        payload = {"MYSQL_PWD": "s3cr3t", "REDISCLI_AUTH": "s3cr3t", "env": {"PGPASSWORD": "s3cr3t"}}
+
+        assert redact_obj(payload) == {
+            "MYSQL_PWD": REDACTED, "REDISCLI_AUTH": REDACTED, "env": {"PGPASSWORD": REDACTED},
+        }
+
+    @pytest.mark.parametrize("key", ["PWD", "PATH", "GOOGLE_APPLICATION_CREDENTIALS"])
+    def test_ordinary_variables_do_not(self, key):
+        assert redact_obj({key: "/home/me1/bin"}) == {key: "/home/me1/bin"}
 
     def test_non_string_values_are_untouched(self):
         payload = {"device": 123456, "name": "usb", "token": 1234567, "ratio": 1.5e300, "ok": True, "x": None}

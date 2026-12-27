@@ -99,6 +99,10 @@ _CREDENTIAL_KEY_WORDS = (
     "apikey", "token", "secret", "password", "passwd", "authorization",
     "phoneid", "credential", "privatekey", "secretkey", "accesskey",
 )
+#: Credential variables no suffix rule reaches, named in full. ``PWD`` is not
+#: among them: it is where you are. (``PGPASSWORD`` needs no row: it ends in
+#: "password". ``GOOGLE_APPLICATION_CREDENTIALS`` holds a path, not a secret.)
+_NAMED_CREDENTIALS = frozenset({"mysqlpwd", "rediscliauth"})
 #: The bare words among them are also ordinary nouns ("token": "if" is what a
 #: lexer returns), so for them the value has to look like a credential too.
 _BARE_NOUN_KEYS = frozenset({"token", "secret"})
@@ -109,7 +113,7 @@ def is_credential_key(key: object) -> bool:
     if not isinstance(key, str):
         return False
     compact = re.sub(r"[^a-z0-9]+", "", key.lower())
-    return compact.endswith(_CREDENTIAL_KEY_WORDS)
+    return compact in _NAMED_CREDENTIALS or compact.endswith(_CREDENTIAL_KEY_WORDS)
 
 
 def _looks_opaque(value: str) -> bool:
@@ -276,6 +280,14 @@ _DOCKER_LOGIN_PASSWORD = re.compile(
     (?P<cred>\S+)
     """
 )
+# redis-cli takes its password with -a (attached or spaced) or --pass. Its
+# port flag is -p, like every other tool's.
+_REDISCLI_PASSWORD = re.compile(
+    rf"""(?x)
+    (?P<lead> \bredis-cli\b {_SAME_COMMAND} \s (?P<flag>-a|--pass) (?P<sep>=|\s+)? )
+    (?P<cred>\S+)
+    """
+)
 # A long flag whose name ends in the credential word: --password, --api-key,
 # --client-secret — but not --max-tokens or --token-count.
 _LONG_FLAG = re.compile(
@@ -290,6 +302,17 @@ _LONG_FLAG = re.compile(
 _SET_QUOTED = re.compile(rf'(?P<lead>(?<!\S)set[ \t]+"{_NAME}=)(?P<quoted>[^"]*)(?P<close>")')
 _ENV_POWERSHELL = re.compile(rf"(?i)(?P<lead>\$env:{_NAME}[ \t]*=[ \t]*){_VALUE}")
 _ENV_LINE = re.compile(rf"(?xm)(?P<lead>^[ \t]*(?:export[ \t]+)?{_NAME}=){_VALUE}(?P<tail>[ \t]*)(?=\#|$)")
+# `NAME=value command …`: an assignment prefixing the command that reads it (the
+# shell passes it in the environment). The unquoted value is one shell word —
+# it ends at whitespace, so `;` `|` `&` `(` `)` cannot be part of it, and code
+# such as `password=get_pw(); next()` is not an environment line.
+_ENV_PREFIX = re.compile(
+    rf"""(?xm)
+    (?P<lead> ^[ \t]*(?:export[ \t]+)?{_NAME}= )
+    (?: (?P<quote>["'])(?P<quoted>[^"']*)(?P=quote) | (?P<bare>[^\s"';|&()]+) )
+    (?P<sep>[ \t]+) (?=\S)
+    """
+)
 
 
 def _mask_userinfo_style(match: re.Match[str]) -> str:
@@ -303,6 +326,16 @@ def _mask_userinfo_style(match: re.Match[str]) -> str:
 
 def _mask_attached_password(match: re.Match[str]) -> str:
     return match.group("lead") + (match.groupdict().get("sep") or "") + REDACTED
+
+
+def _mask_redis_password(match: re.Match[str]) -> str:
+    # `--pass` takes its value after "=" or a space; a bare `--passthrough` is
+    # another flag. `-a` takes it attached as well.
+    if match.group("flag") == "--pass" and not match.group("sep"):
+        return match.group(0)
+    if _is_placeholder(match.group("cred")):  # `-a $REDIS_PASSWORD`
+        return match.group(0)
+    return match.group("lead") + REDACTED
 
 
 def _mask_flag(match: re.Match[str]) -> str:
@@ -327,8 +360,9 @@ def _mask_named_assignment(match: re.Match[str]) -> str:
     if _is_placeholder(value) or (not quoted and not _looks_opaque(value)):
         return match.group(0)
     quote = groups.get("quote") or ""
-    tail = groups.get("tail") or ""
-    return f"{match.group('lead')}{quote}{REDACTED}{quote}{groups.get('close') or ''}{tail}"
+    tail = groups.get("tail") or ""  # an environment line's trailing blank
+    sep = groups.get("sep") or ""  # the space between a prefixing assignment and its command
+    return f"{match.group('lead')}{quote}{REDACTED}{quote}{groups.get('close') or ''}{tail}{sep}"
 
 
 def _mask_pem_body(match: re.Match[str]) -> str:
@@ -349,9 +383,11 @@ _RULES: list[tuple[re.Pattern[str], Any]] = [
     (_MYSQL_PASSWORD, _mask_attached_password),
     (_SSHPASS_PASSWORD, _mask_attached_password),
     (_DOCKER_LOGIN_PASSWORD, lambda m: m.group("lead") + REDACTED),
+    (_REDISCLI_PASSWORD, _mask_redis_password),
     (_LONG_FLAG, _mask_flag),
     (_SET_QUOTED, _mask_named_assignment),
     (_ENV_POWERSHELL, _mask_named_assignment),
+    (_ENV_PREFIX, _mask_named_assignment),
     (_ENV_LINE, _mask_named_assignment),
 ]
 
