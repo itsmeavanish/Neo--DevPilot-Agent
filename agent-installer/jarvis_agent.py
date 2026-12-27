@@ -12,6 +12,7 @@ import sys
 import secrets
 import signal
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 # Auto-install dependencies
 for pkg in ["websockets", "psutil"]:
@@ -96,6 +97,13 @@ _DENIALS_ONLY_AN_UPDATE_FIXES = {
     "invalid_capabilities",
     "missing_required_capabilities",
 }
+
+
+class Denial(Enum):
+    """What the reconnect loop does after the server refuses registration."""
+
+    COOLDOWN = "cooldown"  # may be fixed server-side; retried after the long cool-down
+    UPGRADE = "upgrade"    # no retry can ever succeed; only a new agent file can register
 
 
 def build_register_message(hostname, platform_name, device_id, device_token=None) -> dict:
@@ -238,6 +246,13 @@ async def _kill_and_reap(proc, wait_s: float = 5) -> bool:
         return False
 
 
+async def _pause(seconds: float) -> None:
+    """Wait before the next connection attempt. The one thing the reconnect
+    loop waits on, so a test can replace time here instead of patching
+    asyncio.sleep for the whole process."""
+    await asyncio.sleep(seconds)
+
+
 async def _timeout_report(proc, timeout) -> str:
     """The timeout error, worded only by what is actually known about the
     process: "killed" appears solely when its exit has been confirmed."""
@@ -248,9 +263,28 @@ async def _timeout_report(proc, timeout) -> str:
     return f"Timeout after {timeout}s (kill issued; exit not confirmed)"
 
 
+# ── Typed errors ────────────────────────────────────────────────────────────
+# Every failure frame carries `error_type` — for the server to branch on —
+# next to `error`, for a human. The names match the server's own vocabulary
+# (jarvis.devices.protocol) wherever both describe the same thing.
+ERR_INVALID_REQUEST = "invalid_request"     # the message cannot be acted on as sent
+ERR_NOT_FOUND = "not_found"                 # no such file or directory
+ERR_NOT_A_DIRECTORY = "not_a_directory"     # a directory was asked for; a file answered
+ERR_PERMISSION_DENIED = "permission_denied"
+ERR_TOO_LARGE = "too_large"
+ERR_IO_ERROR = "io_error"                   # any other filesystem failure
+ERR_FAILED = "failed"                       # anything else
+ERR_INVALID_CWD = "invalid_cwd"
+ERR_REJECTED_COMMAND = "rejected_command"
+ERR_TIMEOUT = "timeout"
+ERR_SPAWN_FAILED = "spawn_failed"
+ERR_UNAUTHORIZED = "unauthorized"
+ERR_UNSUPPORTED_CAPABILITY = "unsupported_capability"
+
+
 def _failure(error_type: str, error: str, **extra) -> dict:
-    """A typed failure: `error_type` is for the server to branch on, `error`
-    is for a human. Shape matches a command result that produced no output."""
+    """A typed failure of a command: no output was produced. `error_type` is
+    for the server to branch on, `error` is for a human."""
     return {
         "success": False,
         "error_type": error_type,
@@ -262,6 +296,20 @@ def _failure(error_type: str, error: str, **extra) -> dict:
     }
 
 
+def _reply_failure(reply_type: str, request_id, error_type: str, error: str, **extra) -> dict:
+    """A typed failure in the shape of the reply it answers: a file
+    operation's result, or an `error` frame for a message that could not be
+    handled at all."""
+    return {
+        "type": reply_type,
+        "request_id": request_id,
+        "success": False,
+        "error_type": error_type,
+        "error": error,
+        **extra,
+    }
+
+
 class _InvalidCwd(ValueError):
     """The server named a working directory that is not one on this laptop."""
 
@@ -269,9 +317,13 @@ class _InvalidCwd(ValueError):
 def _working_dir(cwd) -> "str | None":
     """The directory a command must run in, or None for the agent's own.
 
-    Only this laptop can see its own filesystem, so this is where a `cwd`
-    is checked: it has to name an existing directory. Raises _InvalidCwd
-    otherwise. `~` is expanded here, not on the server.
+    Only this laptop can see its own filesystem, so this is where a `cwd` is
+    judged. It has to be absolute — a relative one would resolve against
+    wherever the agent happened to be started, and the autostart task and a
+    manual launch do not start in the same place — and it has to name an
+    existing directory. `~` is expanded here, not on the server. Anything
+    else raises _InvalidCwd: a cwd the server should not have sent is
+    answered, never left to time out.
     """
     if cwd is None:
         return None
@@ -279,18 +331,28 @@ def _working_dir(cwd) -> "str | None":
         raise _InvalidCwd("must be a non-empty path")
     if any(ord(ch) < 32 or ch == "\x7f" for ch in cwd):
         raise _InvalidCwd("contains control characters")
-    path = Path(cwd).expanduser()
-    if not path.is_dir():
-        raise _InvalidCwd(f"not an existing directory: {cwd}")
+    try:
+        path = Path(cwd).expanduser()
+        if not path.is_absolute():
+            raise _InvalidCwd("must be an absolute path")
+        if not path.is_dir():
+            raise _InvalidCwd(f"not an existing directory: {cwd[:256]}")
+    except _InvalidCwd:
+        raise
+    except (RuntimeError, OSError, ValueError) as e:
+        # `~nobody` (no such home), a path the OS rejects outright.
+        raise _InvalidCwd(f"cannot be used as a directory ({e})") from e
     return str(path)
 
 
 def _spawn_error_type(error: Exception, cwd) -> str:
-    """A process that could not even start in the requested directory is a
-    bad directory from the server's point of view."""
-    if cwd is not None and isinstance(error, OSError):
-        return "invalid_cwd"
-    return "spawn_failed"
+    """`invalid_cwd` only when the OS says the directory itself is gone or is
+    not a directory — it can vanish between the check and the spawn. Anything
+    else that fails at spawn (permissions, a missing shell) is not the cwd's
+    doing, even when one was given."""
+    if cwd is not None and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        return ERR_INVALID_CWD
+    return ERR_SPAWN_FAILED
 
 
 class JarvisAgent:
@@ -311,9 +373,7 @@ class JarvisAgent:
         self.hmac_secret = None
         self.capabilities = []
         self.device_token = get_device_token()
-        # Set by connect() when the server refuses registration:
-        #   "cooldown" — may be fixed server-side; retried after a long cool-down.
-        #   "upgrade"  — no retry can ever succeed; only a new agent file can register.
+        # Set by connect() when the server refuses registration (a Denial).
         self.denied = None
         # Serializes WS sends: message handlers run as concurrent tasks, and
         # interleaved partial writes would corrupt the stream.
@@ -382,7 +442,7 @@ class JarvisAgent:
         and remember whether retrying could ever change the answer."""
         reason = data.get("reason") or "unknown"
         self.denied = (
-            "upgrade" if reason in _DENIALS_ONLY_AN_UPDATE_FIXES else "cooldown"
+            Denial.UPGRADE if reason in _DENIALS_ONLY_AN_UPDATE_FIXES else Denial.COOLDOWN
         )
         self.log(f"REGISTRATION DENIED ({reason}): {data.get('message', '')}", "ERROR")
         if reason == "unsupported_protocol":
@@ -409,11 +469,11 @@ class JarvisAgent:
         # this agent never trusts the channel blindly. Embedded control
         # characters are refused outright.
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
-            return _failure("rejected_command", "Rejected: control characters in command")
+            return _failure(ERR_REJECTED_COMMAND, "Rejected: control characters in command")
         try:
             workdir = _working_dir(cwd)
         except _InvalidCwd as e:
-            return _failure("invalid_cwd", f"Invalid cwd: {e}")
+            return _failure(ERR_INVALID_CWD, f"Invalid cwd: {e}")
         proc = None
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -433,7 +493,7 @@ class JarvisAgent:
             }
         except asyncio.TimeoutError:
             error = await _timeout_report(proc, timeout)
-            return _failure("timeout", error)
+            return _failure(ERR_TIMEOUT, error)
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 await _kill_and_reap(proc)
@@ -444,13 +504,13 @@ class JarvisAgent:
         a final stream_end. Used by the Claude Code relay for live output."""
         if any(ch in (cmd or "") for ch in ("\x00", "\r", "\n")):
             await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure("rejected_command", "Rejected: control characters")})
+                              **_failure(ERR_REJECTED_COMMAND, "Rejected: control characters")})
             return
         try:
             workdir = _working_dir(cwd)
         except _InvalidCwd as e:
             await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure("invalid_cwd", f"Invalid cwd: {e}")})
+                              **_failure(ERR_INVALID_CWD, f"Invalid cwd: {e}")})
             return
         proc = None
         try:
@@ -493,7 +553,7 @@ class JarvisAgent:
         except asyncio.TimeoutError:
             error = await _timeout_report(proc, timeout)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              **_failure("timeout", error)})
+                              **_failure(ERR_TIMEOUT, error)})
         except Exception as e:
             if proc is not None and proc.returncode is None:
                 await _kill_and_reap(proc)
@@ -510,26 +570,16 @@ class JarvisAgent:
             pass
 
         if not path.exists():
-            await self._send({
-                "type": "directory_listing",
-                "request_id": request_id,
-                "success": False,
-                "error": f"Path not found: {raw}",
-                "path": raw,
-                "files": [],
-                "count": 0,
-            })
+            await self._send(_reply_failure(
+                "directory_listing", request_id, ERR_NOT_FOUND, f"Path not found: {raw}",
+                path=raw, files=[], count=0,
+            ))
             return
         if not path.is_dir():
-            await self._send({
-                "type": "directory_listing",
-                "request_id": request_id,
-                "success": False,
-                "error": f"Not a directory: {path}",
-                "path": str(path),
-                "files": [],
-                "count": 0,
-            })
+            await self._send(_reply_failure(
+                "directory_listing", request_id, ERR_NOT_A_DIRECTORY, f"Not a directory: {path}",
+                path=str(path), files=[], count=0,
+            ))
             return
 
         files_out = []
@@ -554,15 +604,10 @@ class JarvisAgent:
                 except (OSError, PermissionError):
                     continue
         except PermissionError:
-            await self._send({
-                "type": "directory_listing",
-                "request_id": request_id,
-                "success": False,
-                "error": "Permission denied",
-                "path": str(path),
-                "files": [],
-                "count": 0,
-            })
+            await self._send(_reply_failure(
+                "directory_listing", request_id, ERR_PERMISSION_DENIED, "Permission denied",
+                path=str(path), files=[], count=0,
+            ))
             return
 
         await self._send({
@@ -581,55 +626,31 @@ class JarvisAgent:
         path = Path(raw).expanduser()
 
         if not path.exists() or not path.is_file():
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "content": "",
-                        "lines": 0,
-                        "language": "text",
-                        "size": 0,
-                        "error": f"File not found: {raw}",
-                    })
+            await self._send(_reply_failure(
+                "file_content", request_id, ERR_NOT_FOUND, f"File not found: {raw}",
+                path=raw, content="", lines=0, language="text", size=0,
+            ))
             return
 
         try:
             size = path.stat().st_size
         except OSError as e:
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": str(e),
-                    })
+            await self._send(_reply_failure("file_content", request_id, ERR_IO_ERROR, str(e), path=raw))
             return
 
         if size > 5 * 1024 * 1024:
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": str(path),
-                        "content": "",
-                        "lines": 0,
-                        "language": _detect_language(str(path)),
-                        "size": size,
-                        "error": "File too large (>5MB)",
-                    })
+            await self._send(_reply_failure(
+                "file_content", request_id, ERR_TOO_LARGE, "File too large (>5MB)",
+                path=str(path), content="", lines=0, language=_detect_language(str(path)), size=size,
+            ))
             return
 
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
-            await self._send({
-                        "type": "file_content",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": str(path),
-                        "error": str(e),
-                    })
+            await self._send(_reply_failure(
+                "file_content", request_id, ERR_IO_ERROR, str(e), path=str(path),
+            ))
             return
 
         all_lines = text.splitlines(keepends=True)
@@ -671,13 +692,9 @@ class JarvisAgent:
         create_backup = bool(data.get("create_backup", True))
 
         if content is None:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": "content is required",
-                    })
+            await self._send(_reply_failure(
+                "file_result", request_id, ERR_INVALID_REQUEST, "content is required", path=raw,
+            ))
             return
 
         path = Path(raw).expanduser()
@@ -688,13 +705,9 @@ class JarvisAgent:
 
         blocked = self._path_write_blocked(path)
         if blocked:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": blocked,
-                    })
+            await self._send(_reply_failure(
+                "file_result", request_id, ERR_PERMISSION_DENIED, blocked, path=raw,
+            ))
             return
 
         backup_path = None
@@ -719,33 +732,24 @@ class JarvisAgent:
                         "bytes_written": nbytes,
                     })
         except PermissionError:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": str(path),
-                        "error": "Permission denied",
-                    })
+            await self._send(_reply_failure(
+                "file_result", request_id, ERR_PERMISSION_DENIED, "Permission denied", path=str(path),
+            ))
         except OSError as e:
-            await self._send({
-                        "type": "file_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": str(e),
-                    })
+            await self._send(_reply_failure("file_result", request_id, ERR_IO_ERROR, str(e), path=raw))
 
     async def _reply_project_info(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
         path = Path(raw).expanduser()
-        if not path.exists() or not path.is_dir():
-            await self._send({
-                        "type": "project_info_result",
-                        "request_id": request_id,
-                        "success": False,
-                        "path": raw,
-                        "error": f"Path not found: {raw}",
-                    })
+        if not path.exists():
+            await self._send(_reply_failure(
+                "project_info_result", request_id, ERR_NOT_FOUND, f"Path not found: {raw}", path=raw,
+            ))
+            return
+        if not path.is_dir():
+            await self._send(_reply_failure(
+                "project_info_result", request_id, ERR_NOT_A_DIRECTORY, f"Not a directory: {raw}", path=raw,
+            ))
             return
 
         p = path
@@ -796,26 +800,18 @@ class JarvisAgent:
         file_pattern = data.get("file_pattern")  # e.g. "*.py"
 
         if not query:
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": "Empty search query",
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_INVALID_REQUEST, "Empty search query",
+                results=[], total_matches=0,
+            ))
             return
 
         path = Path(search_path).expanduser()
         if not path.exists():
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": f"Path not found: {search_path}",
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_NOT_FOUND, f"Path not found: {search_path}",
+                results=[], total_matches=0,
+            ))
             return
 
         results = []
@@ -897,24 +893,15 @@ class JarvisAgent:
                     })
 
         except asyncio.TimeoutError:
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": "Search timed out after 30s",
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_TIMEOUT, "Search timed out after 30s",
+                results=[], total_matches=0,
+            ))
             return
         except Exception as e:
-            await self._send({
-                "type": "search_result",
-                "request_id": request_id,
-                "success": False,
-                "error": str(e),
-                "results": [],
-                "total_matches": 0,
-            })
+            await self._send(_reply_failure(
+                "search_result", request_id, ERR_FAILED, str(e), results=[], total_matches=0,
+            ))
             return
 
         await self._send({
@@ -936,13 +923,9 @@ class JarvisAgent:
                 self.log(f"Unauthorized message received (invalid token): {msg_type}", "ERROR")
                 # Still reply with an error if there's a request_id
                 if request_id:
-                    await self._send({
-                        "type": "error",
-                        "request_id": request_id,
-                        "success": False,
-                        "error_type": "unauthorized",
-                        "error": "Unauthorized: invalid session token"
-                    })
+                    await self._send(_reply_failure(
+                        "error", request_id, ERR_UNAUTHORIZED, "Unauthorized: invalid session token",
+                    ))
                 return
 
             if msg_type == "ping":
@@ -989,13 +972,10 @@ class JarvisAgent:
                 # send only what this agent declared at register.
                 self.log(f"Refusing message type this agent does not handle: {msg_type}", "WARN")
                 if request_id:
-                    await self._send({
-                        "type": "error",
-                        "request_id": request_id,
-                        "success": False,
-                        "error_type": "unsupported_capability",
-                        "error": f"Agent {AGENT_VERSION} does not handle '{msg_type}'",
-                    })
+                    await self._send(_reply_failure(
+                        "error", request_id, ERR_UNSUPPORTED_CAPABILITY,
+                        f"Agent {AGENT_VERSION} does not handle '{msg_type}'",
+                    ))
 
         except Exception as e:
             self.log(f"Error: {e}", "ERROR")
@@ -1088,7 +1068,7 @@ class JarvisAgent:
                     self.log("Connection closed by server. Reconnecting...", "WARN")
                 else:
                     failures += 1
-                    if self.denied == "upgrade":
+                    if self.denied is Denial.UPGRADE:
                         # No retry can change the answer: only a different
                         # agent file can register. Stop asking — see
                         # _wait_until_stopped for why that means idling, not exiting.
@@ -1100,7 +1080,7 @@ class JarvisAgent:
                         self.running = False
                         await self._wait_until_stopped()
                         break
-                    if self.denied == "cooldown":
+                    if self.denied is Denial.COOLDOWN:
                         delay = 300.0
                     elif failures <= 3:
                         delay = 5.0
@@ -1128,7 +1108,7 @@ class JarvisAgent:
 
             if self.running and delay > 0:
                 try:
-                    await asyncio.sleep(delay)
+                    await _pause(delay)
                 except KeyboardInterrupt:
                     self.running = False
 

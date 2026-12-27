@@ -10,6 +10,7 @@ Seams (pre-agreed in the ticket):
     standalone module (same pattern as TestAgentExecuteEngine)
 """
 
+import ast
 import asyncio
 import json
 import time
@@ -530,6 +531,34 @@ class TestCwdOnTheWire:
         assert resp.json()["stdout"] == "hi\n"
 
 
+class TestCwdIsAbsoluteOrRefused:
+    @pytest.mark.parametrize(
+        "cwd", ["relative/dir", "./here", "C:drive-relative", "x" * 5000],
+    )
+    async def test_a_cwd_the_laptop_would_have_to_guess_at_is_refused_here(self, cwd):
+        """A relative cwd resolves against wherever the agent was started —
+        the autostart task and a manual launch differ — so it is refused
+        before it reaches the wire, and its value is not echoed back."""
+        reg, ws = await _registered("CAP00010", capabilities=("ping", "execute", "execute_stream"))
+
+        result = await reg.send_command_to_agent("CAP00010", "echo hi", timeout=5, cwd=cwd)
+        items = [item async for item in reg.stream_command_from_agent("CAP00010", "echo hi", cwd=cwd)]
+
+        assert result["error_type"] == "invalid_cwd"
+        assert items[0]["error_type"] == "invalid_cwd"
+        assert ws.sent == []
+        assert cwd not in json.dumps([result, items])
+
+    @pytest.mark.parametrize("cwd", ["C:/work", r"\\server\share\dir", "/home/me/work", "~/projects"])
+    async def test_an_absolute_cwd_is_sent_as_given(self, cwd):
+        reg, ws = await _registered("CAP00011", capabilities=("ping", "execute"))
+
+        frame = await _dispatch_and_answer(
+            reg, ws, "CAP00011", reg.send_command_to_agent("CAP00011", "echo hi", timeout=5, cwd=cwd),
+        )
+
+        assert frame["cwd"] == cwd
+
 # ─────────────────────────────────────────────────────────────────────────────
 # A device re-registers: the old connection's waiters fail now, not later
 # ─────────────────────────────────────────────────────────────────────────────
@@ -988,7 +1017,7 @@ class TestAgentSpeaksProtocol3:
             delays.append(delay)
             await real_sleep(0)
 
-        monkeypatch.setattr(mod.asyncio, "sleep", instant_sleep)
+        monkeypatch.setattr(mod, "_pause", instant_sleep)
 
         run = asyncio.ensure_future(agent.run())
         try:
@@ -1021,7 +1050,7 @@ class TestAgentSpeaksProtocol3:
             delays.append(delay)
             await real_sleep(0)
 
-        monkeypatch.setattr(mod.asyncio, "sleep", instant_sleep)
+        monkeypatch.setattr(mod, "_pause", instant_sleep)
 
         run = asyncio.ensure_future(agent.run())
         try:
@@ -1038,6 +1067,122 @@ class TestAgentSpeaksProtocol3:
         # The retry went through.
         assert agent.session_token == "sess"
 
+
+# Every `error_type` the Laptop Agent may put on a failure frame. Pinned here
+# so the vocabulary stays small and the names stay put; the server forwards
+# them to the phone unchanged.
+AGENT_ERROR_TYPES = {
+    "invalid_request", "not_found", "not_a_directory", "permission_denied",
+    "too_large", "io_error", "failed", "invalid_cwd", "rejected_command",
+    "timeout", "spawn_failed", "unauthorized", "unsupported_capability",
+}
+
+
+class TestCwdIsJudgedTotally:
+    @pytest.mark.parametrize(
+        "cwd", ["~no-such-user-zz9", "relative/dir", "./here"], ids=["unknown-home", "relative", "dot-relative"],
+    )
+    def test_an_unusable_cwd_is_answered_on_both_runners(self, tmp_path, monkeypatch, cwd):
+        """`~nobody` makes expanduser() raise RuntimeError (it escaped
+        `_InvalidCwd`, so nothing was sent and the server waited out the
+        timeout). A relative cwd would run against wherever the agent happened
+        to be started from — the autostart task and a manual launch differ."""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, sent = _bare_agent(mod)
+
+        result = asyncio.run(agent.execute("echo hi", timeout=20, cwd=cwd))
+        assert result["error_type"] == "invalid_cwd"
+
+        sent.clear()
+        asyncio.run(agent.execute_stream("echo hi", timeout=20, request_id="r12", cwd=cwd))
+        assert [(m["type"], m.get("error_type")) for m in sent] == [("stream_end", "invalid_cwd")]
+
+    @pytest.mark.parametrize(
+        ("raised", "expected"),
+        [
+            (PermissionError("denied"), "spawn_failed"),
+            (OSError("WinError 5"), "spawn_failed"),
+            (FileNotFoundError("gone"), "invalid_cwd"),
+            (NotADirectoryError("not a directory"), "invalid_cwd"),
+        ],
+    )
+    def test_a_spawn_failure_is_blamed_on_the_cwd_only_when_it_is_the_cwd(
+        self, tmp_path, monkeypatch, raised, expected
+    ):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, _ = _bare_agent(mod)
+
+        async def cannot_spawn(*args, **kwargs):
+            raise raised
+
+        # The process boundary: the directory passed the check, the OS refused at spawn.
+        monkeypatch.setattr(mod.asyncio, "create_subprocess_shell", cannot_spawn)
+
+        with_cwd = asyncio.run(agent.execute("echo hi", timeout=5, cwd=str(tmp_path)))
+        without_cwd = asyncio.run(agent.execute("echo hi", timeout=5))
+
+        assert with_cwd["error_type"] == expected
+        assert without_cwd["error_type"] == "spawn_failed"
+
+
+class TestAgentFailuresAreTyped:
+    def test_the_vocabulary_is_exactly_the_pinned_one(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        declared = {name[4:].lower() for name in vars(mod) if name.startswith("ERR_")}
+        assert declared == AGENT_ERROR_TYPES
+
+    async def test_every_file_failure_answers_with_a_known_error_type(self, tmp_path, monkeypatch):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent, sent = _bare_agent(mod)
+        (tmp_path / "plain.txt").write_text("x")
+        too_big = tmp_path / "big.bin"
+        too_big.write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
+        protected = "C:\\Windows\\system32\\x.txt" if mod.platform.system() == "Windows" else "/etc/x"
+
+        cases = [
+            ({"type": "directory_list", "path": str(tmp_path / "missing")}, "directory_listing", "not_found"),
+            ({"type": "directory_list", "path": str(tmp_path / "plain.txt")}, "directory_listing", "not_a_directory"),
+            ({"type": "file_read", "path": str(tmp_path / "missing.txt")}, "file_content", "not_found"),
+            ({"type": "file_read", "path": str(too_big)}, "file_content", "too_large"),
+            ({"type": "file_write", "path": "x.txt"}, "file_result", "invalid_request"),
+            ({"type": "file_write", "path": protected, "content": "x"}, "file_result", "permission_denied"),
+            ({"type": "project_info", "path": str(tmp_path / "missing")}, "project_info_result", "not_found"),
+            ({"type": "project_info", "path": str(tmp_path / "plain.txt")}, "project_info_result", "not_a_directory"),
+            ({"type": "file_search", "query": "  "}, "search_result", "invalid_request"),
+            ({"type": "file_search", "query": "x", "path": str(tmp_path / "missing")}, "search_result", "not_found"),
+        ]
+
+        for message, reply_type, error_type in cases:
+            sent.clear()
+            await agent.handle_message(json.dumps({
+                "request_id": "r", "session_token": agent.session_token, **message,
+            }))
+            assert len(sent) == 1, message
+            assert (sent[0]["type"], sent[0]["success"]) == (reply_type, False), message
+            assert sent[0]["error_type"] == error_type, message
+            assert sent[0]["error_type"] in AGENT_ERROR_TYPES
+
+    def test_no_failure_frame_is_built_by_hand(self):
+        """A failure frame with no `error_type` reaches the phone as
+        `error_type: None`. Every failure goes through the typed constructors,
+        so no literal in the agent says `"success": False` on its own."""
+        tree = ast.parse(AGENT_FILE.read_text(encoding="utf-8"))
+        constructors = {"_failure", "_reply_failure"}  # the two places that may say it
+        tree.body = [
+            node for node in tree.body
+            if not (isinstance(node, ast.FunctionDef) and node.name in constructors)
+        ]
+        hand_built = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Dict)
+            and any(
+                isinstance(key, ast.Constant) and key.value == "success"
+                and isinstance(value, ast.Constant) and value.value is False
+                for key, value in zip(node.keys, node.values)
+            )
+        ]
+        assert hand_built == []
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Dead message types are gone from both sides

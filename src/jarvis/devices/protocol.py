@@ -12,6 +12,8 @@ real handler.
 from __future__ import annotations
 
 import json
+import ntpath
+import posixpath
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -39,6 +41,8 @@ MAX_CAPABILITIES = 64
 #: A capability is a message-type name: a lowercase letter, then lowercase
 #: letters, digits and underscores — 64 characters at most.
 _CAPABILITY_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+#: A `cwd` is a path the laptop will have to resolve; bound it like the rest.
+_CWD_MAX_CHARS = 4096
 
 #: Machine-readable `reason` values on a `registration_denied` frame.
 UNSUPPORTED_PROTOCOL = "unsupported_protocol"
@@ -119,18 +123,25 @@ def cwd_error(cwd: object) -> dict | None:
     None when it may be sent (including `None` itself: no cwd asked for).
 
     Lexical only — whether the directory exists is the laptop's call, since
-    the Backend cannot see the laptop's filesystem.
+    the Backend cannot see the laptop's filesystem. What is checked here is
+    what only the sender can get wrong: it has to be absolute (or start with
+    `~`, which the laptop expands), because a relative cwd resolves against
+    wherever the agent happened to be started. The value itself is untrusted
+    and never echoed back.
     """
     if cwd is None:
         return None
-    if (
-        not isinstance(cwd, str)
-        or not cwd.strip()
-        or any(ord(ch) < 32 or ch == "\x7f" for ch in cwd)
-    ):
+    if not isinstance(cwd, str) or not cwd.strip():
+        return failure(INVALID_CWD, "cwd must be a non-empty path")
+    if len(cwd) > _CWD_MAX_CHARS:
+        return failure(INVALID_CWD, f"cwd is longer than {_CWD_MAX_CHARS} characters")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in cwd):
+        return failure(INVALID_CWD, "cwd contains control characters")
+    if not (cwd.startswith("~") or ntpath.isabs(cwd) or posixpath.isabs(cwd)):
         return failure(
             INVALID_CWD,
-            f"cwd must be a non-empty path without control characters, got {cwd!r}",
+            "cwd must be an absolute path (or start with ~, which the laptop expands): "
+            "a relative one resolves against wherever the agent was started",
         )
     return None
 
