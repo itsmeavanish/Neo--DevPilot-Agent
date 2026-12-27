@@ -617,3 +617,175 @@ class TestAgentHonoursCwd:
             ("result", "invalid_cwd"),
             ("stream_end", "invalid_cwd"),
         ]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Laptop Agent: speaks protocol 3
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PROTOCOL_DENIED = {
+    "type": "registration_denied",
+    "reason": "unsupported_protocol",
+    "supported": [3],
+    "upgrade_url": "https://example.invalid/upgrade",
+    "message": "This server speaks protocol 3 but the agent offered 2.",
+}
+
+
+class FakeSocket:
+    """Stands in for the `websockets` connection: scripted server replies."""
+
+    def __init__(self, replies):
+        self._replies = list(replies)
+        self.sent: list[dict] = []
+
+    async def send(self, text):
+        self.sent.append(json.loads(text))
+
+    async def recv(self):
+        return self._replies.pop(0)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+def _agent_with_replies(mod, monkeypatch, replies, connect_log=None):
+    """A real agent whose server is a FakeSocket answering `replies` (one
+    JSON frame per connect)."""
+    async def fake_connect(url, **kwargs):
+        if connect_log is not None:
+            connect_log.append(url)
+        return FakeSocket([json.dumps(r) for r in replies.pop(0)])
+
+    monkeypatch.setattr(mod.websockets, "connect", fake_connect)
+    return mod.JarvisAgent()
+
+
+class TestAgentSpeaksProtocol3:
+    def test_real_agent_handshake_is_accepted_by_the_backend(self, client, no_api_key, tmp_path, monkeypatch):
+        """The one test that keeps both sides honest: the register frame the
+        real agent builds is fed to the real server handler."""
+        from jarvis.devices import protocol
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent = _agent_with_replies(mod, monkeypatch, [[{"type": "registered", "message": "ok"}]])
+
+        assert asyncio.run(agent.connect()) is True
+        register = agent.ws.sent[0]
+        assert register["type"] == "register"
+
+        with client.websocket_connect(f"/api/v1/ws/agents/{mod.PAIRING_CODE}") as ws:
+            ws.send_text(json.dumps(register))
+            resp = json.loads(ws.receive_text())
+
+        assert resp["type"] == "registered"
+        assert resp["protocol_version"] == 3
+        assert resp["capabilities"] == sorted(register["capabilities"])
+        assert resp["capabilities"] == ALL_CAPABILITIES
+        assert protocol.REQUIRED_CAPABILITIES <= set(register["capabilities"])
+        assert set(register["capabilities"]) <= protocol.REQUEST_TYPES
+        assert register["agent_version"]
+
+    async def test_agent_refuses_only_what_it_did_not_declare(self, tmp_path, monkeypatch):
+        """Capabilities are enforced on the laptop too: every declared type
+        gets a real answer, a type it never declared gets a typed refusal."""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent = _agent_with_replies(mod, monkeypatch, [[{"type": "registered", "message": "ok"}]])
+        assert await agent.connect() is True
+
+        async def ask(msg_type):
+            agent.ws.sent.clear()
+            await agent.handle_message(json.dumps({
+                "type": msg_type, "request_id": "r", "session_token": agent.session_token,
+            }))
+            return agent.ws.sent
+
+        for declared in ALL_CAPABILITIES:
+            replies = await ask(declared)
+            assert replies, f"{declared}: no answer at all"
+            assert "unsupported_capability" not in [r.get("error_type") for r in replies], declared
+
+        (refusal,) = await ask("teleport")
+        assert refusal["type"] == "error"
+        assert refusal["error_type"] == "unsupported_capability"
+        assert "teleport" in refusal["error"]
+
+    def test_unsupported_protocol_is_surfaced_with_the_upgrade_instructions(self, tmp_path, monkeypatch, capsys):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent = _agent_with_replies(mod, monkeypatch, [[_PROTOCOL_DENIED]])
+
+        assert asyncio.run(agent.connect()) is False
+
+        out = capsys.readouterr().out
+        assert "unsupported_protocol" in out
+        assert "https://example.invalid/upgrade" in out
+        assert "[3]" in out
+
+    async def test_run_stops_retrying_after_an_unsupported_protocol_denial(self, tmp_path, monkeypatch, capsys):
+        mod = load_agent_module(tmp_path, monkeypatch)
+        attempts: list = []
+        agent = _agent_with_replies(
+            mod, monkeypatch, [[_PROTOCOL_DENIED]] * 50, connect_log=attempts,
+        )
+        # A retry that waits would never be seen: every sleep returns at once,
+        # so a loop that keeps retrying spins fast and shows up in `attempts`.
+        delays: list = []
+        real_sleep = asyncio.sleep
+
+        async def instant_sleep(delay):
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(mod.asyncio, "sleep", instant_sleep)
+
+        run = asyncio.ensure_future(agent.run())
+        try:
+            for _ in range(100):
+                await real_sleep(0.01)
+        finally:
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+
+        assert attempts and all(url.endswith(mod.PAIRING_CODE) for url in attempts)
+        assert len(attempts) == 1, "an unsupported agent must not keep knocking"
+        assert "https://example.invalid/upgrade" in capsys.readouterr().out
+
+    async def test_token_mismatch_is_still_retried_after_a_cooldown(self, tmp_path, monkeypatch, capsys):
+        """A pinned-code denial can be fixed server-side, so — unlike an
+        unsupported protocol — it is retried, on the long cool-down."""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        attempts: list = []
+        agent = _agent_with_replies(
+            mod, monkeypatch,
+            [[{"type": "registration_denied", "reason": "device-token-mismatch"}]]
+            + [[{"type": "registered", "message": "ok"}]] * 50,
+            connect_log=attempts,
+        )
+        delays: list = []
+        real_sleep = asyncio.sleep
+
+        async def instant_sleep(delay):
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(mod.asyncio, "sleep", instant_sleep)
+
+        run = asyncio.ensure_future(agent.run())
+        try:
+            for _ in range(200):
+                await real_sleep(0.01)
+                if len(attempts) >= 2:
+                    break
+        finally:
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+
+        assert len(attempts) >= 2
+        assert delays[0] == 300.0
+        assert agent.session_token is None or agent.registration_denied is False
+
+

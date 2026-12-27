@@ -64,10 +64,55 @@ def get_pairing_code():
     return code
 PAIRING_CODE = get_pairing_code()
 
-# Bump when the agent/server message protocol changes incompatibly.
-# The server logs it (and warns on old agents) but keeps accepting —
-# compatibility is managed per-message, not per-connection.
-PROTOCOL_VERSION = 2
+# ── Protocol ────────────────────────────────────────────────────────────────
+# `register` negotiates the protocol with the server: it refuses any version
+# but its own and only sends the message types declared below. Bump the
+# version with every incompatible change, together with the server's
+# `jarvis.devices.protocol`.
+PROTOCOL_VERSION = 3
+# Shown to the phone/ops in the device list — bump with each agent release.
+AGENT_VERSION = "3.0.0"
+# Every message type this agent handles — sent as its capabilities at
+# `register`. The server sends nothing else. Keep in step with the dispatch
+# table in handle_message(): tests/test_protocol_handshake.py checks both.
+CAPABILITIES = [
+    "ping",
+    "execute",
+    "execute_stream",
+    "directory_list",
+    "project_info",
+    "file_read",
+    "file_write",
+    "file_search",
+    "telemetry_request",
+]
+# Registration denials that retrying can never fix: only a different agent
+# file can register. Anything else may be repaired server-side, so it is
+# retried after the long cool-down.
+_DENIALS_ONLY_AN_UPDATE_FIXES = {
+    "unsupported_protocol",
+    "invalid_registration",
+    "invalid_capabilities",
+    "missing_required_capabilities",
+}
+
+
+def build_register_message(hostname, platform_name, device_id, device_token=None) -> dict:
+    """The `register` frame: protocol version, agent version and the message
+    types this agent handles (its capabilities)."""
+    msg = {
+        "type": "register",
+        "hostname": hostname,
+        "platform": platform_name,
+        "device_id": device_id,
+        "pairing_code": device_id,
+        "protocol_version": PROTOCOL_VERSION,
+        "agent_version": AGENT_VERSION,
+        "capabilities": list(CAPABILITIES),
+    }
+    if device_token:
+        msg["device_token"] = device_token
+    return msg
 
 
 def _file_extension(filename: str) -> str:
@@ -219,9 +264,11 @@ class JarvisAgent:
         self.hmac_secret = None
         self.capabilities = []
         self.device_token = get_device_token()
-        # Set by connect() when the server rejects our device token — retried
-        # on a long cool-down instead of the fast loop.
+        # Set by connect() when the server refuses registration. `denial_reason`
+        # is why; `needs_upgrade` means no retry can ever succeed.
         self.registration_denied = False
+        self.denial_reason = None
+        self.needs_upgrade = False
         # Serializes WS sends: message handlers run as concurrent tasks, and
         # interleaved partial writes would corrupt the stream.
         self._send_lock = asyncio.Lock()
@@ -234,6 +281,8 @@ class JarvisAgent:
     async def connect(self):
         self.log(f"Connecting to JARVIS server at {self.ws_url} ...")
         self.registration_denied = False
+        self.denial_reason = None
+        self.needs_upgrade = False
         try:
             # Generous timeout: the server may be cold-starting (free-tier
             # deploys can take ~60s to answer the first request).
@@ -241,17 +290,10 @@ class JarvisAgent:
                 websockets.connect(self.ws_url, ping_interval=30, close_timeout=10),
                 timeout=75
             )
-            # Send registration message with pairing code
-            reg_msg = {
-                "type": "register",
-                "hostname": self.name,
-                "platform": platform.system(),
-                "device_id": PAIRING_CODE,
-                "pairing_code": PAIRING_CODE,
-                "protocol_version": PROTOCOL_VERSION,
-            }
-            if self.device_token:
-                reg_msg["device_token"] = self.device_token
+            # Negotiate the protocol: version, agent version, capabilities.
+            reg_msg = build_register_message(
+                self.name, platform.system(), PAIRING_CODE, self.device_token
+            )
             await self.ws.send(json.dumps(reg_msg))
             # Wait for confirmation
             response = await asyncio.wait_for(self.ws.recv(), timeout=5)
@@ -259,6 +301,7 @@ class JarvisAgent:
             if data.get("type") == "registered":
                 self.session_token = data.get("session_token")
                 self.hmac_secret = data.get("hmac_secret")
+                # The server echoes the capabilities it will hold us to.
                 self.capabilities = data.get("capabilities", [])
                 new_token = data.get("device_token")
                 if new_token:
@@ -266,18 +309,13 @@ class JarvisAgent:
                     self.device_token = new_token
                     self.log("Device token issued by server and saved to ~/.jarvis/device_token", "INFO")
                 hmac_status = "HMAC enabled" if self.hmac_secret else "no HMAC"
-                self.log(f"Connected! {data.get('message', '')} ({hmac_status})", "SUCCESS")
+                self.log(
+                    f"Connected! protocol {data.get('protocol_version', PROTOCOL_VERSION)}, "
+                    f"agent {AGENT_VERSION}, {len(self.capabilities)} capabilities "
+                    f"({hmac_status})", "SUCCESS")
                 return True
             elif data.get("type") == "registration_denied":
-                self.registration_denied = True
-                self.log(f"REGISTRATION DENIED: {data.get('message', data.get('reason', 'unknown reason'))}", "ERROR")
-                self.log(
-                    "The server has pinned this pairing code to another device enrollment. "
-                    "Ask the server admin to clear it (DELETE /api/v1/ws/agents/"
-                    f"{PAIRING_CODE}/credentials) or generate a fresh pairing code and "
-                    "delete ~/.jarvis/pairing_code to re-pair.",
-                    "ERROR",
-                )
+                self._report_denial(data)
                 return False
             else:
                 self.log(f"Registration failed: {data}", "ERROR")
@@ -294,6 +332,30 @@ class JarvisAgent:
             payload = _hmac_sign_message(payload, self.hmac_secret)
         async with self._send_lock:
             await self.ws.send(json.dumps(payload))
+
+    def _report_denial(self, data: dict):
+        """The server refused registration. Say why in the operator's terms
+        and remember whether retrying could ever change the answer."""
+        reason = data.get("reason") or "unknown"
+        self.registration_denied = True
+        self.denial_reason = reason
+        self.needs_upgrade = reason in _DENIALS_ONLY_AN_UPDATE_FIXES
+        self.log(f"REGISTRATION DENIED ({reason}): {data.get('message', '')}", "ERROR")
+        if reason == "unsupported_protocol":
+            self.log(
+                f"This agent ({AGENT_VERSION}) speaks protocol {PROTOCOL_VERSION}; "
+                f"the server speaks {data.get('supported', [])}.", "ERROR")
+            self.log(f"Get a newer agent: {data.get('upgrade_url', '(no upgrade URL given)')}", "ERROR")
+        elif reason == "device-token-mismatch":
+            self.log(
+                "The server has pinned this pairing code to another device enrollment. "
+                "Restore ~/.jarvis/device_token, or ask the server admin to clear it "
+                f"(DELETE /api/v1/ws/agents/{PAIRING_CODE}/credentials), or pair again "
+                "with a fresh code.", "ERROR")
+        else:
+            self.log(
+                f"The server refused this agent ({AGENT_VERSION}) as it is. "
+                "Update the agent and restart it.", "ERROR")
 
     async def send_status(self):
         status = {
@@ -891,6 +953,19 @@ class JarvisAgent:
             elif msg_type == "telemetry_request":
                 await self._reply_telemetry(request_id)
 
+            else:
+                # Capabilities hold on this end too: the server promised to
+                # send only what this agent declared at register.
+                self.log(f"Refusing message type this agent does not handle: {msg_type}", "WARN")
+                if request_id:
+                    await self._send({
+                        "type": "error",
+                        "request_id": request_id,
+                        "success": False,
+                        "error_type": "unsupported_capability",
+                        "error": f"Agent {AGENT_VERSION} does not handle '{msg_type}'",
+                    })
+
         except Exception as e:
             self.log(f"Error: {e}", "ERROR")
 
@@ -942,6 +1017,12 @@ class JarvisAgent:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def _wait_until_stopped(self):
+        """Idle until the process is stopped. Deliberately not an exit: the
+        agent's launcher restarts an exited agent every 10 seconds, which
+        would turn "stop retrying" into a tight retry loop."""
+        await asyncio.Event().wait()
+
     async def run(self):
         print("\n" + "="*50)
         print("       JARVIS Remote Agent")
@@ -958,8 +1039,8 @@ class JarvisAgent:
         print("  to connect to THIS laptop only.")
         print("")
         print("="*50 + "\n")
-
-        # Reconnect-forever with exponential backoff + jitter. The server may
+        print(f"  Agent: {AGENT_VERSION} (protocol {PROTOCOL_VERSION})")
+        print("="*50 + "\n")
         # cold-start (60s+), the laptop may resume from sleep before Wi-Fi is
         # up, DNS may lag — giving up permanently was the old, broken behavior.
         failures = 0
@@ -975,8 +1056,20 @@ class JarvisAgent:
                     self.log("Connection closed by server. Reconnecting...", "WARN")
                 else:
                     failures += 1
+                    if self.needs_upgrade:
+                        # No retry can change the answer: only a different
+                        # agent file can register. Stop asking — see
+                        # _wait_until_stopped for why that means idling, not exiting.
+                        self.log(
+                            "This agent version cannot register with the server. "
+                            "NOT retrying — update jarvis_agent.py and restart the agent.",
+                            "ERROR",
+                        )
+                        self.running = False
+                        await self._wait_until_stopped()
+                        break
                     if self.registration_denied:
-                        # Will not fix itself in seconds — long cool-down.
+                        # May be fixed server-side — long cool-down.
                         delay = 300.0
                     elif failures <= 3:
                         delay = 5.0
