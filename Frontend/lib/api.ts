@@ -640,6 +640,32 @@ export async function setAIProvider(
   }
 }
 
+/** One model in the Router's catalog, as GET /project/ai/models reports it. */
+export interface AIModelInfo {
+  id: string;
+  name: string;
+  platform?: string;
+  /** The Router probed this model recently and it answered. */
+  verified: boolean;
+  /** ISO time of the last passing probe, when there was one. */
+  verified_at?: string | null;
+}
+
+export interface AIModelsResponse {
+  /** Every model the Router has enabled. `auto` lets the Router pick. */
+  enabled: AIModelInfo[];
+  /** The enabled models that are verified. */
+  verified: AIModelInfo[];
+}
+
+/**
+ * The Router's model catalog. Throws when it cannot be reached, so the
+ * caller can say why instead of showing an empty list.
+ */
+export async function getAIModels(): Promise<AIModelsResponse> {
+  return apiGet<AIModelsResponse>('/project/ai/models');
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
@@ -1105,7 +1131,7 @@ export function ideAgentStream(
   message: string,
   workspaceRoot: string,
   callbacks?: IDEAgentStreamCallbacks,
-  options?: { sessionId?: string; maxSteps?: number }
+  options?: { sessionId?: string; maxSteps?: number; model?: string }
 ): () => void {
   let aborted = false;
 
@@ -1120,6 +1146,8 @@ export function ideAgentStream(
         pairing_code: configManager.pairingCode?.trim().toUpperCase() || undefined,
         workspace_root: workspaceRoot || configManager.workspaceRoot || undefined,
         max_steps: options?.maxSteps || 15,
+        // A model the user picked; omitted lets the Router decide.
+        model: options?.model || undefined,
       });
 
       // Use XHR for progressive streaming (works in React Native)
