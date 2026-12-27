@@ -168,7 +168,9 @@ export async function startRouter(upstreams: Upstream[]): Promise<RouterHarness>
 
   return {
     app,
-    auth: { Authorization: `Bearer ${db.getUnifiedApiKey()}` },
+    // Read at use, not at start: an owner regenerating the key
+    // (POST /api/settings/api-key/regenerate) changes what the proxy accepts.
+    get auth() { return { Authorization: `Bearer ${db.getUnifiedApiKey()}` }; },
     admin: adminHeaders(),
     db: db.getDb(),
     tried,
