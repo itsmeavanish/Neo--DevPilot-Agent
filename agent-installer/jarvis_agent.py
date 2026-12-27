@@ -13,6 +13,8 @@ import subprocess
 import sys
 import secrets
 import signal
+import time
+from collections import OrderedDict
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -76,7 +78,8 @@ PAIRING_CODE = get_pairing_code()
 # `jarvis.devices.protocol`.
 PROTOCOL_VERSION = 3
 # Shown to the phone/ops in the device list — bump with each agent release.
-AGENT_VERSION = "3.0.0"
+# 3.1: signed + sequenced frames, WSS only, Admin key in a header, request ledger.
+AGENT_VERSION = "3.1.0"
 # Every message type this agent handles — sent as its capabilities at
 # `register`. The server sends nothing else. Keep in step with the dispatch
 # table in handle_message(): tests/test_protocol_handshake.py checks both.
@@ -199,6 +202,125 @@ def _hmac_sign_message(payload: dict, shared_secret: str) -> dict:
         shared_secret.encode(), sign_input.encode(), hashlib.sha256
     ).hexdigest()
     return {**payload, "_hmac_timestamp": timestamp, "_hmac_signature": signature}
+
+
+# How far a frame's timestamp may be from this laptop's clock.
+_HMAC_TOLERANCE_SECONDS = 30
+# The request ledger is bounded: this many request ids, each with an outcome
+# no larger than this, are remembered. A duplicate of anything else is
+# refused by name rather than re-run.
+DEDUPE_LEDGER_SIZE = 256
+DEDUPE_MAX_OUTCOME_CHARS = 64 * 1024
+# Clock skew is logged in full once per interval; a skewed server frame
+# arrives at least every 30 s (the heartbeat), and one line per frame would
+# bury everything else.
+_CLOCK_SKEW_LOG_EVERY_SECONDS = 30.0
+
+
+def _hmac_signature_genuine(frame: dict, shared_secret: str) -> bool:
+    """Was this exact frame signed with `shared_secret`? Everything in it is
+    covered — `seq` too, so a replay cannot be renumbered."""
+    import hashlib
+    import hmac as _hmac
+    signature = frame.get("_hmac_signature")
+    timestamp = frame.get("_hmac_timestamp")
+    if not isinstance(signature, str) or not signature or not timestamp:
+        return False
+    try:
+        int(timestamp)
+    except (ValueError, TypeError):
+        return False
+    filtered = {k: v for k, v in frame.items() if not k.startswith("_hmac_")}
+    canonical = json.dumps(filtered, sort_keys=True, separators=(",", ":"))
+    expected = _hmac.new(
+        shared_secret.encode(), f"{timestamp}.{canonical}".encode(), hashlib.sha256
+    ).hexdigest()
+    return _hmac.compare_digest(signature, expected)
+
+
+def _verify_inbound(frame, shared_secret: str, last_seq: int, now=None):
+    """Judge a frame from the server: `(seq, refusal)`, exactly one of which
+    is not None. `refusal` is `(reason, offset)`; `offset` — the server's
+    clock minus this laptop's, in seconds — is set for clock skew only.
+
+    The same order as the server's gate (`jarvis.security.hmac_auth.verify_frame`),
+    for the same reasons. Unsigned, then bad signature, then sequence, then
+    clock: only a frame the server really signed can be called clock skew, so
+    a forger never draws the typed reply; and a captured frame replayed later
+    is named a replay by its sequence, however old it is. A signed frame with
+    no `seq` is from a Backend that predates sequencing and is accepted —
+    protocol 3 kept it that way.
+    """
+    if not isinstance(frame, dict):
+        return None, ("unreadable", None)
+    if not shared_secret or not frame.get("_hmac_signature") or not frame.get("_hmac_timestamp"):
+        return None, ("unsigned", None)
+    if not _hmac_signature_genuine(frame, shared_secret):
+        return None, ("bad_signature", None)
+    if "seq" in frame:
+        seq = frame["seq"]
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= last_seq:
+            return None, ("bad_sequence", None)
+    else:
+        seq = None
+    offset = int(frame["_hmac_timestamp"]) - (time.time() if now is None else now)
+    if abs(offset) > _HMAC_TOLERANCE_SECONDS:
+        return None, ("clock_skew", offset)
+    return seq, None
+
+
+class _RequestLedger:
+    """The request ids this agent has already run, and what each answered.
+
+    The server mints a request id per command and a repeated id used to run
+    the command a second time. Now a repeated id is answered from here —
+    with the first outcome, once it exists — and never run again. Bounded:
+    the oldest ids are forgotten first, and an outcome too large to keep is
+    dropped (its duplicate then gets a typed `duplicate` error).
+    """
+
+    def __init__(self, capacity=None, max_outcome_chars=None):
+        # Read at construction, so the module constants are the single source.
+        self._capacity = DEDUPE_LEDGER_SIZE if capacity is None else capacity
+        self._max_outcome_chars = DEDUPE_MAX_OUTCOME_CHARS if max_outcome_chars is None else max_outcome_chars
+        self._entries: "OrderedDict[str, dict]" = OrderedDict()
+
+    def begin(self, request_id):
+        """Start `request_id`: None if it is new (the caller runs it), or the
+        entry of the run that already happened or is still going."""
+        if not request_id:
+            return None
+        entry = self._entries.get(request_id)
+        if entry is not None:
+            return entry
+        self._entries[request_id] = {"done": asyncio.Event(), "last": None, "outcome": None}
+        while len(self._entries) > self._capacity:
+            self._entries.popitem(last=False)
+        return None
+
+    def observe(self, request_id, frame: dict) -> None:
+        """Remember the last frame sent for a request still being handled —
+        for a stream its end, for everything else its one reply."""
+        if not request_id:
+            return
+        entry = self._entries.get(request_id)
+        if entry is not None and not entry["done"].is_set():
+            entry["last"] = frame
+
+    def finish(self, request_id) -> None:
+        """The handler for `request_id` is done: freeze what it answered and
+        release anything waiting on it. Unknown ids (a duplicate's own reply,
+        a frame with no id) are a no-op."""
+        if not request_id:
+            return
+        entry = self._entries.get(request_id)
+        if entry is None or entry["done"].is_set():
+            return
+        last = entry["last"]
+        if last is not None and len(json.dumps(last)) <= self._max_outcome_chars:
+            entry["outcome"] = last
+        entry["last"] = None
+        entry["done"].set()
 
 
 # ── Transport security (#24) ────────────────────────────────────────────────
@@ -364,6 +486,10 @@ ERR_TIMEOUT = "timeout"
 ERR_SPAWN_FAILED = "spawn_failed"
 ERR_UNAUTHORIZED = "unauthorized"
 ERR_UNSUPPORTED_CAPABILITY = "unsupported_capability"
+# Added with signed, sequenced frames: the server's clock and this laptop's
+# disagree, and a repeated request id whose outcome was not kept.
+ERR_CLOCK_SKEW = "clock_skew"
+ERR_DUPLICATE = "duplicate"
 
 
 def _failure(error_type: str, error: str, **extra) -> dict:
@@ -456,17 +582,35 @@ class JarvisAgent:
         self.name = DEVICE_NAME
         self.running = True
         self.ws = None
-        self.session_token = None
         self.hmac_secret = None
         self.capabilities = []
         self.device_token = get_device_token()
         # Set by connect() when the server refuses registration (a Denial).
         self.denied = None
         # Serializes WS sends: message handlers run as concurrent tasks, and
-        # interleaved partial writes would corrupt the stream.
+        # interleaved partial writes would corrupt the stream — or swap the
+        # sequence numbers.
         self._send_lock = asyncio.Lock()
         # In-flight handler tasks (kept referenced so they aren't GC'd).
         self._tasks: set = set()
+        # Per-session state, set up by _open_session() once `registered`
+        # arrives (the handshake frames are the only unsigned ones).
+        self._outbound_seq = 0      # last seq sent
+        self._inbound_seq = 0       # last seq accepted from the server
+        self._ledger = _RequestLedger()
+        self._rejected: dict = {}   # reason -> frames refused this session
+        self._last_skew_log = None  # monotonic time of the last skew log line
+
+    def _open_session(self, hmac_secret) -> None:
+        """A new session starts with `registered`: its secret, and sequence
+        numbers that start over — no request id or counter carries over from
+        the previous connection."""
+        self.hmac_secret = hmac_secret
+        self._outbound_seq = 0
+        self._inbound_seq = 0
+        self._ledger = _RequestLedger()
+        self._rejected = {}
+        self._last_skew_log = None
 
     def log(self, msg, level="INFO"):
         # The Admin key is never printed, whatever ends up in a message — a
@@ -502,8 +646,22 @@ class JarvisAgent:
             response = await asyncio.wait_for(self.ws.recv(), timeout=5)
             data = json.loads(response)
             if data.get("type") == "registered":
-                self.session_token = data.get("session_token")
-                self.hmac_secret = data.get("hmac_secret")
+                # The session secret is what every later frame is verified
+                # by, in both directions. Without one nothing the server
+                # sends could ever be checked — refuse rather than come up
+                # paired and blind.
+                secret = data.get("hmac_secret")
+                if not isinstance(secret, str) or not secret:
+                    self.log(
+                        "The server issued no HMAC secret, so nothing it sends could be "
+                        "verified. Not registering — update the server.", "ERROR")
+                    self.denied = Denial.COOLDOWN
+                    try:
+                        await self.ws.close()
+                    except Exception:
+                        pass  # the reason above must not be masked by the close
+                    return False
+                self._open_session(secret)
                 # The server echoes the capabilities it will hold us to.
                 self.capabilities = data.get("capabilities", [])
                 new_token = data.get("device_token")
@@ -511,11 +669,10 @@ class JarvisAgent:
                     save_device_token(new_token)
                     self.device_token = new_token
                     self.log("Device token issued by server and saved to ~/.jarvis/device_token", "INFO")
-                hmac_status = "HMAC enabled" if self.hmac_secret else "no HMAC"
                 self.log(
                     f"Connected! protocol {data.get('protocol_version', PROTOCOL_VERSION)}, "
                     f"agent {AGENT_VERSION}, {len(self.capabilities)} capabilities "
-                    f"({hmac_status})", "SUCCESS")
+                    "(signed + sequenced frames)", "SUCCESS")
                 return True
             elif data.get("type") == "registration_denied":
                 self._report_denial(data)
@@ -530,11 +687,20 @@ class JarvisAgent:
             self.log(f"Connection failed to {self.ws_url}: {e}", "ERROR")
             return False
     async def _send(self, payload: dict):
-        """Send a message, signing it with HMAC if secret is available."""
-        if self.hmac_secret:
-            payload = _hmac_sign_message(payload, self.hmac_secret)
+        """Send a frame: number it, sign it, write it — under one lock, so
+        frames leave in sequence order. Nothing reaches the socket unsigned;
+        without a session secret this refuses rather than send in clear.
+
+        Every reply is also shown to the request ledger, which keeps the last
+        one per request id as that request's outcome.
+        """
+        if not self.hmac_secret:
+            raise RuntimeError("no session secret: refusing to send an unsigned frame")
         async with self._send_lock:
-            await self.ws.send(json.dumps(payload))
+            self._outbound_seq += 1
+            frame = _hmac_sign_message({**payload, "seq": self._outbound_seq}, self.hmac_secret)
+            self._ledger.observe(payload.get("request_id"), payload)
+            await self.ws.send(json.dumps(frame))
 
     def _report_denial(self, data: dict):
         """The server refused registration. Say why in the operator's terms
@@ -1012,20 +1178,38 @@ class JarvisAgent:
         })
 
     async def handle_message(self, msg):
+        # ── Gate (#24 transport) ──────────────────────────────────────────
+        # Nothing below runs for a frame that is not signed with this
+        # session's secret, that replays an older sequence number, or whose
+        # clock skew makes it unverifiable; and no request id runs twice.
+        # The gate runs before the first await, so concurrent handler tasks
+        # still judge frames in arrival order.
         try:
-            data = json.loads(msg)
-            msg_type = data.get("type")
-            request_id = data.get("request_id")
-
-            # Authenticate message
-            if data.get("session_token") != self.session_token:
-                self.log(f"Unauthorized message received (invalid token): {msg_type}", "ERROR")
-                # Still reply with an error if there's a request_id
-                if request_id:
-                    await self._send(_reply_failure(
-                        "error", request_id, ERR_UNAUTHORIZED, "Unauthorized: invalid session token",
-                    ))
+            frame = json.loads(msg)
+        except ValueError:
+            frame = None
+        seq, refusal = _verify_inbound(frame, self.hmac_secret, self._inbound_seq)
+        if refusal:
+            try:
+                await self._refuse(frame, refusal)
+            except Exception as e:
+                self.log(f"Error: {e}", "ERROR")
+            return
+        if seq is not None:
+            self._inbound_seq = seq
+        data = frame
+        if data.get("type") == "error":
+            # The server's typed error about the connection itself (clock
+            # skew, today). It asks for nothing; the operator should see it.
+            self.log(f"Server error {data.get('error_type')}: {data.get('error')}", "ERROR")
+            return
+        request_id = data.get("request_id")
+        prior = self._ledger.begin(request_id)
+        try:
+            if prior is not None:
+                await self._answer_duplicate(data, request_id, prior)
                 return
+            msg_type = data.get("type")
 
             if msg_type == "ping":
                 await self._send({"type": "pong", "request_id": request_id})
@@ -1078,6 +1262,76 @@ class JarvisAgent:
 
         except Exception as e:
             self.log(f"Error: {e}", "ERROR")
+        finally:
+            self._ledger.finish(request_id)
+
+    async def _refuse(self, frame, refusal) -> None:
+        """A frame the gate refused. Counted and logged, never acted on.
+
+        Clock skew is the one refusal that gets a reply: the frame is
+        genuine, so the server is told why the request it carries did not
+        run — it fails that request at once instead of timing out. An
+        unsigned or tampered frame that asks for something is answered
+        `unauthorized`, the way a wrong session token used to be; a replay
+        gets nothing, so the original request is not answered twice.
+        """
+        reason, offset = refusal
+        self._rejected[reason] = self._rejected.get(reason, 0) + 1
+        if not isinstance(frame, dict):
+            self.log(f"Refused a frame from the server that is not a JSON object", "WARN")
+            return
+        kind = frame.get("type")
+        request_id = frame.get("request_id")
+        if reason == "clock_skew":
+            self._log_clock_skew(offset, frame)
+            if request_id:
+                seconds = int(round(offset))
+                await self._send(_reply_failure(
+                    "error", request_id, ERR_CLOCK_SKEW,
+                    f"This laptop's clock is {abs(seconds)} s "
+                    f"{'behind' if seconds > 0 else 'ahead of'} the server's; "
+                    "sync the clock (Windows: w32tm /resync).",
+                    clock_offset_seconds=seconds,
+                ))
+        elif reason == "bad_sequence":
+            self.log(f"Refused a replayed or out-of-order frame from the server ({kind})", "WARN")
+        else:
+            self.log(f"Refused {reason} frame from the server ({kind}); not acting on it", "WARN")
+            if request_id:
+                await self._send(_reply_failure(
+                    "error", request_id, ERR_UNAUTHORIZED,
+                    f"Unauthorized: the message is {reason.replace('_', ' ')}",
+                ))
+
+    def _log_clock_skew(self, offset, frame: dict) -> None:
+        """Say it once, with the number; then once per interval. Until the
+        clock is synced every frame from the server is refused, so this is
+        the one line that explains a laptop that looks dead."""
+        now = time.monotonic()
+        if self._last_skew_log is not None and now - self._last_skew_log < _CLOCK_SKEW_LOG_EVERY_SECONDS:
+            return
+        self._last_skew_log = now
+        seconds = int(round(offset))
+        said = f" Server says: {frame.get('error_type')} — {frame.get('error')}" \
+            if frame.get("type") == "error" else ""
+        self.log(
+            f"CLOCK SKEW: this laptop's clock is {abs(seconds)} s "
+            f"{'behind' if seconds > 0 else 'ahead of'} the server's; its frames cannot be "
+            f"verified until it is synced (Windows: w32tm /resync).{said}", "ERROR")
+
+    async def _answer_duplicate(self, data: dict, request_id, prior: dict) -> None:
+        """A request id that has run before: answer with that outcome — once
+        it exists — instead of running the command again."""
+        await prior["done"].wait()
+        outcome = prior["outcome"]
+        if outcome is None:
+            reply_type = "stream_end" if data.get("type") == "execute_stream" else "error"
+            outcome = _reply_failure(
+                reply_type, request_id, ERR_DUPLICATE,
+                f"Request {request_id} already ran once; its outcome was not kept",
+            )
+        self.log(f"Duplicate request {request_id} ({data.get('type')}): answering from the ledger", "WARN")
+        await self._send(dict(outcome))
 
     async def _reply_telemetry(self, request_id):
         """Mission-control snapshot: CPU, memory, disk, top processes."""

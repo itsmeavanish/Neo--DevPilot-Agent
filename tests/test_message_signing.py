@@ -792,23 +792,27 @@ class FakeServerSocket:
 
 
 class FakeServer:
-    """Signs frames the way the Backend does, for feeding a real agent."""
+    """The Backend's end of a test agent's socket: signs with the secret it
+    issued (see `tests.wire.SigningPeer`) — the shared signing helper, so a
+    fake server here and the real one are held to the same frames."""
 
     def __init__(self):
-        self.seq = 0
+        self.peer = SigningPeer({"hmac_secret": AGENT_SECRET})
 
     def frame(self, type: str, **payload) -> dict:
-        self.seq += 1
-        return signed(AGENT_SECRET, self.seq, type, **payload)
+        return self.peer.frame(type, **payload)
 
     def text(self, type: str, **payload) -> str:
         return json.dumps(self.frame(type, **payload))
 
 
-def _agent(tmp_path, monkeypatch, server_url="https://neo-api-oths.onrender.com", api_key=None):
+def _agent(tmp_path, monkeypatch, server_url="https://neo-api-oths.onrender.com", api_key=None, setup=None):
     """A real agent built against `server_url`; `websockets.connect` is
-    replaced. Returns (module, agent, connect calls)."""
+    replaced. `setup(mod)` runs before the agent is constructed. Returns
+    (module, agent, connect calls)."""
     mod = load_agent_module(tmp_path, monkeypatch)
+    if setup is not None:
+        setup(mod)
     if api_key is None:
         monkeypatch.delenv("JARVIS_API_KEY", raising=False)
     else:
@@ -981,4 +985,270 @@ class TestAdminKeyTravelsInAHeader:
         assert out, "the failure was not logged at all"
         assert ADMIN_KEY not in out
         assert "<api-key>" in out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Laptop Agent: its side of the gate, and the request ledger
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _connected(tmp_path, monkeypatch, registered=None, setup=None) -> tuple:
+    """A real agent through its real `connect()`, registered against a fake
+    server. Returns (module, agent, server). The agent's frames are in
+    `agent.ws.sent`; the test feeds it with `server.text(...)`. `setup(mod)`
+    runs before the agent exists — for the module's tuning constants."""
+    mod, agent, _ = _agent(tmp_path, monkeypatch, setup=setup)
+    if registered is not None:
+        monkeypatch.setattr(mod.websockets, "connect", lambda url, **kw: _opening([json.dumps(registered)]))
+    assert await agent.connect() is True
+    agent.ws.sent.clear()  # the handshake is over; what follows is the session
+    return mod, agent, FakeServer()
+
+
+def _opening(replies):
+    async def opened():
+        return FakeServerSocket(replies)
+    return opened()
+
+
+def _verified_by_backend(frame: dict, last_seq: int) -> bool:
+    """The Backend's own verifier judges a frame the real agent built."""
+    return isinstance(hmac_auth.verify_frame(frame, AGENT_SECRET, last_seq=last_seq), hmac_auth.FrameAccepted)
+
+
+def _payload(frame: dict) -> dict:
+    """A frame without its authentication fields: what it says."""
+    return {k: v for k, v in frame.items() if not k.startswith("_hmac_") and k != "seq"}
+
+
+def _append_line(path, mod) -> str:
+    """A shell command that leaves a trace in `path` each time it runs."""
+    return f'echo ran>> "{path}"' if mod.platform.system() == "Windows" else f'echo ran >> "{path}"'
+
+
+def _lines(path) -> int:
+    return path.read_text().count("ran") if path.exists() else 0
+
+
+class TestTheAgentSignsWhatItSends:
+    async def test_every_frame_leaves_signed_and_in_sequence(self, tmp_path, monkeypatch):
+        """The Backend's verifier — not the agent's own code — accepts each
+        frame, and the numbers run 1, 2, 3."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        await agent.handle_message(server.text("ping", request_id="p1"))
+        await agent.handle_message(server.text("ping", request_id="p2"))
+        await agent.handle_message(server.text("execute", command="echo hi", request_id="r1"))
+
+        pong, pong2, result = agent.ws.sent
+        assert (pong["type"], pong2["type"], result["type"]) == ("pong", "pong", "result")
+        assert [f["seq"] for f in agent.ws.sent] == [1, 2, 3]
+        assert all(_verified_by_backend(f, last_seq=i) for i, f in enumerate(agent.ws.sent))
+
+    async def test_the_agents_verifier_accepts_what_the_backend_signs(self, tmp_path, monkeypatch):
+        """The other direction of the same agreement: a frame the Backend's
+        `sign_message` built is acted on."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        await agent.handle_message(json.dumps(signed(AGENT_SECRET, 1, "ping", request_id="p")))
+
+        assert [f["type"] for f in agent.ws.sent] == ["pong"]
+
+
+class TestTheAgentsGate:
+    async def test_an_unsigned_command_is_refused_and_never_runs(self, tmp_path, monkeypatch, capsys):
+        """A Backend that does not sign (anything older than #24) must not be
+        obeyed: before, the agent ran whatever reached the socket."""
+        mod, agent, _ = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+
+        await agent.handle_message(json.dumps({
+            "type": "execute", "command": _append_line(marker, mod), "request_id": "r",
+            "session_token": "sess-token",  # what used to be the only credential
+        }))
+
+        assert _lines(marker) == 0
+        # Not obeyed — but answered, so a Backend that predates signing sees
+        # its request fail at once with the reason instead of timing out.
+        (reply,) = agent.ws.sent
+        assert (reply["type"], reply["error_type"]) == ("error", "unauthorized")
+        assert reply["request_id"] == "r"
+        assert "unsigned" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("field", ["command", "request_id"])
+    async def test_a_tampered_command_is_refused_and_never_runs(self, tmp_path, monkeypatch, capsys, field):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+        frame = server.frame("execute", command=_append_line(marker, mod), request_id="r")
+        frame[field] = "echo tampered" if field == "command" else "r-tampered"
+
+        await agent.handle_message(json.dumps(frame))
+
+        assert _lines(marker) == 0
+        (reply,) = agent.ws.sent
+        assert (reply["type"], reply["error_type"]) == ("error", "unauthorized")
+        assert reply["request_id"] == ("r" if field == "command" else "r-tampered")
+        assert "bad_signature" in capsys.readouterr().out
+
+    async def test_a_replayed_frame_is_refused_by_its_sequence(self, tmp_path, monkeypatch, capsys):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        ping = server.text("ping", request_id="p")
+
+        await agent.handle_message(ping)
+        await agent.handle_message(ping)  # captured, sent again verbatim
+
+        assert [f["type"] for f in agent.ws.sent] == ["pong"]  # answered once
+        assert "replayed" in capsys.readouterr().out
+
+    async def test_a_forged_high_sequence_cannot_push_the_counter_past_real_frames(self, tmp_path, monkeypatch):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        forged = json.dumps(signed("not-the-sessions-secret", 5000, "ping", request_id="p"))
+
+        await agent.handle_message(forged)
+        await agent.handle_message(server.text("ping", request_id="p"))
+
+        # The forged frame is answered unauthorized; the real one, seq 1, still
+        # passes — the counter never moved to 5000.
+        assert [f["type"] for f in agent.ws.sent] == ["error", "pong"]
+
+    async def test_a_clock_skewed_command_is_refused_with_a_typed_reply(self, tmp_path, monkeypatch, capsys):
+        """The server's clock and this laptop's differ by ten minutes: the
+        frame cannot be verified, so it does not run. The server gets the
+        reason it can act on, and the operator gets the number."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+        skewed = json.dumps(server.peer.frame(
+            "execute", request_id="r", command=_append_line(marker, mod),
+            timestamp=int(time.time()) - 600,
+        ))
+
+        await agent.handle_message(skewed)
+
+        assert _lines(marker) == 0
+        (reply,) = agent.ws.sent
+        assert reply["type"] == "error" and reply["error_type"] == "clock_skew"
+        assert reply["request_id"] == "r"
+        assert reply["clock_offset_seconds"] == pytest.approx(-600, abs=2)
+        assert _verified_by_backend(reply, last_seq=0)
+        out = capsys.readouterr().out
+        assert "CLOCK SKEW" in out
+        assert _seconds_in(out) == pytest.approx(600, abs=2)
+
+    async def test_the_skew_is_logged_once_per_however_many_frames(self, tmp_path, monkeypatch, capsys):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        for _ in range(5):
+            await agent.handle_message(json.dumps(server.peer.frame(
+                "ping", timestamp=int(time.time()) + 312,
+            )))
+
+        out = capsys.readouterr().out
+        assert out.count("CLOCK SKEW") == 1
+
+    async def test_the_servers_own_skew_notice_is_logged_with_its_number(self, tmp_path, monkeypatch, capsys):
+        """The Backend answers skewed frames with a typed `clock_skew` error.
+        By this laptop's (wrong) clock that frame is skewed too, so it is
+        refused like any other — but what it says still reaches the log."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        await agent.handle_message(json.dumps(server.peer.frame(
+            "error", error_type="clock_skew",
+            error="Agent ABCDEF clock is 312 s behind the server's; sync the laptop's clock.",
+            clock_offset_seconds=-312, timestamp=int(time.time()) + 312,
+        )))
+
+        out = capsys.readouterr().out
+        assert "clock_skew" in out and "312 s" in out
+        assert agent.ws.sent == []
+
+    async def test_a_registration_without_a_secret_is_refused(self, tmp_path, monkeypatch, capsys):
+        """With no session secret nothing from the server could ever be
+        verified, so the agent must not come up pretending to be paired."""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        monkeypatch.setattr(mod.websockets, "connect", lambda url, **kw: _opening([
+            json.dumps({"type": "registered", "message": "ok", "session_token": "sess"}),
+        ]))
+
+        assert await mod.JarvisAgent().connect() is False
+
+        assert "HMAC secret" in capsys.readouterr().out
+
+
+class TestARequestIdRunsOnce:
+    async def test_a_duplicate_execute_is_answered_from_the_ledger_not_run_again(self, tmp_path, monkeypatch):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+        command = _append_line(marker, mod)
+
+        await agent.handle_message(server.text("execute", command=command, request_id="same"))
+        await agent.handle_message(server.text("execute", command=command, request_id="same"))
+
+        first, again = agent.ws.sent
+        assert _lines(marker) == 1
+        assert (first["type"], again["type"]) == ("result", "result")
+        assert again["seq"] > first["seq"]
+        assert _payload(again) == _payload(first)  # the same outcome, freshly signed
+
+    async def test_a_duplicate_arriving_while_the_first_runs_gets_its_outcome(self, tmp_path, monkeypatch):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+        sleep_then_append = (
+            f'ping -n 2 127.0.0.1 > nul & {_append_line(marker, mod)}'
+            if mod.platform.system() == "Windows" else f'sleep 1; {_append_line(marker, mod)}'
+        )
+
+        first = asyncio.ensure_future(agent.handle_message(server.text("execute", command=sleep_then_append, request_id="r")))
+        await asyncio.sleep(0.2)
+        await agent.handle_message(server.text("execute", command=sleep_then_append, request_id="r"))
+        await asyncio.wait_for(first, timeout=20)
+
+        assert _lines(marker) == 1
+        assert [f["type"] for f in agent.ws.sent] == ["result", "result"]
+
+    async def test_a_duplicate_stream_is_answered_with_its_end_not_a_second_run(self, tmp_path, monkeypatch):
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+
+        await agent.handle_message(server.text("execute_stream", command=_append_line(marker, mod), request_id="s"))
+        await agent.handle_message(server.text("execute_stream", command=_append_line(marker, mod), request_id="s"))
+
+        assert _lines(marker) == 1
+        assert [f["type"] for f in agent.ws.sent] == ["stream_end", "stream_end"]
+
+    async def test_an_outcome_too_big_to_keep_answers_duplicate_instead(self, tmp_path, monkeypatch):
+        mod, agent, server = await _connected(
+            tmp_path, monkeypatch, setup=lambda m: setattr(m, "DEDUPE_MAX_OUTCOME_CHARS", 16),
+        )
+        marker = tmp_path / "ran.txt"
+
+        await agent.handle_message(server.text("execute", command=_append_line(marker, mod), request_id="big"))
+        await agent.handle_message(server.text("execute", command=_append_line(marker, mod), request_id="big"))
+
+        first, again = agent.ws.sent
+        assert _lines(marker) == 1
+        assert first["type"] == "result"
+        assert (again["type"], again["error_type"]) == ("error", "duplicate")
+        assert again["request_id"] == "big"
+
+    async def test_the_ledger_forgets_the_oldest_ids_once_it_is_full(self, tmp_path, monkeypatch):
+        mod, agent, server = await _connected(
+            tmp_path, monkeypatch, setup=lambda m: setattr(m, "DEDUPE_LEDGER_SIZE", 3),
+        )
+        marker = tmp_path / "ran.txt"
+        command = _append_line(marker, mod)
+
+        for request_id in ("a", "b", "c", "d"):
+            await agent.handle_message(server.text("execute", command=command, request_id=request_id))
+        await agent.handle_message(server.text("execute", command=command, request_id="a"))  # evicted by d
+
+        assert _lines(marker) == 5
+
+    async def test_a_request_without_an_id_is_not_ledgered(self, tmp_path, monkeypatch):
+        """The heartbeat carries no request id; it is idempotent and repeats."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        await agent.handle_message(server.text("ping"))
+        await agent.handle_message(server.text("ping"))
+
+        assert [f["type"] for f in agent.ws.sent] == ["pong", "pong"]
 
