@@ -102,3 +102,16 @@ export function maskKey(key: string): string {
   if (key.length <= 8) return '****' + key.slice(-4);
   return key.slice(0, 4) + '...' + key.slice(-4);
 }
+
+// Constant-time string comparison for bearer credentials. Plain `===` leaks
+// length and per-character timing, which a network attacker could in principle
+// use to recover the secret one byte at a time.
+export function timingSafeStringEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  // Compare against a same-length buffer regardless of input length so the
+  // comparison itself runs in constant time; the explicit length check at the
+  // end is what actually decides equality when lengths differ.
+  const compareA = a.length === b.length ? a : Buffer.alloc(b.length);
+  return crypto.timingSafeEqual(compareA, b) && a.length === b.length;
+}

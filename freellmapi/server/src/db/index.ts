@@ -1286,7 +1286,7 @@ function migrateModelsV15(db: Database.Database) {
 }
 
 function ensureUnifiedKey(db: Database.Database) {
-  const staticKey = process.env.FREELLM_STATIC_API_KEY;
+  const staticKey = getStaticApiKey();
   if (staticKey) {
     // Static key is set — use it as the permanent unified key.
     // Upsert into DB so getUnifiedApiKey() always returns the static key.
@@ -1304,17 +1304,24 @@ function ensureUnifiedKey(db: Database.Database) {
   if (!existing) {
     const key = `freellmapi-${crypto.randomBytes(24).toString('hex')}`;
     db.prepare("INSERT INTO settings (key, value) VALUES ('unified_api_key', ?)").run(key);
-    console.log(`\n  Your unified API key: ${key}\n`);
+    // Never print the key: logs are collected, shipped and read far more
+    // widely than the secret they would reveal. Say how to get it instead.
+    console.log(`\n  Generated a new API key (not printed — logs are not a safe place for secrets).
+  Reveal it on the dashboard's Keys page after unlocking with the Admin key
+  (FREELLM_ADMIN_KEY), or set FREELLM_STATIC_API_KEY to choose it yourself.\n`);
   }
 }
 
 export function getStaticApiKey(): string | undefined {
-  return process.env.FREELLM_STATIC_API_KEY || undefined;
+  // Whitespace is never part of a key: a padded value still authenticates,
+  // and a whitespace-only one is "not set" rather than an unusable secret.
+  const key = process.env.FREELLM_STATIC_API_KEY?.trim();
+  return key || undefined;
 }
 
 export function getPermanentApiKey(): string {
   // Returns the permanent key: static env var if set, otherwise the DB-stored unified key.
-  return process.env.FREELLM_STATIC_API_KEY || getUnifiedApiKey();
+  return getStaticApiKey() ?? getUnifiedApiKey();
 }
 
 export function getUnifiedApiKey(): string {
@@ -1324,9 +1331,10 @@ export function getUnifiedApiKey(): string {
 }
 
 export function regenerateUnifiedKey(): string {
-  if (process.env.FREELLM_STATIC_API_KEY) {
+  const staticKey = getStaticApiKey();
+  if (staticKey) {
     // Cannot regenerate when using a permanent static key
-    return process.env.FREELLM_STATIC_API_KEY;
+    return staticKey;
   }
   const db = getDb();
   const key = `freellmapi-${crypto.randomBytes(24).toString('hex')}`;

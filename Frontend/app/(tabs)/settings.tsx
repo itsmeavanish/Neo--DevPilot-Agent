@@ -21,7 +21,6 @@ import {
   getAIProviders,
   getFreeLLMStatus,
   setFreeLLMConfig,
-  autoConfigureFreeLLM,
   executeCommand,
 } from '@/lib/api';
 
@@ -81,18 +80,11 @@ export default function SettingsScreen() {
       const providers = await getAIProviders();
       setAiProviders(providers);
 
-      let freellmStat = await getFreeLLMStatus();
+      // Provider status only. The app never fetches the FreeLLM key: the
+      // Router no longer serves it, and setting it on the backend is
+      // admin-only (manual entry below).
+      const freellmStat = await getFreeLLMStatus();
       setFreellmStatus(freellmStat);
-
-      // Auto-configure FreeLLM in background if not already configured
-      if (!freellmStat.success) {
-        autoConfigureFreeLLM().then(async (autoResult) => {
-          if (autoResult.success) {
-            const updated = await getFreeLLMStatus();
-            setFreellmStatus(updated);
-          }
-        }).catch(() => {});
-      }
     } catch (error) {
       console.warn('Failed to load AI status:', error);
     } finally {
@@ -139,21 +131,6 @@ export default function SettingsScreen() {
     }
   };
 
-  const handleFreellmAutoConfig = async () => {
-    try {
-      const result = await autoConfigureFreeLLM();
-      if (result.success) {
-        setShowFreellmModal(false);
-        await loadAIStatus();
-        Alert.alert('Success', 'FreeLLM auto-configured with permanent device key.');
-      } else {
-        Alert.alert('Error', result.message);
-      }
-    } catch (error: any) {
-      Alert.alert('Error', error.message || 'Failed to auto-configure FreeLLM');
-    }
-  };
-
   const handleSaveServerUrl = async () => {
     let url = serverUrlInput.trim();
     if (!url) {
@@ -182,10 +159,10 @@ export default function SettingsScreen() {
       setShowApiKeyModal(false);
       Alert.alert(
         'Success',
-        key ? 'API key saved — it is sent with every request.' : 'API key cleared.'
+        key ? 'Admin key saved — it is sent with every request.' : 'Admin key cleared.'
       );
     } catch (error: any) {
-      Alert.alert('Error', error.message || 'Failed to save API key');
+      Alert.alert('Error', error.message || 'Failed to save Admin key');
     }
   };
 
@@ -294,7 +271,7 @@ export default function SettingsScreen() {
           <View style={[styles.cardRow, { marginTop: 12 }]}>
             <Ionicons name="key-outline" size={24} color={apiKeySet ? Colors.green : Colors.muted} />
             <View style={styles.cardInfo}>
-              <Text style={styles.cardTitle}>API Key</Text>
+              <Text style={styles.cardTitle}>Admin Key</Text>
               <Text style={styles.cardSubtitle}>
                 {apiKeySet ? 'Configured — sent with every request' : 'Not set (only works if the server allows it)'}
               </Text>
@@ -421,12 +398,10 @@ export default function SettingsScreen() {
               </TouchableOpacity>
             </View>
             <Text style={styles.modalDescription}>
-              Tap "Auto Configure" to get a permanent device key, or enter one manually.
+              Enter the FreeLLM key and server URL. Changing the server's key is an admin action — it
+              uses the Admin key saved under Server Connection.
             </Text>
-            <TouchableOpacity style={[styles.modalButton, { marginBottom: 16, backgroundColor: Colors.green }]} onPress={handleFreellmAutoConfig}>
-              <Text style={styles.modalButtonText}>Auto Configure (Recommended)</Text>
-            </TouchableOpacity>
-            <Text style={[styles.inputLabel, { textAlign: 'center', marginBottom: 8 }]}>— or enter manually —</Text>
+            <Text style={styles.inputLabel}>FreeLLM Key</Text>
             <TextInput
               style={styles.modalInput}
               placeholder="freellmapi-..."
@@ -496,23 +471,23 @@ export default function SettingsScreen() {
         </View>
       </Modal>
 
-      {/* API Key Modal */}
+      {/* Admin Key Modal */}
       <Modal visible={showApiKeyModal} transparent animationType="slide">
         <View style={styles.modalOverlay}>
           <View style={styles.modalContent}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>API Key</Text>
+              <Text style={styles.modalTitle}>Admin Key</Text>
               <TouchableOpacity onPress={() => setShowApiKeyModal(false)}>
                 <Ionicons name="close" size={24} color={Colors.muted} />
               </TouchableOpacity>
             </View>
             <Text style={styles.modalDescription}>
-              If the server requires authentication (JARVIS_API_KEY), enter the same key here.
+              If the server requires authentication, enter its Admin key (JARVIS_API_KEY) here.
               It is stored securely on this device and sent with every request.
             </Text>
             <TextInput
               style={styles.modalInput}
-              placeholder="Paste the server API key (leave empty to clear)"
+              placeholder="Paste the server Admin key (leave empty to clear)"
               placeholderTextColor={Colors.muted}
               value={apiKeyInput}
               onChangeText={setApiKeyInput}

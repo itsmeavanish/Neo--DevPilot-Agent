@@ -29,7 +29,11 @@ from jarvis.execution_context import (
     workspace_from_context,
 )
 from jarvis.security.audit import audit_log
-from jarvis.security.session_token import mint_session_token, verify_session_token
+from jarvis.security.session_token import (
+    SigningSecretNotConfigured,
+    mint_session_token,
+    verify_session_token,
+)
 
 router = APIRouter(prefix="/autonomous", tags=["Autonomous"])
 mission_router = APIRouter(prefix="/mission", tags=["Mission Control"])
@@ -351,7 +355,11 @@ async def create_session(body: SessionRequest):
     code = body.pairing_code.strip().upper()
     if not get_agent_registry().get_agent(code):
         raise HTTPException(status_code=503, detail="Agent not connected; cannot mint session.")
-    token = mint_session_token(code, ttl_seconds=body.ttl_seconds)
+    try:
+        token = mint_session_token(code, ttl_seconds=body.ttl_seconds)
+    except SigningSecretNotConfigured as exc:
+        # No secret on the server → never fall back to a default signing key.
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     audit_log("session_minted", pairing_code=code, detail={"ttl": body.ttl_seconds}, success=True)
     return {"token": token, "expires_in_seconds": body.ttl_seconds, "pairing_code": code}
 

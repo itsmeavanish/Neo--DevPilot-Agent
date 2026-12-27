@@ -148,6 +148,14 @@ class FreeLLMClient(LLMClient):
                 })
         return api_messages
 
+    def _require_api_key(self) -> None:
+        """Every call that would authenticate refuses the same way when no key
+        is configured — never an empty bearer token and a silent fallback."""
+        if not self.api_key:
+            raise LLMConnectionError(
+                "FreeLLM API key not configured. Set JARVIS_FREELLM_API_KEY environment variable."
+            )
+
     async def _chat_raw(
         self,
         messages: list[dict[str, str]],
@@ -156,10 +164,7 @@ class FreeLLMClient(LLMClient):
         **kwargs,
     ) -> dict:
         """POST one chat completion and return the raw response JSON."""
-        if not self.api_key:
-            raise LLMConnectionError(
-                "FreeLLM API key not configured. Set JARVIS_FREELLM_API_KEY environment variable."
-            )
+        self._require_api_key()
 
         api_messages = self._api_messages(messages, system)
 
@@ -224,10 +229,7 @@ class FreeLLMClient(LLMClient):
         **kwargs,
     ) -> AsyncIterator[str]:
         """Stream a chat response from FreeLLM."""
-        if not self.api_key:
-            raise LLMConnectionError(
-                "FreeLLM API key not configured. Set JARVIS_FREELLM_API_KEY environment variable."
-            )
+        self._require_api_key()
 
         api_messages = self._api_messages(messages, system)
 
@@ -278,6 +280,9 @@ class FreeLLMClient(LLMClient):
 
     async def list_models(self) -> list[str]:
         """List available FreeLLM models."""
+        # Outside the try below: "not configured" is a real answer, not a
+        # transient failure to hide behind the ["auto"] fallback.
+        self._require_api_key()
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 response = await client.get(

@@ -25,7 +25,7 @@ services:
       - key: JARVIS_FREELLM_API_KEY
         value: "freellmapi-a6c26527f892a3d3f1041fbd3cf0bc459906a0307f79a537"
       # Single-user product auth. Enable AFTER the phone app release that adds
-      # the API-key Settings field, by setting a real key here:
+      # the Admin key Settings field, by setting a real key here:
       #   - key: JARVIS_API_KEY
       #     sync: false
       #   - key: JARVIS_REQUIRE_API_KEY
