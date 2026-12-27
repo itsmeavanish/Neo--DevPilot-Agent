@@ -21,6 +21,7 @@ from contextlib import contextmanager
 import pytest
 
 from jarvis.security import hmac_auth
+from tests.test_phase1_reliability import load_agent_module
 from tests.wire import SigningPeer, next_frame, signed
 
 SECRET = "a-per-session-secret-0f0f0f0f"
@@ -748,4 +749,236 @@ class TestTheGateOnTheSocket:
 
         assert frame["type"] == "execute" and frame["seq"] == 1
         assert isinstance(hmac_auth.verify_frame(frame, peer.secret, last_seq=0), hmac_auth.FrameAccepted)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Laptop Agent — the script imported as a standalone module
+# ─────────────────────────────────────────────────────────────────────────────
+
+AGENT_SECRET = "the-secret-the-server-issues-in-registered"
+ADMIN_KEY = "sk-live-admin-key-9f9f9f"
+
+
+def _registered_frame(**extra) -> dict:
+    return {
+        "type": "registered", "device_id": "ABCDEF", "message": "ok",
+        "protocol_version": 3, "session_token": "sess-token", "hmac_secret": AGENT_SECRET,
+        "capabilities": ["ping", "execute"], **extra,
+    }
+
+
+class FakeServerSocket:
+    """The server's end of the agent's socket: scripted replies, and a record
+    of every frame the agent sends."""
+
+    def __init__(self, replies=()):
+        self._replies = list(replies)
+        self.sent: list[dict] = []
+
+    async def send(self, text):
+        self.sent.append(json.loads(text))
+
+    async def recv(self):
+        return self._replies.pop(0)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+    async def close(self):
+        pass
+
+
+class FakeServer:
+    """Signs frames the way the Backend does, for feeding a real agent."""
+
+    def __init__(self):
+        self.seq = 0
+
+    def frame(self, type: str, **payload) -> dict:
+        self.seq += 1
+        return signed(AGENT_SECRET, self.seq, type, **payload)
+
+    def text(self, type: str, **payload) -> str:
+        return json.dumps(self.frame(type, **payload))
+
+
+def _agent(tmp_path, monkeypatch, server_url="https://neo-api-oths.onrender.com", api_key=None):
+    """A real agent built against `server_url`; `websockets.connect` is
+    replaced. Returns (module, agent, connect calls)."""
+    mod = load_agent_module(tmp_path, monkeypatch)
+    if api_key is None:
+        monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("JARVIS_API_KEY", api_key)
+    monkeypatch.setattr(mod, "SERVER_URL", server_url)
+    calls: list = []
+
+    async def fake_connect(url, **kwargs):
+        calls.append((url, kwargs))
+        return FakeServerSocket([json.dumps(_registered_frame())])
+
+    monkeypatch.setattr(mod.websockets, "connect", fake_connect)
+    return mod, mod.JarvisAgent(), calls
+
+
+def _header_argument(kwargs: dict) -> dict:
+    """The headers `websockets.connect` was given, whichever name this
+    install uses for them."""
+    name = "additional_headers" if "additional_headers" in kwargs else "extra_headers"
+    return dict(kwargs[name])
+
+
+CLEAR_TEXT_REMOTE = [
+    "http://neo-api-oths.onrender.com",
+    "ws://neo-api-oths.onrender.com",
+    "http://192.168.1.20:8000",
+    "http://[2001:db8::1]:8000",
+    "http://localhost.evil.com",      # 'localhost' in the name, not in the address
+    "http://evil-localhost.com",
+    "http://127.0.0.1.evil.com",
+]
+
+
+class TestTransportPolicy:
+    @pytest.mark.parametrize("server_url", CLEAR_TEXT_REMOTE)
+    def test_a_clear_text_remote_server_is_refused(self, tmp_path, monkeypatch, capsys, server_url):
+        """Over `ws://` the Admin key and every command travel in clear text.
+        The agent used to accept `http://` for any host."""
+        mod, agent, calls = _agent(tmp_path, monkeypatch, server_url=server_url)
+
+        assert asyncio.run(agent.connect()) is False
+
+        assert calls == [], "a refused transport must never be dialled"
+        out = capsys.readouterr().out
+        assert "Refusing to connect" in out
+        assert "https://" in out  # and how to fix it
+
+    @pytest.mark.parametrize(
+        "server_url",
+        [
+            "https://neo-api-oths.onrender.com",
+            "wss://neo-api-oths.onrender.com",
+            "neo-api-oths.onrender.com",            # no scheme: assume TLS
+        ],
+    )
+    def test_a_tls_server_is_dialled_over_wss(self, tmp_path, monkeypatch, server_url):
+        mod, agent, calls = _agent(tmp_path, monkeypatch, server_url=server_url)
+
+        assert asyncio.run(agent.connect()) is True
+
+        [(url, _)] = calls
+        assert url == f"wss://neo-api-oths.onrender.com/api/v1/ws/agents/{mod.PAIRING_CODE}"
+
+    @pytest.mark.parametrize(
+        ("server_url", "host"),
+        [
+            ("http://localhost:8000", "localhost:8000"),
+            ("http://127.0.0.1:8000", "127.0.0.1:8000"),
+            ("http://[::1]:8000", "[::1]:8000"),
+            ("ws://localhost:8000", "localhost:8000"),
+            ("http://LOCALHOST:8000", "LOCALHOST:8000"),
+        ],
+    )
+    def test_loopback_stays_available_for_local_dev(self, tmp_path, monkeypatch, server_url, host):
+        mod, agent, calls = _agent(tmp_path, monkeypatch, server_url=server_url)
+
+        assert asyncio.run(agent.connect()) is True
+
+        [(url, _)] = calls
+        assert url == f"ws://{host}/api/v1/ws/agents/{mod.PAIRING_CODE}"
+
+    def test_a_trailing_slash_on_the_server_url_does_not_double_the_path_separator(self, tmp_path, monkeypatch):
+        mod, agent, calls = _agent(tmp_path, monkeypatch, server_url="https://example.com/")
+
+        asyncio.run(agent.connect())
+
+        assert calls[0][0] == f"wss://example.com/api/v1/ws/agents/{mod.PAIRING_CODE}"
+
+    async def test_a_refused_transport_is_not_retried(self, tmp_path, monkeypatch, capsys):
+        """Retrying cannot change the answer. The loop must stop asking — and
+        idle rather than exit, since the launcher restarts an exited agent."""
+        mod, agent, calls = _agent(tmp_path, monkeypatch, server_url="http://neo-api-oths.onrender.com")
+        real_sleep = asyncio.sleep
+
+        async def instant_sleep(delay):
+            await real_sleep(0)
+
+        monkeypatch.setattr(mod, "_pause", instant_sleep)
+
+        run = asyncio.ensure_future(agent.run())
+        try:
+            for _ in range(20):
+                await real_sleep(0.01)
+        finally:
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+
+        assert calls == []
+        assert "NOT retrying" in capsys.readouterr().out
+
+
+class TestAdminKeyTravelsInAHeader:
+    def test_the_key_is_sent_as_a_header_and_never_in_the_url(self, tmp_path, monkeypatch):
+        """It used to be the `?api_key=` query parameter — in every proxy and
+        server access log along the way."""
+        mod, agent, calls = _agent(tmp_path, monkeypatch, api_key=ADMIN_KEY)
+
+        assert asyncio.run(agent.connect()) is True
+
+        [(url, kwargs)] = calls
+        assert "api_key" not in url and ADMIN_KEY not in url
+        assert _header_argument(kwargs) == {"X-API-Key": ADMIN_KEY}
+
+    def test_the_header_argument_follows_the_installed_websockets(self, tmp_path, monkeypatch):
+        """`additional_headers` since websockets 14, `extra_headers` before;
+        the installer does not pin the version."""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        monkeypatch.setenv("JARVIS_API_KEY", ADMIN_KEY)
+        seen: list = []
+
+        def old_connect(uri, extra_headers=None, **kwargs):
+            # The real connect() returns something the caller awaits.
+            seen.append((uri, extra_headers))
+
+            async def opened():
+                return FakeServerSocket([json.dumps(_registered_frame())])
+
+            return opened()
+
+        monkeypatch.setattr(mod.websockets, "connect", old_connect)
+
+        assert asyncio.run(mod.JarvisAgent().connect()) is True
+
+        [(uri, headers)] = seen
+        assert headers == {"X-API-Key": ADMIN_KEY}
+        assert "api_key" not in uri
+
+    def test_without_a_key_no_header_is_sent(self, tmp_path, monkeypatch):
+        mod, agent, calls = _agent(tmp_path, monkeypatch, api_key=None)
+
+        assert asyncio.run(agent.connect()) is True
+
+        (_, kwargs) = calls[0]
+        assert "additional_headers" not in kwargs and "extra_headers" not in kwargs
+
+    def test_no_log_line_contains_the_key(self, tmp_path, monkeypatch, capsys):
+        """On success and on failure — even when the library's exception
+        repeats the header it rejected."""
+        mod, agent, _ = _agent(tmp_path, monkeypatch, api_key=ADMIN_KEY)
+
+        async def connect_rejecting_header(url, **kwargs):
+            raise ValueError(f"invalid header value {ADMIN_KEY!r}")
+
+        monkeypatch.setattr(mod.websockets, "connect", connect_rejecting_header)
+
+        assert asyncio.run(agent.connect()) is False
+
+        out = capsys.readouterr().out
+        assert out, "the failure was not logged at all"
+        assert ADMIN_KEY not in out
+        assert "<api-key>" in out
 

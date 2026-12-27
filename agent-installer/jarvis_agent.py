@@ -4,6 +4,8 @@ JARVIS Remote Agent - Lightweight Edition
 Connect your laptop to JARVIS mobile app.
 """
 import asyncio
+import inspect
+import ipaddress
 import json
 import os
 import platform
@@ -14,6 +16,7 @@ import signal
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 # Auto-install dependencies
 for pkg in ["websockets", "psutil"]:
     try:
@@ -100,10 +103,24 @@ _DENIALS_ONLY_AN_UPDATE_FIXES = {
 
 
 class Denial(Enum):
-    """What the reconnect loop does after the server refuses registration."""
+    """What the reconnect loop does after the server refuses registration —
+    or after this agent refuses the transport it was pointed at."""
 
     COOLDOWN = "cooldown"  # may be fixed server-side; retried after the long cool-down
     UPGRADE = "upgrade"    # no retry can ever succeed; only a new agent file can register
+    REFUSED = "refused"    # no retry can ever succeed; the server URL itself is refused
+
+
+# What the operator is told when the reconnect loop stops for good.
+_DENIAL_HAS_NO_RETRY = {
+    Denial.UPGRADE: (
+        "This agent version cannot register with the server. "
+        "NOT retrying — update jarvis_agent.py and restart the agent."
+    ),
+    Denial.REFUSED: (
+        "NOT retrying — point JARVIS_SERVER at an https:// address and restart the agent."
+    ),
+}
 
 
 def build_register_message(hostname, platform_name, device_id, device_token=None) -> dict:
@@ -167,7 +184,10 @@ def _detect_project_type(p: Path) -> str:
 
 
 def _hmac_sign_message(payload: dict, shared_secret: str) -> dict:
-    """Sign a message with HMAC-SHA256 (inline to avoid import dependencies)."""
+    """Sign a message with HMAC-SHA256 (inline to avoid import dependencies).
+
+    The same frame the server's `jarvis.security.hmac_auth.sign_message`
+    produces — it verifies what this builds, and this verifies what it builds."""
     import hashlib
     import hmac as _hmac
     import time as _time
@@ -179,6 +199,70 @@ def _hmac_sign_message(payload: dict, shared_secret: str) -> dict:
         shared_secret.encode(), sign_input.encode(), hashlib.sha256
     ).hexdigest()
     return {**payload, "_hmac_timestamp": timestamp, "_hmac_signature": signature}
+
+
+# ── Transport security (#24) ────────────────────────────────────────────────
+# Where this agent may connect, how it authenticates that connection, and —
+# further down, in `_send` and the gate at the top of `handle_message` — that
+# every frame in both directions is signed with the session secret and
+# sequenced. Handlers below the gate never see a frame that failed it.
+
+
+class TransportRefused(ValueError):
+    """The server URL would carry the Admin key and every command in clear
+    text, or names a scheme this agent does not speak."""
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:  # not an address at all
+        return False
+
+
+def websocket_url(server_url: str, device_id: str) -> str:
+    """The WebSocket URL this agent dials for `server_url`.
+
+    TLS only: `https://` and `wss://` become `wss://`. Clear text is allowed
+    for loopback alone — local development and the smoke script — so
+    `http://localhost:8000` becomes `ws://localhost:8000`, while
+    `http://` to any other host is refused: over `ws://` the Admin key and
+    every command travel unencrypted. A URL with no scheme is assumed to be
+    behind TLS.
+    """
+    parts = urlsplit(server_url.strip())
+    scheme = parts.scheme.lower()
+    if scheme in ("", "https", "wss"):
+        ws_scheme = "wss"
+    elif scheme in ("http", "ws"):
+        if not _is_loopback((parts.hostname or "").lower()):
+            raise TransportRefused(
+                f"'{scheme}://' names a server that is not this machine. The Admin key "
+                "and every command would travel in clear text. Use https:// "
+                "(or http://localhost for local development)."
+            )
+        ws_scheme = "ws"
+    else:
+        raise TransportRefused(f"unsupported scheme '{scheme}://' — use https://.")
+    base = parts.path.rstrip("/")
+    return f"{ws_scheme}://{parts.netloc}{base}/api/v1/ws/agents/{quote(device_id, safe='')}"
+
+
+def _connect_headers(api_key) -> dict:
+    """The keyword argument carrying the Admin key to `websockets.connect`:
+    the `X-API-Key` header, never the URL. websockets 14+ calls it
+    `additional_headers`, earlier versions `extra_headers`; the installer
+    does not pin the version, so ask the installed one. Empty without a key."""
+    if not api_key:
+        return {}
+    try:
+        takes = inspect.signature(websockets.connect).parameters
+    except (TypeError, ValueError):
+        takes = {}
+    name = "additional_headers" if "additional_headers" in takes else "extra_headers"
+    return {name: {"X-API-Key": api_key}}
 
 
 def _decode_output(b: bytes) -> str:
@@ -357,15 +441,18 @@ def _spawn_error_type(error: Exception, cwd) -> str:
 
 class JarvisAgent:
     def __init__(self):
-        base_url = SERVER_URL.replace("https://", "wss://").replace("http://", "ws://")
+        # The server URL is judged before anything is dialled: a clear-text
+        # remote server is refused outright (see websocket_url).
+        self._transport_refused = None
+        try:
+            self.ws_url = websocket_url(SERVER_URL, PAIRING_CODE)
+        except TransportRefused as e:
+            self.ws_url = None
+            self._transport_refused = str(e)
         # Use pairing code as device ID - this links app to this specific laptop
-        url = f"{base_url}/api/v1/ws/agents/{PAIRING_CODE}"
-        api_key = get_api_key()
-        if api_key:
-            from urllib.parse import quote
-            url += f"?api_key={quote(api_key)}"
-            self.log("Using API key from JARVIS_API_KEY / ~/.jarvis/api_key")
-        self.ws_url = url
+        self._api_key = get_api_key()
+        if self._api_key:
+            self.log("Admin key loaded (JARVIS_API_KEY / ~/.jarvis/api_key); sent as the X-API-Key header")
         self.name = DEVICE_NAME
         self.running = True
         self.ws = None
@@ -382,16 +469,28 @@ class JarvisAgent:
         self._tasks: set = set()
 
     def log(self, msg, level="INFO"):
+        # The Admin key is never printed, whatever ends up in a message — a
+        # library's exception may repeat the header it rejected.
+        key = getattr(self, "_api_key", None)
+        if key:
+            msg = str(msg).replace(key, "<api-key>")
         ts = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts}] [{level}] {msg}")
     async def connect(self):
-        self.log(f"Connecting to JARVIS server at {self.ws_url} ...")
         self.denied = None
+        if self._transport_refused:
+            self.log(f"Refusing to connect: {self._transport_refused}", "ERROR")
+            self.denied = Denial.REFUSED
+            return False
+        self.log(f"Connecting to JARVIS server at {self.ws_url} ...")
         try:
             # Generous timeout: the server may be cold-starting (free-tier
             # deploys can take ~60s to answer the first request).
             self.ws = await asyncio.wait_for(
-                websockets.connect(self.ws_url, ping_interval=30, close_timeout=10),
+                websockets.connect(
+                    self.ws_url, ping_interval=30, close_timeout=10,
+                    **_connect_headers(self._api_key),
+                ),
                 timeout=75
             )
             # Negotiate the protocol: version, agent version, capabilities.
@@ -1068,15 +1167,12 @@ class JarvisAgent:
                     self.log("Connection closed by server. Reconnecting...", "WARN")
                 else:
                     failures += 1
-                    if self.denied is Denial.UPGRADE:
+                    if self.denied in _DENIAL_HAS_NO_RETRY:
                         # No retry can change the answer: only a different
-                        # agent file can register. Stop asking — see
-                        # _wait_until_stopped for why that means idling, not exiting.
-                        self.log(
-                            "This agent version cannot register with the server. "
-                            "NOT retrying — update jarvis_agent.py and restart the agent.",
-                            "ERROR",
-                        )
+                        # agent file can register, or a different server URL
+                        # dialled. Stop asking — see _wait_until_stopped for
+                        # why that means idling, not exiting.
+                        self.log(_DENIAL_HAS_NO_RETRY[self.denied], "ERROR")
                         self.running = False
                         await self._wait_until_stopped()
                         break
