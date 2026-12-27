@@ -1,7 +1,10 @@
 """
 Phase 0 smoke: boot the real app, drive the new agent-handshake over a real
 WebSocket, and prove the security gates + command round-trip work end to end.
-Run: python smoke_phase0.py
+Run from anywhere: python scripts/smoke_phase0.py
+
+Not part of the pytest suite: it boots a real server on port 8907 and writes
+to the repo's gitignored data/ directory.
 """
 
 import asyncio
@@ -10,8 +13,10 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
-sys.path.insert(0, "src")
+# The server is booted from the repo root, whatever directory this was run from.
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 PORT = 8907
 BASE = f"http://127.0.0.1:{PORT}"
@@ -95,12 +100,12 @@ async def agent_flow():
 
 def main():
     import os
-    env = {**os.environ, "PYTHONPATH": "src"}
-    log_f = open("smoke_server.log", "w", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+    log_f = open(REPO_ROOT / "smoke_server.log", "w", encoding="utf-8")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "jarvis.main:app", "--port", str(PORT),
          "--log-level", "info"],
-        cwd=".", env=env,
+        cwd=str(REPO_ROOT), env=env,
         stdout=log_f, stderr=subprocess.STDOUT,
     )
     try:

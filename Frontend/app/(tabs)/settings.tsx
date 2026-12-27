@@ -13,7 +13,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '../../lib/theme';
-import configManager from '../../lib/config';
+import configManager, { DEFAULT_BACKEND_URL } from '../../lib/config';
 import {
   getPairedLaptopStatus,
   checkHealth,
@@ -470,11 +470,11 @@ export default function SettingsScreen() {
               </TouchableOpacity>
             </View>
             <Text style={styles.modalDescription}>
-              Enter your backend server URL (your PC's LAN IP or ngrok HTTPS URL).
+              Enter your backend server URL (a public address this phone can reach).
             </Text>
             <TextInput
               style={styles.modalInput}
-              placeholder="https://neo-api-oths.onrender.com"
+              placeholder={DEFAULT_BACKEND_URL}
               placeholderTextColor={Colors.muted}
               value={serverUrlInput}
               onChangeText={setServerUrlInput}
