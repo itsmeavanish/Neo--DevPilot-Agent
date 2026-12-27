@@ -156,6 +156,17 @@ async def ask_ai_stream(request: AIAskStreamRequest):
             ])
             yield f"data: {json.dumps({'type': 'done', 'content': response_text})}\n\n"
         except Exception as e:
+            # A failed stream is not an answer. Say so, and send no `done`:
+            # only text a model actually produced is kept — in the history and
+            # in what the phone received — never the error itself.
+            from jarvis.core.logging import get_logger
+            get_logger("jarvis.api.mobile.ai").warning(f"ask-stream failed (session {sid}): {e}")
+            partial = "".join(full_text)
+            if partial:
+                add_messages(sid, [
+                    {"role": "user", "content": request.prompt},
+                    {"role": "assistant", "content": partial},
+                ])
             yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
         yield "data: [DONE]\n\n"
 

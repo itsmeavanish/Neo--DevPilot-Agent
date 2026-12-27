@@ -47,3 +47,23 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: TypeScript check
         run: npx tsc --noEmit
+
+  router-tests:
+    name: Router tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: freellmapi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: freellmapi/.nvmrc
+          cache: npm
+          cache-dependency-path: freellmapi/package-lock.json
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npm run build -w server
+      - name: Run Router test suite
+        run: npm test -w server

@@ -56,12 +56,9 @@ export class CloudflareProvider extends BaseProvider {
       }),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Cloudflare API error ${res.status}: ${(err as any).error?.message ?? (err as any).errors?.[0]?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
-    const data = await res.json() as ChatCompletionResponse;
+    const data = await this.readJson<ChatCompletionResponse>(res);
     data._routed_via = { platform: 'cloudflare', model: modelId };
     return data;
   }
@@ -94,36 +91,11 @@ export class CloudflareProvider extends BaseProvider {
       }),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Cloudflare API error ${res.status}: ${(err as any).error?.message ?? (err as any).errors?.[0]?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
-    const reader = res.body?.getReader();
-    if (!reader) throw new Error('No response body');
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-        const data = trimmed.slice(6);
-        if (data === '[DONE]') return;
-        try {
-          yield JSON.parse(data) as ChatCompletionChunk;
-        } catch {
-          // Skip malformed chunks
-        }
-      }
+    for await (const frame of this.readSse<ChatCompletionChunk>(res)) {
+      if (frame.done) return;
+      yield frame.json;
     }
   }
 
@@ -138,7 +110,7 @@ export class CloudflareProvider extends BaseProvider {
     );
     if (res.status === 401 || res.status === 403) return false;
     if (!res.ok) return true; // unexpected non-2xx that isn't auth — don't disable
-    const data = await res.json() as any;
+    const data = await this.readJson<{ success?: unknown; result?: { status?: unknown } }>(res);
     return data.success === true && data.result?.status === 'active';
   }
 }

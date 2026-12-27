@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLocalSearchParams } from 'expo-router';
 import {
   listDirectory,
@@ -25,7 +26,10 @@ import {
   claudeCodeStream,
   runJulesAgent,
   getCurrentWorkingDirectory,
+  getAIModels,
   FileInfo,
+  type AIModelInfo,
+  type AIModelsResponse,
 } from '@/lib/api';
 import configManager from '@/lib/config';
 import { Colors, Spacing, FontSize, BorderRadius } from '@/lib/theme';
@@ -65,6 +69,26 @@ interface TerminalLine {
 }
 
 type AgentType = 'freellm' | 'claude_code' | 'jules';
+
+/** The Router's "you pick" model id, and where the user's own choice is remembered. */
+const AUTO_MODEL_ID = 'auto';
+const MODEL_PREFERENCE_KEY = 'jarvis_ide_model';
+const AUTO_MODEL: AIModelInfo = {
+  id: AUTO_MODEL_ID,
+  name: 'Auto',
+  platform: 'router',
+  verified: false,
+};
+
+/** "verified 5 min ago" — how long ago a model's last passing probe was. */
+function timeAgo(iso: string): string {
+  const minutes = Math.round((Date.now() - Date.parse(iso)) / 60_000);
+  if (!Number.isFinite(minutes)) return '';
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 24 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
+}
 
 // Formatted response renderer for Claude Code messages
 function FormattedResponse({ content }: { content: string }) {
@@ -227,6 +251,12 @@ export default function IDEScreen() {
   const [loadingChat, setLoadingChat] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<AgentType>('freellm');
   const [showAgentPicker, setShowAgentPicker] = useState(false);
+  // Which FreeLLM model the agent runs on (the Router's Model catalog).
+  const [selectedModel, setSelectedModel] = useState<string>(AUTO_MODEL_ID);
+  const [showModelPicker, setShowModelPicker] = useState(false);
+  const [modelCatalog, setModelCatalog] = useState<AIModelsResponse | null>(null);
+  const [modelCatalogError, setModelCatalogError] = useState<string | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [agentSessionId, setAgentSessionId] = useState<string | undefined>();
   const abortAgentRef = useRef<(() => void) | null>(null);
   const [thinkingSteps, setThinkingSteps] = useState<ChatMessage[]>([]);
@@ -295,6 +325,71 @@ export default function IDEScreen() {
     setChatMessages([]);
     setThinkingSteps([]);
     claudeSessionStarted.current = false;
+  }, []);
+
+  // Remember which model the user chose for the FreeLLM agent. A remembered
+  // id is checked against the catalog before it is ever used: a model that
+  // has left the catalog would otherwise pin every request to
+  // model_not_found until the picker was opened. Until the check finishes the
+  // selection stays Auto — never a possibly-stale id — and when the catalog
+  // cannot be fetched (offline, Router asleep) the remembered model is kept.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const saved = await AsyncStorage.getItem(MODEL_PREFERENCE_KEY);
+        if (!saved || saved === AUTO_MODEL_ID || cancelled) return;
+
+        let catalog: AIModelsResponse | null = null;
+        try {
+          catalog = await getAIModels();
+        } catch {
+          catalog = null; // nothing to check against — trust the preference
+        }
+        if (cancelled) return;
+        if (catalog) setModelCatalog(catalog);
+
+        const stillThere = !catalog || catalog.enabled.some(m => m.id === saved);
+        setSelectedModel(stillThere ? saved : AUTO_MODEL_ID);
+        if (!stillThere) {
+          AsyncStorage.setItem(MODEL_PREFERENCE_KEY, AUTO_MODEL_ID).catch(() => { /* preference only */ });
+        }
+      } catch {
+        // A missing preference just means Auto.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  // The model catalog is fetched when the picker is opened, so it is fresh
+  // every time (verification changes). The only other fetch is the mount-time
+  // check above, and only when a model is remembered.
+  const loadModels = useCallback(async () => {
+    setLoadingModels(true);
+    try {
+      const catalog = await getAIModels();
+      setModelCatalog(catalog);
+      setModelCatalogError(null);
+      // A remembered model may have left the catalog since it was chosen.
+      setSelectedModel(current =>
+        current !== AUTO_MODEL_ID && !catalog.enabled.some(m => m.id === current) ? AUTO_MODEL_ID : current
+      );
+    } catch (err) {
+      setModelCatalogError(err instanceof Error ? err.message : 'Failed to load models');
+    } finally {
+      setLoadingModels(false);
+    }
+  }, []);
+
+  const openModelPicker = useCallback(() => {
+    setShowModelPicker(true);
+    loadModels();
+  }, [loadModels]);
+
+  const chooseModel = useCallback((id: string) => {
+    setSelectedModel(id);
+    setShowModelPicker(false);
+    AsyncStorage.setItem(MODEL_PREFERENCE_KEY, id).catch(() => { /* preference only */ });
   }, []);
 
   // Load directory
@@ -756,7 +851,10 @@ export default function IDEScreen() {
         abort = claudeCodeStream(contextMessage, currentPath, agentCallbacks, shouldContinue);
         claudeSessionStarted.current = true;
       } else {
-        abort = ideAgentStream(contextMessage, currentPath, agentCallbacks, { sessionId: agentSessionId });
+        abort = ideAgentStream(contextMessage, currentPath, agentCallbacks, {
+          sessionId: agentSessionId,
+          model: selectedModel !== AUTO_MODEL_ID ? selectedModel : undefined,
+        });
       }
       abortAgentRef.current = abort;
 
@@ -771,7 +869,7 @@ export default function IDEScreen() {
       setThinkingSteps([]);
       setTimeout(() => chatScrollRef.current?.scrollToEnd({ animated: true }), 100);
     }
-  }, [chatInput, loadingChat, activeTab, openTabs, selectedAgent, currentPath, agentSessionId, loadDirectory]);
+  }, [chatInput, loadingChat, activeTab, openTabs, selectedAgent, selectedModel, currentPath, agentSessionId, loadDirectory]);
 
   // Stop agent
   const stopAgent = useCallback(() => {
@@ -820,6 +918,45 @@ export default function IDEScreen() {
     }
   };
 
+  // Chip label for the chosen model: the catalog's name when it is known,
+  // otherwise the last segment of the id (e.g. "groq/gpt-oss-120b" → "gpt-oss-120b").
+  const modelLabel =
+    selectedModel === AUTO_MODEL_ID
+      ? AUTO_MODEL.name
+      : modelCatalog?.enabled.find(m => m.id === selectedModel)?.name ?? selectedModel.split('/').pop() ?? selectedModel;
+
+  // Enabled models that are not verified — shown after the verified ones.
+  const unverifiedModels = modelCatalog?.enabled.filter(m => m.id !== AUTO_MODEL_ID && !m.verified) ?? [];
+
+  const renderModelRow = (model: AIModelInfo) => {
+    const selected = model.id === selectedModel;
+    const isAuto = model.id === AUTO_MODEL_ID;
+    return (
+      <TouchableOpacity
+        key={model.id}
+        style={[styles.agentPickerItem, selected && styles.agentPickerItemActive]}
+        onPress={() => chooseModel(model.id)}
+      >
+        <Ionicons
+          name={model.verified ? 'checkmark-circle' : 'cube-outline'}
+          size={18}
+          color={model.verified ? Colors.green : selected ? Colors.primary : Colors.foreground}
+        />
+        <View style={{ flex: 1, marginLeft: Spacing.md }}>
+          <Text style={[styles.agentPickerName, selected && styles.agentPickerNameActive]} numberOfLines={1}>
+            {model.name}
+          </Text>
+          <Text style={styles.agentPickerDesc} numberOfLines={1}>
+            {isAuto
+              ? 'Let the router pick the best available model'
+              : `${model.platform ? `${model.platform} · ` : ''}${model.id}${model.verified && model.verified_at ? ` · verified ${timeAgo(model.verified_at)}` : ''}`}
+          </Text>
+        </View>
+        {selected && <Ionicons name="checkmark-circle" size={18} color={Colors.primary} />}
+      </TouchableOpacity>
+    );
+  };
+
   const activeFile = openTabs.find(t => t.path === activeTab);
   const folderName = currentPath.split(/[/\\]/).filter(Boolean).pop() || 'No folder open';
 
@@ -837,6 +974,14 @@ export default function IDEScreen() {
           <Text style={styles.agentSelectorText}>{getAgentLabel()}</Text>
           <Ionicons name={showAgentPicker ? 'chevron-up' : 'chevron-down'} size={10} color={Colors.primary} />
         </TouchableOpacity>
+
+        {selectedAgent === 'freellm' && (
+          <TouchableOpacity style={styles.modelSelector} onPress={openModelPicker}>
+            <Ionicons name="cube-outline" size={11} color={Colors.muted} />
+            <Text style={styles.modelSelectorText} numberOfLines={1}>{modelLabel}</Text>
+            <Ionicons name="chevron-down" size={10} color={Colors.muted} />
+          </TouchableOpacity>
+        )}
 
         {loadingChat && (
           <TouchableOpacity style={styles.stopButton} onPress={stopAgent}>
@@ -1089,6 +1234,59 @@ export default function IDEScreen() {
               )}
             />
           )}
+        </View>
+      </Modal>
+
+      {/* Model Picker Drawer (FreeLLM agent): verified models first, then the rest */}
+      <Modal visible={showModelPicker} animationType="slide" transparent>
+        <TouchableOpacity style={styles.drawerBackdrop} activeOpacity={1} onPress={() => setShowModelPicker(false)} />
+        <View style={styles.drawerContainer}>
+          <View style={styles.drawerHandle} />
+          <View style={styles.drawerHeader}>
+            <Ionicons name="cube-outline" size={16} color={Colors.primary} style={{ marginRight: Spacing.xs }} />
+            <Text style={styles.drawerTitle}>MODEL</Text>
+            <TouchableOpacity onPress={loadModels} disabled={loadingModels} style={{ marginLeft: Spacing.md }}>
+              {loadingModels
+                ? <ActivityIndicator size="small" color={Colors.muted} />
+                : <Ionicons name="refresh" size={16} color={Colors.muted} />}
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => setShowModelPicker(false)} style={{ marginLeft: Spacing.md }}>
+              <Ionicons name="close" size={20} color={Colors.muted} />
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView style={styles.modelList}>
+            {!modelCatalog && modelCatalogError && (
+              <View style={styles.modelEmpty}>
+                <Text style={styles.emptyText}>Couldn't load models</Text>
+                <Text style={styles.modelHint}>{modelCatalogError}</Text>
+                <TouchableOpacity style={styles.modelRetry} onPress={loadModels}>
+                  <Text style={styles.modelRetryText}>Retry</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {!modelCatalog && !modelCatalogError && (
+              <View style={styles.modelEmpty}>
+                <ActivityIndicator size="small" color={Colors.primary} />
+              </View>
+            )}
+            {modelCatalog && (
+              <>
+                {modelCatalogError && <Text style={styles.modelHint}>Couldn't refresh — showing the last loaded list.</Text>}
+                {renderModelRow(AUTO_MODEL)}
+                <Text style={styles.modelSection}>Verified · answered a recent probe</Text>
+                {modelCatalog.verified.length === 0 && (
+                  <Text style={styles.modelHint}>No model has passed a recent probe yet.</Text>
+                )}
+                {modelCatalog.verified.filter(m => m.id !== AUTO_MODEL_ID).map(renderModelRow)}
+                <Text style={styles.modelSection}>Other enabled</Text>
+                {unverifiedModels.length === 0 && (
+                  <Text style={styles.modelHint}>Every enabled model is verified.</Text>
+                )}
+                {unverifiedModels.map(renderModelRow)}
+              </>
+            )}
+          </ScrollView>
         </View>
       </Modal>
 
@@ -1522,6 +1720,7 @@ const styles = StyleSheet.create({
   agentSelector: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 1,
     paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.sm,
     backgroundColor: Colors.primaryBg,
@@ -1531,6 +1730,62 @@ const styles = StyleSheet.create({
     gap: Spacing.xs,
   },
   agentSelectorText: {
+    fontSize: FontSize.sm,
+    color: Colors.primary,
+    fontWeight: '600',
+  },
+  // Model selector (FreeLLM agent)
+  modelSelector: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
+    paddingHorizontal: Spacing.sm,
+    paddingVertical: Spacing.sm,
+    backgroundColor: Colors.card,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    gap: Spacing.xs,
+  },
+  modelSelectorText: {
+    fontSize: FontSize.sm,
+    color: Colors.foreground,
+    maxWidth: 120,
+  },
+  modelList: {
+    flex: 1,
+    paddingHorizontal: Spacing.md,
+    paddingBottom: Spacing.lg,
+  },
+  modelSection: {
+    fontSize: FontSize.xs,
+    fontWeight: '700',
+    color: Colors.muted,
+    letterSpacing: 0.5,
+    textTransform: 'uppercase',
+    marginTop: Spacing.lg,
+    marginBottom: Spacing.sm,
+  },
+  modelHint: {
+    fontSize: FontSize.xs,
+    color: Colors.muted,
+    marginTop: Spacing.sm,
+  },
+  modelEmpty: {
+    alignItems: 'center',
+    paddingVertical: Spacing.xl,
+    gap: Spacing.sm,
+  },
+  modelRetry: {
+    marginTop: Spacing.md,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.sm,
+    backgroundColor: Colors.primaryBg,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+    borderColor: Colors.primary + '40',
+  },
+  modelRetryText: {
     fontSize: FontSize.sm,
     color: Colors.primary,
     fontWeight: '600',

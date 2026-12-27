@@ -6,7 +6,7 @@ Uses FreeLLM API (OpenAI-compatible) for AI assistance.
 Works in cloud deployments without local dependencies.
 """
 
-import os
+import json
 from typing import Any, AsyncIterator
 
 import httpx
@@ -18,6 +18,41 @@ from jarvis.config import get_settings
 
 logger = get_logger("jarvis.llm.providers.freellm")
 
+# The Router's error code for "no available model accepts this request's tools".
+TOOLS_UNSUPPORTED = "tools_unsupported"
+
+
+def _json_or_none(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _router_error(body: Any) -> dict | None:
+    """The Router's error object — from a JSON body or an SSE frame — if there is one."""
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, dict) else None
+
+
+def _router_error_message(error: dict | None, fallback: str) -> str:
+    if error is None:
+        return fallback
+    return str(error.get("message") or fallback)
+
+
+def _router_error_details(error: dict | None) -> dict[str, Any]:
+    """The facts the Router attaches to an error, so callers branch on them instead of on its text."""
+    if error is None:
+        return {}
+    details: dict[str, Any] = {}
+    for key in ("type", "code"):
+        if isinstance(error.get(key), str):
+            details[key] = error[key]
+    if isinstance(error.get("upstream_status"), int):
+        details["upstream_status"] = error["upstream_status"]
+    return details
+
 
 class FreeLLMClient(LLMClient):
     """FreeLLM API client."""
@@ -28,6 +63,7 @@ class FreeLLMClient(LLMClient):
         base_url: str | None = None,
         model: str = "auto",
         timeout: int = 120,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         """
         Initialize FreeLLM client.
@@ -37,6 +73,7 @@ class FreeLLMClient(LLMClient):
             base_url: FreeLLM API URL (or use JARVIS_FREELLM_API_URL env var)
             model: Model to use (defaults to 'auto')
             timeout: Request timeout in seconds
+            transport: Optional httpx transport (lets tests stand in for the Router)
         """
         settings = get_settings()
         self.api_key = api_key or getattr(settings, "freellm_api_key", "")
@@ -47,7 +84,7 @@ class FreeLLMClient(LLMClient):
         self.models_url = f"{self.base_url}/models"
         self.model = model
         self.timeout = timeout
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(timeout=timeout, transport=transport)
 
     async def is_available(self) -> bool:
         """Check if FreeLLM API is available."""
@@ -86,20 +123,23 @@ class FreeLLMClient(LLMClient):
         tools: list[dict[str, Any]] | None = None,
         **kwargs,
     ) -> LLMResponse:
-        """Chat with native function calling; degrades to text on rejection.
+        """Chat with native function calling; degrades to text only when tools are unsupported.
 
         FreeLLM rotates across many free-tier models and not all of them
-        accept a `tools` parameter. If the request fails with tools, we
-        retry once without them — the caller's typed text parser takes
-        over, so the agent loop keeps working on any model.
+        accept a `tools` parameter. When the Router reports that no available
+        model supports tool calling, we retry once without them — the
+        caller's typed text parser takes over, so the agent loop keeps working
+        on any model. Every other failure (rate limit, outage, timeout, a
+        rejected parameter) is raised as-is: a second full request would only
+        hit the same wall.
         """
         model = kwargs.get("model", self.model)
         try:
             data = await self._chat_raw(messages, system, tools=tools, **kwargs)
         except LLMResponseError as e:
-            if not tools:
+            if not tools or e.details.get("code") != TOOLS_UNSUPPORTED:
                 raise
-            logger.warning("Tools request rejected (%s); retrying in text mode", e)
+            logger.warning("No model supports tool calling (%s); retrying in text mode", e)
             data = await self._chat_raw(messages, system, **kwargs)
 
         choice = (data.get("choices") or [{}])[0]
@@ -182,21 +222,15 @@ class FreeLLMClient(LLMClient):
         try:
             response = await self._client.post(
                 self.api_url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=self._auth_headers(),
                 json=payload,
             )
 
             if response.status_code != 200:
-                error_data = {}
-                try:
-                    error_data = response.json()
-                except Exception:
-                    pass
+                error = _router_error(_json_or_none(response))
                 raise LLMResponseError(
-                    f"FreeLLM API error: {error_data.get('error', {}).get('message', f'HTTP {response.status_code}')}"
+                    f"FreeLLM API error: {_router_error_message(error, f'HTTP {response.status_code}')}",
+                    details=_router_error_details(error),
                 )
 
             return response.json()
@@ -228,7 +262,13 @@ class FreeLLMClient(LLMClient):
         system: str | None = None,
         **kwargs,
     ) -> AsyncIterator[str]:
-        """Stream a chat response from FreeLLM."""
+        """Stream a chat response from FreeLLM.
+
+        Raises `LLMResponseError` when the Router ends the stream with a
+        `stream_error` frame (a Partial-stream failure): what was streamed
+        before it has already been yielded, and the answer must not end as
+        if it were complete.
+        """
         self._require_api_key()
 
         api_messages = self._api_messages(messages, system)
@@ -239,10 +279,7 @@ class FreeLLMClient(LLMClient):
             async with self._client.stream(
                 "POST",
                 self.api_url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=self._auth_headers(),
                 json={
                     "model": model,
                     "messages": api_messages,
@@ -255,28 +292,81 @@ class FreeLLMClient(LLMClient):
                 # without this check the caller saw an empty completion that
                 # looked like success.
                 if response.status_code != 200:
-                    body = (await response.aread()).decode("utf-8", errors="replace")[:500]
+                    await response.aread()
+                    error = _router_error(_json_or_none(response))
                     raise LLMResponseError(
-                        f"FreeLLM stream error: HTTP {response.status_code}: {body}"
+                        f"FreeLLM stream error: HTTP {response.status_code}: "
+                        f"{_router_error_message(error, response.text[:500])}",
+                        details=_router_error_details(error),
                     )
                 async for line in response.aiter_lines():
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data == "[DONE]":
-                            break
-                        try:
-                            import json
-                            chunk = json.loads(data)
-                            content = chunk["choices"][0]["delta"].get("content", "")
-                            if content:
-                                yield content
-                        except (json.JSONDecodeError, KeyError):
-                            continue
+                    if not line.startswith("data: "):
+                        continue
+                    data = line[6:]
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    error = _router_error(chunk)
+                    if error is not None:
+                        # The Router's terminal frame for a stream that broke
+                        # after the first token. It is never followed by
+                        # [DONE]; swallowing it truncated the answer silently.
+                        raise LLMResponseError(
+                            f"FreeLLM stream error: {_router_error_message(error, 'stream interrupted')}",
+                            details=_router_error_details(error),
+                        )
+                    if not isinstance(chunk, dict):
+                        continue
+                    choices = chunk.get("choices") or []
+                    delta = (choices[0].get("delta") if choices and isinstance(choices[0], dict) else {}) or {}
+                    content = delta.get("content", "")
+                    if content:
+                        yield content
 
         except httpx.TimeoutException:
             raise LLMResponseError(f"FreeLLM stream timed out after {self.timeout}s")
         except httpx.RequestError as e:
             raise LLMConnectionError(f"Failed to connect to FreeLLM: {e}")
+
+    async def model_catalog(self) -> list[dict[str, Any]]:
+        """The Router's Model catalog: every enabled model with its verification state.
+
+        `verified` means the Router probed the model recently and it answered
+        (see CONTEXT.md). A Router that predates verification sends no such
+        field, which reads as unverified rather than failing the catalog.
+        """
+        self._require_api_key()
+        try:
+            response = await self._client.get(self.models_url, headers=self._auth_headers())
+            if response.status_code != 200:
+                error = _router_error(_json_or_none(response))
+                raise LLMResponseError(
+                    f"FreeLLM models error: {_router_error_message(error, f'HTTP {response.status_code}')}",
+                    details=_router_error_details(error),
+                )
+            data = response.json().get("data", [])
+        except httpx.TimeoutException:
+            raise LLMResponseError(f"FreeLLM models request timed out after {self.timeout}s")
+        except httpx.RequestError as e:
+            raise LLMConnectionError(f"Failed to connect to FreeLLM: {e}")
+
+        return [
+            {
+                "id": entry.get("id"),
+                "name": entry.get("name") or entry.get("id"),
+                "platform": entry.get("owned_by"),
+                "verified": bool(entry.get("verified")),
+                "verified_at": entry.get("verified_at"),
+            }
+            for entry in data
+            if isinstance(entry, dict) and entry.get("id")
+        ]
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
     async def list_models(self) -> list[str]:
         """List available FreeLLM models."""

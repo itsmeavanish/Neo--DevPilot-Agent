@@ -271,12 +271,9 @@ export class GoogleProvider extends BaseProvider {
       body: JSON.stringify(body),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Google API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
-    const data = await res.json() as GeminiResponse;
+    const data = await this.readJson<GeminiResponse>(res);
     const candidate = data.candidates?.[0];
     const parts = candidate?.content?.parts;
     const toolCalls = extractToolCalls(parts);
@@ -334,121 +331,67 @@ export class GoogleProvider extends BaseProvider {
       body: JSON.stringify(body),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Google API error ${res.status}: ${(err as any).error?.message ?? res.statusText}`);
-    }
+    if (!res.ok) throw await this.httpError(res);
 
-    const reader = res.body?.getReader();
-    if (!reader) throw new Error('No response body');
-
-    const decoder = new TextDecoder();
     const id = this.makeId();
-    let buffer = '';
     let emittedFinish = false;
     let sawToolCalls = false;
 
     const seenToolCallKeys = new Set<string>();
+    const finishChunk = (finishReason: string): ChatCompletionChunk => ({
+      id,
+      object: 'chat.completion.chunk',
+      created: Math.floor(Date.now() / 1000),
+      model: modelId,
+      choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+    });
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-        const raw = trimmed.slice(6);
-        if (raw === '[DONE]') {
-          if (!emittedFinish) {
-            emittedFinish = true;
-            yield {
-              id,
-              object: 'chat.completion.chunk',
-              created: Math.floor(Date.now() / 1000),
-              model: modelId,
-              choices: [{
-                index: 0,
-                delta: {},
-                finish_reason: sawToolCalls ? 'tool_calls' : 'stop',
-              }],
-            };
-          }
-          return;
-        }
-
-        // Skip malformed SSE frames instead of aborting the whole stream.
-        // Matches the defensive parse in openai-compat / cohere / cloudflare:
-        // a single corrupt chunk shouldn't take down the rest of the response.
-        let chunk: GeminiResponse;
-        try {
-          chunk = JSON.parse(raw) as GeminiResponse;
-        } catch {
-          continue;
-        }
-        const candidate = chunk.candidates?.[0];
-        const parts = candidate?.content?.parts ?? [];
-
-        const text = extractText(parts);
-        const toolCalls = extractToolCalls(parts).filter(call => {
-          const key = `${call.id}:${call.function.name}:${call.function.arguments}`;
-          if (seenToolCallKeys.has(key)) return false;
-          seenToolCallKeys.add(key);
-          return true;
-        });
-
-        if ((text && text.length > 0) || toolCalls.length > 0) {
-          sawToolCalls = sawToolCalls || toolCalls.length > 0;
-          yield {
-            id,
-            object: 'chat.completion.chunk',
-            created: Math.floor(Date.now() / 1000),
-            model: modelId,
-            choices: [{
-              index: 0,
-              delta: {
-                ...(text ? { content: text } : {}),
-                ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-              },
-              finish_reason: null,
-            }],
-          };
-        }
-
-        if (candidate?.finishReason && !emittedFinish) {
+    for await (const frame of this.readSse<GeminiResponse>(res)) {
+      if (frame.done) {
+        if (!emittedFinish) {
           emittedFinish = true;
-          yield {
-            id,
-            object: 'chat.completion.chunk',
-            created: Math.floor(Date.now() / 1000),
-            model: modelId,
-            choices: [{
-              index: 0,
-              delta: {},
-              finish_reason: sawToolCalls ? 'tool_calls' : toGeminiFinishReason(candidate.finishReason),
-            }],
-          };
-          return;
+          yield finishChunk(sawToolCalls ? 'tool_calls' : 'stop');
         }
+        return;
+      }
+      const chunk = frame.json;
+      const candidate = chunk.candidates?.[0];
+      const parts = candidate?.content?.parts ?? [];
+
+      const text = extractText(parts);
+      const toolCalls = extractToolCalls(parts).filter(call => {
+        const key = `${call.id}:${call.function.name}:${call.function.arguments}`;
+        if (seenToolCallKeys.has(key)) return false;
+        seenToolCallKeys.add(key);
+        return true;
+      });
+
+      if ((text && text.length > 0) || toolCalls.length > 0) {
+        sawToolCalls = sawToolCalls || toolCalls.length > 0;
+        yield {
+          id,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: modelId,
+          choices: [{
+            index: 0,
+            delta: {
+              ...(text ? { content: text } : {}),
+              ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+            },
+            finish_reason: null,
+          }],
+        };
+      }
+
+      if (candidate?.finishReason && !emittedFinish) {
+        emittedFinish = true;
+        yield finishChunk(sawToolCalls ? 'tool_calls' : toGeminiFinishReason(candidate.finishReason));
+        return;
       }
     }
 
-    if (!emittedFinish) {
-      yield {
-        id,
-        object: 'chat.completion.chunk',
-        created: Math.floor(Date.now() / 1000),
-        model: modelId,
-        choices: [{
-          index: 0,
-          delta: {},
-          finish_reason: sawToolCalls ? 'tool_calls' : 'stop',
-        }],
-      };
-    }
+    if (!emittedFinish) yield finishChunk(sawToolCalls ? 'tool_calls' : 'stop');
   }
 
   async validateKey(apiKey: string): Promise<boolean> {

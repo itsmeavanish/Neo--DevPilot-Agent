@@ -2,6 +2,7 @@ import './env.js';
 import { createApp } from './app.js';
 import { initDb } from './db/index.js';
 import { startHealthChecker } from './services/health.js';
+import { startModelVerifier } from './services/verify.js';
 import { seedKeysFromEnv } from './services/seedKeys.js';
 
 const PORT = process.env.PORT ?? 3001;
@@ -15,6 +16,7 @@ async function main() {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
     console.log(`Proxy endpoint: http://0.0.0.0:${PORT}/v1/chat/completions`);
     startHealthChecker();
+    startModelVerifier();
   });
 }
 

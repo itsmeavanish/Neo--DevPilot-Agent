@@ -38,6 +38,10 @@ export interface Model {
   monthlyTokenBudget: string;
   contextWindow: number | null;
   enabled: boolean;
+  /** Answered a recent probe (server/src/services/verify.ts). Unlike `enabled`, an observation. */
+  verified: boolean;
+  /** ISO time of the last passing probe, when there was one. */
+  verifiedAt: string | null;
 }
 
 export type KeyStatus = 'healthy' | 'rate_limited' | 'invalid' | 'error' | 'unknown';
