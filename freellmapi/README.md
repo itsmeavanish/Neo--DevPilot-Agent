@@ -104,16 +104,19 @@ cd freellmapi
 
 # Generate an encryption key for at-rest key storage
 ENCRYPTION_KEY="$(openssl rand -hex 32)"
-# Owner credential for reading / regenerating the unified API key
+# The unified API key your clients authenticate with — required, no committed default
+FREELLM_STATIC_API_KEY="freellmapi-$(openssl rand -hex 24)"
+# Admin key: reveals / rotates the unified API key on the dashboard
 FREELLM_ADMIN_KEY="$(openssl rand -hex 24)"
-printf "ENCRYPTION_KEY=%s\nFREELLM_ADMIN_KEY=%s\nPORT=3001\n" "$ENCRYPTION_KEY" "$FREELLM_ADMIN_KEY" > .env
+printf "ENCRYPTION_KEY=%s\nFREELLM_STATIC_API_KEY=%s\nFREELLM_ADMIN_KEY=%s\nPORT=3001\n" \
+  "$ENCRYPTION_KEY" "$FREELLM_STATIC_API_KEY" "$FREELLM_ADMIN_KEY" > .env
 
 docker compose up -d
 ```
 
-Open http://localhost:3001, add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and grab your unified API key from the **Keys** page header — enter `FREELLM_ADMIN_KEY` there once to unlock it. That unified key is what you point your OpenAI SDK at.
+Open http://localhost:3001, add your provider keys on the **Keys** page and reorder the **Fallback Chain** to taste. Your unified API key is `FREELLM_STATIC_API_KEY` — the value you just generated. That unified key is what you point your OpenAI SDK at.
 
-The unified key is admin-only: without `FREELLM_ADMIN_KEY` configured on the server the Keys page cannot show or rotate it (the routes answer `503`), and there is no unauthenticated endpoint that hands it out.
+Reading and rotating the unified API key is admin-only. The **Keys** page shows it only after you enter the **Admin key** (`FREELLM_ADMIN_KEY`) once ("Unlock"; "Lock" forgets it again). Without an Admin key configured on the server those routes answer `503`, a generated key is never written to the logs, and there is no unauthenticated endpoint that hands it out.
 
 ### Local development
 
@@ -125,7 +128,10 @@ cd freellmapi
 npm install
 cp .env.example .env
 ENCRYPTION_KEY="$(node -e 'console.log(require("crypto").randomBytes(32).toString("hex"))')"
-printf "ENCRYPTION_KEY=%s\nPORT=3001\n" "$ENCRYPTION_KEY" > .env
+FREELLM_STATIC_API_KEY="freellmapi-$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')"
+FREELLM_ADMIN_KEY="$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')"
+printf "ENCRYPTION_KEY=%s\nFREELLM_STATIC_API_KEY=%s\nFREELLM_ADMIN_KEY=%s\nPORT=3001\n" \
+  "$ENCRYPTION_KEY" "$FREELLM_STATIC_API_KEY" "$FREELLM_ADMIN_KEY" > .env
 npm run dev
 ```
 
@@ -133,7 +139,7 @@ npm run dev
 database-stored development key when `DEV_MODE=true` and `NODE_ENV` is not
 `production`; do not use that fallback with real provider keys.
 
-Open http://localhost:5173 (the Vite dev UI), add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and grab your unified API key from the **Keys** page header — it is admin-only, so set `FREELLM_ADMIN_KEY` in `.env` and enter it there once to unlock. That unified key is what you point your OpenAI SDK at.
+Open http://localhost:5173 (the Vite dev UI), add your provider keys on the **Keys** page, reorder the **Fallback Chain** to taste, and enter the **Admin key** (`FREELLM_ADMIN_KEY`) on the **Keys** page once to unlock the unified API key. That unified key is what you point your OpenAI SDK at.
 
 For a production build without Docker:
 
