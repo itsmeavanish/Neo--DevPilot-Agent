@@ -162,14 +162,29 @@ def _sleeper_command(marker: str) -> str:
 
 
 def _process_with(marker: str) -> bool:
-    """Is any process still running with `marker` in its command line?"""
+    """Is the marked child still running? Matched against whole argv entries:
+    the shell's own command line embeds the marker too, so a substring match
+    would be satisfied by the shell alone."""
     for proc in psutil.process_iter(["cmdline"]):
         try:
-            if any(marker in arg for arg in (proc.info["cmdline"] or [])):
+            if marker in (proc.info["cmdline"] or []):
                 return True
         except psutil.Error:
             continue
     return False
+
+
+def _kill_marked(marker: str) -> None:
+    """Test cleanup: really kill the marked child and the shell hosting it."""
+    for proc in psutil.process_iter(["cmdline"]):
+        try:
+            if marker in (proc.info["cmdline"] or []):
+                shell = proc.parent()
+                if shell is not None and marker in " ".join(shell.cmdline()):
+                    shell.kill()
+                proc.kill()
+        except psutil.Error:
+            continue
 
 
 def _wait_until(condition, timeout_s: float = 20.0) -> bool:
@@ -236,7 +251,7 @@ class TestAgentExecuteEngine:
             assert _wait_until(lambda: _process_with(marker)), "long-running child never started"
         ends = [m for m in sent if m["type"] == "stream_end"]
         assert ends and ends[0]["success"] is False
-        assert "killed" in ends[0]["error"].lower()
+        assert ends[0]["error"].endswith("(process killed)")
         assert _wait_until(lambda: not _process_with(marker)), \
             "the timed-out command's child outlived it"
 
@@ -249,9 +264,41 @@ class TestAgentExecuteEngine:
             assert _wait_until(lambda: _process_with(marker)), "long-running child never started"
         result = call.result
         assert result["success"] is False
-        assert "killed" in result["error"].lower()
+        assert result["error"].endswith("(process killed)")
         assert _wait_until(lambda: not _process_with(marker)), \
             "the timed-out command's child outlived it"
+
+    def test_execute_timeout_does_not_claim_an_unconfirmed_kill(self, tmp_path, monkeypatch):
+        """When the process outlives the kill, the report must say so instead
+        of asserting 'process killed'."""
+        mod = _load_agent_module(tmp_path, monkeypatch)
+        agent, _ = self._bare_agent(mod)
+        marker = f"jarvis-kill-test-{uuid4().hex}"
+        # Neutralise the platform's kill primitive so the command survives the
+        # timeout — the situation the report has to describe honestly.
+        if sys.platform == "win32":
+            monkeypatch.setattr(mod.subprocess, "run", lambda *args, **kwargs: None)
+        else:
+            monkeypatch.setattr(mod.os, "killpg", lambda *args: None)
+
+        async def scenario():
+            result = await agent.execute(_sleeper_command(marker), timeout=1)
+            survived = _process_with(marker)
+            # Tidy up while this loop is still open, so the child's exit is
+            # delivered to it instead of to a closed loop.
+            _kill_marked(marker)
+            await asyncio.sleep(0.1)
+            return result, survived
+
+        try:
+            result, survived = asyncio.run(scenario())
+        finally:
+            _kill_marked(marker)  # only matters if the scenario raised
+        assert result["success"] is False
+        assert "Timeout after 1s" in result["error"]
+        assert "process killed" not in result["error"]
+        assert "not confirmed" in result["error"]
+        assert survived, "the command was expected to survive the neutered kill"
 
     def test_decode_output_cascades_codepages(self, tmp_path, monkeypatch):
         mod = _load_agent_module(tmp_path, monkeypatch)

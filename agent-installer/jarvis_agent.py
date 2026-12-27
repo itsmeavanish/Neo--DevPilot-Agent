@@ -142,16 +142,28 @@ def _decode_output(b: bytes) -> str:
     return b.decode("utf-8", errors="replace")
 
 
-# POSIX: every command runs in its own session (= its own process group), so
-# a timeout can take the whole tree down at once — see _kill_process_tree.
-_OWN_SESSION = {"start_new_session": True} if os.name == "posix" else {}
+# One predicate drives the whole spawn/kill invariant, so the two halves can
+# never disagree about which platform they are on.
+_ON_WINDOWS = platform.system() == "Windows"
+# POSIX: every command is started as a session leader — its own session and
+# process group — which is why os.killpg(proc.pid, ...) below is correct: a
+# session leader's pid is its process-group id.
+_OWN_SESSION = {} if _ON_WINDOWS else {"start_new_session": True}
 
 
-def _kill_process_tree(proc):
+async def _kill_and_reap(proc, wait_s: float = 5) -> bool:
     """Kill a subprocess and its children — a timed-out dev server must not
-    keep running orphaned on the laptop."""
+    keep running orphaned on the laptop — then wait for it to exit.
+
+    The only way a command is ever killed here: killing and reaping are one
+    step, so no caller can report a kill without having waited for it.
+
+    Returns True once the exit is confirmed. False means the kill was issued
+    but the process had not exited within `wait_s` — it must not then be
+    reported as dead.
+    """
     try:
-        if platform.system() == "Windows":
+        if _ON_WINDOWS:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
@@ -167,15 +179,28 @@ def _kill_process_tree(proc):
                 proc.kill()  # no group to signal: at least the shell
     except Exception:
         pass
-
-
-async def _reap(proc):
-    """Wait for a killed process to exit, so reporting it killed is a fact
-    rather than an intention."""
     try:
-        await asyncio.wait_for(proc.wait(), timeout=5)
+        await asyncio.wait_for(proc.wait(), timeout=wait_s)
+        return True
     except asyncio.TimeoutError:
-        pass
+        # Exit not confirmed: release our ends of the pipes rather than keep
+        # them open on a process that may still be running. Process has no
+        # public method for this; its transport is asyncio's own handle.
+        try:
+            getattr(proc, "_transport", None).close()
+        except Exception:
+            pass
+        return False
+
+
+async def _timeout_report(proc, timeout) -> str:
+    """The timeout error, worded only by what is actually known about the
+    process: "killed" appears solely when its exit has been confirmed."""
+    if proc is None:
+        return f"Timeout after {timeout}s"
+    if await _kill_and_reap(proc):
+        return f"Timeout after {timeout}s (process killed)"
+    return f"Timeout after {timeout}s (kill issued; exit not confirmed)"
 
 
 class JarvisAgent:
@@ -307,14 +332,11 @@ class JarvisAgent:
                 "exit_code": proc.returncode,
             }
         except asyncio.TimeoutError:
-            if proc is not None:
-                _kill_process_tree(proc)
-                await _reap(proc)
-            return {"success": False, "error": f"Timeout after {timeout}s (process killed)", "stdout": "", "stderr": "", "exit_code": -1}
+            error = await _timeout_report(proc, timeout)
+            return {"success": False, "error": error, "stdout": "", "stderr": "", "exit_code": -1}
         except Exception as e:
             if proc is not None and proc.returncode is None:
-                _kill_process_tree(proc)
-                await _reap(proc)
+                await _kill_and_reap(proc)
             return {"success": False, "error": str(e), "stdout": "", "stderr": "", "exit_code": -1}
 
     async def execute_stream(self, cmd, timeout=300, request_id=None):
@@ -363,16 +385,13 @@ class JarvisAgent:
                 "exit_code": proc.returncode,
             })
         except asyncio.TimeoutError:
-            if proc is not None:
-                _kill_process_tree(proc)
-                await _reap(proc)
+            error = await _timeout_report(proc, timeout)
             await self._send({"type": "stream_end", "request_id": request_id,
-                              "success": False, "error": f"Timeout after {timeout}s (process killed)",
+                              "success": False, "error": error,
                               "exit_code": -1, "stderr": ""})
         except Exception as e:
             if proc is not None and proc.returncode is None:
-                _kill_process_tree(proc)
-                await _reap(proc)
+                await _kill_and_reap(proc)
             await self._send({"type": "stream_end", "request_id": request_id,
                               "success": False, "error": str(e), "exit_code": -1, "stderr": ""})
 
