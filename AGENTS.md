@@ -241,6 +241,7 @@ states unrepresentable; single source of truth; errors as values; total function
 - `loop.py` AgentLoop: still the OODA path (approval now fail-closed); consider merging into the
   ReAct kernel or deleting — one architecture should remain.
 - HMAC strict mode (`hmac_strict` setting exists, off) — turn on once all agents sign.
+  **(DONE — #24: on by default; both sides now sign and verify every frame after `registered`.)**
 - Interactive approval events over SSE need an app-side UI (protocol addition) — future.
 - Optional hardening for the Render deploy: set `JARVIS_API_KEY` env + enter it in the app
   settings, and set `JARVIS_REQUIRE_API_KEY=true`.

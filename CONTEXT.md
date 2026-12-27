@@ -27,9 +27,10 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   issued after a successful pairing. Stored hashed on the Backend, in SecureStore on the
   phone.
 - **Admin key** — the owner's credential, and the only thing that authorizes owner-only
-  actions (changing the Backend's LLM key, reading or rotating the FreeLLM key). On the
-  Backend it is the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key`
-  header; on the Router it is the env var `FREELLM_ADMIN_KEY`, sent by its dashboard as a
+  actions (changing the Backend's LLM key, reading or rotating the FreeLLM key). On
+  the Backend it is the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key`
+  header and by the Laptop Agent as the same header on its WebSocket (never in the URL);
+  on the Router it is the env var `FREELLM_ADMIN_KEY`, sent by its dashboard as a
   bearer token. Surrounding whitespace is never part of it: a whitespace-only value is
   "not configured", and owner-only routes then fail closed (503) rather than run open.
   It is never the FreeLLM key.
@@ -45,6 +46,12 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 
 - **Protocol** — the WebSocket message protocol between Backend and Laptop Agent, versioned
   by `protocol_version`. Both sides must negotiate a supported version at `register`.
+- **Session secret** — the per-registration HMAC key the Backend issues in `registered`.
+  After that every **frame**, in both directions, is **signed** with it and carries `seq`,
+  a per-direction **sequence number**. A frame that is unsigned, tampered, replayed (its
+  `seq` does not advance) or outside the timestamp window is refused on both sides; the
+  last is the typed error `clock_skew`. The handshake frames — `register`, `registered`,
+  `registration_denied` — are the only unsigned ones.
 - **Capabilities** — the message types an agent handles and the Backend may send to it.
   Negotiated at registration; enforced on both ends.
 - **Typed error** — how the Backend and the Laptop Agent refuse each other: a value with
@@ -58,7 +65,8 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 - **Command policy** — the allowlist policy for agent-channel commands
   (`security/command_policy.py`), applied on the server and re-checked on the laptop.
 - **Request id** — the server-minted correlation id on every command. The laptop dedupes
-  on it: a repeated id never runs twice.
+  on it: a repeated id never runs twice; it is answered with the first outcome (or the
+  typed error `duplicate` when that outcome was not kept).
 - **ToolInvoker** — the single gate every tool call passes through (schema →
   authorization → risk → timeout → audit).
 
