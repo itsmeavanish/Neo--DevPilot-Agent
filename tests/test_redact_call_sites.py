@@ -286,6 +286,97 @@ class TestPairingSessionsListing:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# SSE from /project/ai/agent-stream
+# ─────────────────────────────────────────────────────────────────────────────
+
+BEARER = "AbCdEf1234567890AbCdEf1234567890"
+
+
+def _sse_events(body: str) -> list[dict]:
+    return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: {")]
+
+
+class FakeProvider:
+    """Stands in for the LLM provider: calls the leaky tool, then answers with
+    what it saw — unredacted, exactly as a model would quote tool output."""
+
+    def __init__(self):
+        self.turns = 0
+
+    async def chat_with_tools(self, messages, system, tools):
+        from jarvis.llm.client import LLMResponse
+
+        self.turns += 1
+        if self.turns == 1:
+            text = json.dumps({"action": "tool_call", "tool": "leaky_test_tool", "args": {}})
+        else:
+            text = json.dumps({
+                "action": "final_answer",
+                "answer": f"Your service key is {BEARER}.",
+            })
+        return LLMResponse(content=text, model="fake")
+
+
+@pytest.fixture
+def leaky_tool():
+    """A registered tool whose output carries credentials, like a read .env would."""
+    from typing import ClassVar
+
+    from jarvis.core.constants import RiskLevel
+    from jarvis.tools.base import BaseTool, ToolResult
+    from jarvis.tools.registry import tool_registry
+
+    class LeakyTool(BaseTool):
+        name: ClassVar[str] = "leaky_test_tool"
+        description: ClassVar[str] = "Returns output that contains credentials."
+        risk_level: ClassVar[RiskLevel] = RiskLevel.LOW
+        schema: ClassVar[dict] = {"type": "object", "properties": {}}
+
+        async def execute(self, params: dict) -> ToolResult:
+            return ToolResult.success({
+                "env": f"SERVICE_KEY={BEARER}",
+                "curl": f'curl -H "Authorization: Bearer {BEARER}" https://api.test/v1?key={FAKE_ROUTER_KEY}',
+            })
+
+    tool_registry.register(LeakyTool)
+    yield LeakyTool
+    tool_registry.unregister(LeakyTool.name)
+
+
+class TestAgentStreamPayloads:
+    def test_tool_results_and_the_answer_are_redacted(
+        self, client, no_api_key, fresh_data_dir, leaky_tool, monkeypatch
+    ):
+        import jarvis.llm.ai_service
+
+        async def fake_client(**kwargs):
+            return FakeProvider()
+
+        monkeypatch.setattr(jarvis.llm.ai_service, "get_streaming_llm_client", fake_client)
+
+        with client.stream(
+            "POST", "/project/ai/agent-stream", json={"message": "show the service key", "max_steps": 4}
+        ) as response:
+            assert response.status_code == 200
+            body = "".join(response.iter_text())
+
+        events = _sse_events(body)
+        assert events[-1]["type"] == "done"
+        (tool_result,) = (e for e in events if e["type"] == "tool_result")
+        (answer,) = (e for e in events if e["type"] == "token")
+        assert BEARER not in body
+        assert "FAKE0000" not in body
+        # The tool's structure and wording survive; only the credentials go.
+        assert tool_result["tool"] == "leaky_test_tool"
+        assert tool_result["result"]["status"] == "success"
+        assert tool_result["result"]["output"] == {
+            "env": "SERVICE_KEY=[REDACTED]",
+            "curl": 'curl -H "Authorization: Bearer [REDACTED]" https://api.test/v1?key=[REDACTED]',
+        }
+        assert answer["content"] == "Your service key is [REDACTED]."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # The register path in agent_ws.py, driven through the real endpoint
 # ─────────────────────────────────────────────────────────────────────────────
 

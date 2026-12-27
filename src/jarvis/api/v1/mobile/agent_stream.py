@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from .models import AgentStreamRequest
 from jarvis.core.logging import get_logger
+from jarvis.security.redact import redact
 from jarvis.core.exceptions import (
     LLMConnectionError,
     LLMError,
@@ -43,7 +44,10 @@ def _agent_timeout_budget(max_steps: int, step_timeout: int) -> int:
 
 
 def _sse(data: dict) -> str:
-    return f"data: {json.dumps(data, default=str, ensure_ascii=False)}\n\n"
+    """One SSE frame — the phone-facing boundary, so everything that leaves
+    through it is redacted: a tool may have read a ``.env``, and the model
+    may quote what it saw in its answer."""
+    return f"data: {redact(json.dumps(data, default=str, ensure_ascii=False))}\n\n"
 
 
 @router.post("/project/ai/agent-stream")
