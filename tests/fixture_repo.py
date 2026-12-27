@@ -7,6 +7,10 @@ three pytest tests; exactly that one fails, and a one-line change fixes it.
 The bug: free delivery starts strictly ABOVE Rs. 500 instead of AT Rs. 500.
 No provider account or network is involved.
 
+It is the shared input for two consumers: the Repair loop (a run whose test
+command fails, then succeeds after one Repair) and the CI end-to-end
+approval/rejection check.
+
 Rules for anyone editing the fixture content:
 
 - Keep the fix OUT of the repository. The repo must not give the answer away;
@@ -19,11 +23,19 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 _GIT_TIMEOUT_S = 60
+_TEST_TIMEOUT_S = 120
+
+# What the Repair loop sends down the paired command path, as argv (no shell).
+# `python` is on the Command policy allowlist, so it passes unchanged.
+TEST_COMMAND = ("python", "-m", "pytest", "-q")
+# The one test that fails before the fix, as a pytest node id.
+FAILING_TEST = "tests/test_delivery.py::test_order_at_500_ships_free"
 
 # Every tracked file of the fixture repo, keyed by its repo-relative POSIX path.
 _FILES: dict[str, str] = {
@@ -101,9 +113,11 @@ def _git(root: Path, *args: str) -> None:
 
 @dataclass(frozen=True)
 class FixtureRepo:
-    """A built fixture: where the repository lives."""
+    """A built fixture: where the repository lives and how to exercise it."""
 
     path: Path
+    test_command: tuple[str, ...]
+    failing_test: str
 
 
 def make_fixture(root: Path) -> FixtureRepo:
@@ -130,4 +144,26 @@ def make_fixture(root: Path) -> FixtureRepo:
     _git(root, "config", "core.autocrlf", "false")
     _git(root, "add", "--", *_FILES)
     _git(root, "commit", "--quiet", "-m", "Add the shop package with a delivery-fee rule and tests")
-    return FixtureRepo(path=root)
+    return FixtureRepo(path=root, test_command=TEST_COMMAND, failing_test=FAILING_TEST)
+
+
+def run_tests(fixture: FixtureRepo) -> subprocess.CompletedProcess[str]:
+    """Run the fixture's test command in its repository and return the result.
+
+    argv only, no shell. The command's leading ``python`` is swapped for the
+    interpreter running this process, so the fixture is exercised by the same
+    pytest — ``python`` on PATH may be a different install.
+    """
+    program, *args = fixture.test_command
+    # The fixture's own run must be hermetic: a caller's PYTEST_ADDOPTS (say,
+    # --junitxml from CI) would change its output and dirty its tree, and any
+    # third-party plugin installed in the caller's interpreter would run its
+    # session hooks inside it. The fixture needs no plugins at all.
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return _run(
+        [sys.executable if program == "python" else program, *args],
+        fixture.path,
+        env,
+        _TEST_TIMEOUT_S,
+    )
