@@ -15,6 +15,9 @@ from fastapi.testclient import TestClient
 from jarvis.config import get_settings
 from jarvis.security.redact import REDACTED
 
+# Every secret in this file is a deliberately fake, LOW-ENTROPY placeholder:
+# gitleaks scans this tree too (see .gitleaks.toml) and flags realistic fixtures.
+
 # Shape of the Router's keys. Not a real key.
 FAKE_ROUTER_KEY = "freellmapi-FAKE00000000000000000000000000000000000000000000000000000000"
 
@@ -55,7 +58,7 @@ class TestAuditRows:
         from jarvis.security.audit import audit_log
 
         command = (
-            'curl -H "Authorization: Bearer AbCdEf1234567890AbCdEf1234567890" '
+            f'curl -H "Authorization: Bearer {BEARER}" '
             f"https://api.test/v1/models?key={FAKE_ROUTER_KEY}"
         )
         audit_log(
@@ -85,7 +88,7 @@ class TestAuditRows:
     def test_device_token_inside_detail_is_masked(self, fresh_data_dir):
         from jarvis.security.audit import audit_log
 
-        token = "0123456789abcdef" * 4  # what secrets.token_hex(32) looks like
+        token = "0a1b" * 16  # 64 hex chars, what secrets.token_hex(32) looks like
         audit_log(
             "agent_registration_denied",
             pairing_code="E69B43",
@@ -246,7 +249,7 @@ class TestRegistrationLogLines:
             device_id=DEVICE, hostname="LAPTOP-1", platform="Windows", websocket=ws
         )
         jarvis_logs.clear()
-        command = 'curl -H "Authorization: Bearer AbCdEf1234567890AbCdEf12" https://api.test/v1'
+        command = f'curl -H "Authorization: Bearer {BEARER}" https://api.test/v1'
 
         asyncio.run(registry.send_command_to_agent(DEVICE, command, timeout=5))
 
@@ -277,10 +280,14 @@ class TestPairingSessionsListing:
 
             assert response.status_code == 200
             assert code not in response.text
-            (session,) = response.json()
-            assert session["phone_id"] == phone_id
-            assert session["pairing_code"] == REDACTED
-            assert session["verified"] is False
+            # The manager is a module-level singleton that other suites leave
+            # sessions in: find ours by phone id, and hold every listed
+            # session to the same rule.
+            sessions = response.json()
+            (mine,) = [s for s in sessions if s["phone_id"] == phone_id]
+            assert mine["pairing_code"] == REDACTED
+            assert mine["verified"] is False
+            assert {s["pairing_code"] for s in sessions} == {REDACTED}
         finally:
             manager.remove_session(phone_id)
 
@@ -289,7 +296,9 @@ class TestPairingSessionsListing:
 # SSE from /project/ai/agent-stream
 # ─────────────────────────────────────────────────────────────────────────────
 
-BEARER = "AbCdEf1234567890AbCdEf1234567890"
+# Low entropy on purpose (gitleaks scans this tree): enough for the auth-scheme
+# rule, which wants a digit, without looking like a real token.
+BEARER = "Lm1" * 8
 
 
 def _sse_events(body: str) -> list[dict]:
@@ -310,10 +319,8 @@ class FakeProvider:
         if self.turns == 1:
             text = json.dumps({"action": "tool_call", "tool": "leaky_test_tool", "args": {}})
         else:
-            text = json.dumps({
-                "action": "final_answer",
-                "answer": f"Your service key is {BEARER}.",
-            })
+            # Quotes the tool's output verbatim — including its credentials.
+            text = json.dumps({"action": "final_answer", "answer": f"Your service key is {FAKE_ROUTER_KEY}."})
         return LLMResponse(content=text, model="fake")
 
 
@@ -334,7 +341,7 @@ def leaky_tool():
 
         async def execute(self, params: dict) -> ToolResult:
             return ToolResult.success({
-                "env": f"SERVICE_KEY={BEARER}",
+                "env": f"SERVICE_KEY={FAKE_ROUTER_KEY}",
                 "curl": f'curl -H "Authorization: Bearer {BEARER}" https://api.test/v1?key={FAKE_ROUTER_KEY}',
             })
 
@@ -373,7 +380,10 @@ class TestAgentStreamPayloads:
             "env": "SERVICE_KEY=[REDACTED]",
             "curl": 'curl -H "Authorization: Bearer [REDACTED]" https://api.test/v1?key=[REDACTED]',
         }
-        assert answer["content"] == "Your service key is [REDACTED]."
+        # In prose only a key's SHAPE gives it away (redact() is pattern based):
+        # a bare, structureless string the model decides to spell out is beyond
+        # any regex. Real keys carry a prefix, which is why this one does.
+        assert answer["content"] == "Your service key is freellmapi-[REDACTED]."
 
 
 # ─────────────────────────────────────────────────────────────────────────────

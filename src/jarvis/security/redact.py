@@ -150,30 +150,42 @@ def redact_url(url: str) -> str:
 
 
 # ── Credential assignments ──────────────────────────────────────────────────
-# `OPENAI_API_KEY=…`, `db_password: "…"`, `--password …`: the NAME has to say
-# it is a credential. A value that is plainly a reference to one ($VAR, %VAR%)
-# or a setting (1000, true) is kept.
+# `OPENAI_API_KEY=…`, `SECRET_KEY: "…"`, `--password …`: the NAME has to say
+# it is a credential — it ends in key, token, secret or password. A value that
+# is plainly a reference to one ($VAR, %VAR%) or a setting (1000, true) is kept.
 _SECRET_NAME = (
-    r"(?<![A-Za-z0-9])[A-Za-z0-9]*(?i:api[_-]?key|token|secret|password|passwd)(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])[A-Za-z0-9_-]*(?i:key|token|secret|password|passwd)(?![A-Za-z0-9])"
 )
 _NAMED_ASSIGNMENT = re.compile(
     rf"""(?x)
-    (?P<lead>{_SECRET_NAME}\s*[:=]\s*)
+    (?P<name>{_SECRET_NAME})(?P<sep>\s*[:=]\s*)
     (?:
         (?P<quote>["'])(?P<quoted>[^"'\n]{{8,}})(?P=quote)
       | (?P<bare>[^\s"';&|{{}}<>\[\]()]{{8,}})
     )
     """
 )
-# A flag whose name ends in the credential word: `--password x` but not
+# A flag whose name ends in the credential word: `--password x`, but not
 # `--max-tokens 1000`.
 _CLI_FLAG = re.compile(
-    r"""(?x)
-    (?P<lead>(?<!\S)--?[A-Za-z0-9-]*(?i:api-key|apikey|token|password|secret)\s+)
-    (?P<bare>\S{8,})
+    rf"""(?x)
+    (?P<name>(?<!\S)--?[A-Za-z0-9-]*(?i:key|token|password|secret))(?P<sep>\s+)
+    (?P<bare>\S{{8,}})
     """
 )
+# "…_key" names that are not credentials, by the word in front of "key".
+_NON_SECRET_KEY_WORDS = frozenset({
+    "primary", "foreign", "sort", "partition", "cache", "route",
+    "translation", "dedup", "index", "public", "host",
+})
 _DOTTED_NAME = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+")  # os.environ.get
+
+
+def _is_credential_name(name: str) -> bool:
+    normalized = name.lower().replace("-", "_").lstrip("_")
+    if not normalized.endswith("key"):
+        return True  # …token / …secret / …password
+    return normalized[:-3].rstrip("_").rsplit("_", 1)[-1] not in _NON_SECRET_KEY_WORDS
 
 
 def _is_secret_value(value: str) -> bool:
@@ -187,10 +199,10 @@ def _is_secret_value(value: str) -> bool:
 def _mask_assignment(match: re.Match[str]) -> str:
     groups = match.groupdict()
     value = groups.get("quoted") or groups.get("bare")
-    if not _is_secret_value(value):
+    if not _is_credential_name(groups["name"]) or not _is_secret_value(value):
         return match.group(0)
     quote = groups.get("quote") or ""
-    return f"{groups['lead']}{quote}{REDACTED}{quote}"
+    return f"{groups['name']}{groups['sep']}{quote}{REDACTED}{quote}"
 
 
 #: (pattern, replacement) applied in order. Earlier rules see the raw text, so

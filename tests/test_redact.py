@@ -1,9 +1,12 @@
 """
-Redaction boundary tests: `redact()` (pure), audit rows, the pairing /
-registration log call sites, SSE payloads and the Laptop Agent's URL sanitizer.
+`redact()` — the pure helper. Where it is applied (audit rows, log call sites,
+SSE payloads, the Laptop Agent) is covered by test_redact_call_sites.py and
+test_phase1_reliability.py.
 
-Every secret below is a deliberately fake, low-entropy placeholder — the same
-tree is scanned by gitleaks in CI, and a "realistic" fixture would trip it.
+Every secret below is a deliberately fake, LOW-ENTROPY placeholder: gitleaks
+scans this tree too (see .gitleaks.toml) and flags realistic-looking fixtures.
+That is also why the base64 fixture spells "Lm1": every letter of "Ab1" is a
+hex digit, so the long-hex rule would claim it before the base64 rule ran.
 """
 
 import pytest
@@ -12,6 +15,10 @@ from jarvis.security.redact import REDACTED, redact, redact_url
 
 # Shape of the Router's keys (freellmapi- + body). Not a real key.
 FAKE_ROUTER_KEY = "freellmapi-FAKE00000000000000000000000000000000000000000000000000000000"
+# 42 chars carrying upper case, lower case and digits — base64-shaped, not hex.
+B64 = "Lm1" * 14
+# 64 hex chars — what secrets.token_hex(32) (Device token, session token) is.
+HEX64 = "0a1b" * 16
 
 
 class TestRedactKeys:
@@ -54,7 +61,7 @@ class TestRedactKeys:
 
 class TestRedactBearerTokens:
     def test_bearer_token_in_curl_header(self):
-        line = 'curl -H "Authorization: Bearer AbCdEf1234567890AbCdEf1234567890" https://api.test'
+        line = f'curl -H "Authorization: Bearer {B64}" https://api.test'
         assert redact(line) == 'curl -H "Authorization: Bearer [REDACTED]" https://api.test'
 
     def test_bearer_word_in_prose_is_left_alone(self):
@@ -62,15 +69,13 @@ class TestRedactBearerTokens:
 
     def test_jwt_is_masked_whole(self):
         # header.payload.signature — three dot-joined base64url segments
-        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3In0.AAAA1111BBBB2222CCCC3333"
+        jwt = "eyJAAAAAAAA.eyJBBBBBBBB.1111"
         assert redact(f"jwt={jwt}") == "jwt=[REDACTED]"
 
 
 class TestRedactOpaqueTokens:
-    # 64 hex chars — the shape of a Device token / agent session token.
-    HEX_TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    # 40 base64 chars carrying upper case, lower case and digits.
-    B64_TOKEN = "AbCdEf1234567890AbCdEf1234567890AbCdEf12345678"
+    HEX_TOKEN = HEX64
+    B64_TOKEN = B64
 
     def test_long_hex_token(self):
         assert redact(f"verify ABCDEF given {self.HEX_TOKEN} ok") == f"verify ABCDEF given {REDACTED} ok"
@@ -199,11 +204,16 @@ class TestRedactNamedSecrets:
     @pytest.mark.parametrize(
         "text, expected",
         [
-            ("OPENAI_API_KEY=AbCdEf1234567890AbCdEf12", "OPENAI_API_KEY=[REDACTED]"),
+            (f"OPENAI_API_KEY={B64}", "OPENAI_API_KEY=[REDACTED]"),
             ('db_password: "hunter2hunter2"', 'db_password: "[REDACTED]"'),
             ("curl --password hunter2hunter2 https://h", "curl --password [REDACTED] https://h"),
-            ('-H "X-Api-Key: AbCdEf1234567890"', '-H "X-Api-Key: [REDACTED]"'),
-            ("SESSION_TOKEN=0123456789abcdef0123456789abcdef", "SESSION_TOKEN=[REDACTED]"),
+            ('-H "X-Api-Key: Lm1Lm1Lm1Lm1Lm1"', '-H "X-Api-Key: [REDACTED]"'),
+            ("SESSION_TOKEN=0a1b0a1b0a1b0a1b0a1b0a1b0a1b0a1b", "SESSION_TOKEN=[REDACTED]"),
+            # Not only "API" keys: any name that says key is a credential name
+            # unless it is an obviously non-secret compound (see below).
+            ("SECRET_KEY=Lm1Lm1Lm1Lm1", "SECRET_KEY=[REDACTED]"),
+            ("SERVICE_KEY=Lm1Lm1Lm1Lm1", "SERVICE_KEY=[REDACTED]"),
+            ("ENCRYPTION_KEY=0a1b0a1b", "ENCRYPTION_KEY=[REDACTED]"),
         ],
     )
     def test_assignment_value_is_masked_name_kept(self, text, expected):
@@ -220,6 +230,9 @@ class TestRedactNamedSecrets:
             "token=${SESSION_TOKEN}",
             "token=os.environ.get",
             "Invalid token provided",
+            "sort_key=created_at",  # a "key" that names no credential
+            "primary_key=customer_id",
+            "partition_key=deviceid01",
         ],
     )
     def test_lookalikes_are_left_alone(self, text):
