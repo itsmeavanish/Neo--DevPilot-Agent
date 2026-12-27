@@ -468,6 +468,53 @@ xhr.abort()); rate limiter still per-process in-memory; Render free tier still s
 approval UI beyond Mission screen pending; long-command job model (job-id + poll) pending —
 current execute path now waits correctly but holds one HTTP request.
 
+
+### Session 7 — #25 On-laptop enforcement: approved roots, grants, argv-only agent channel
+
+**Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
+The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
+user's own policy from `~/.jarvis/approved_roots.json` (`{"roots": [...], "grants": [...]}`),
+edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | --revoke`
+(these touch the file and exit) and re-read on every request.
+
+- **Every command names its origin.** `origin: "agent"` carries `argv` (optional `cwd`,
+  `stdin`); `origin: "human"` carries `command` (the phone's manual terminal line). The
+  laptop refuses a frame that mixes them or omits the origin (`invalid_request`).
+- **Agent channel on the laptop:** argv, no shell (`shutil.which` → `create_subprocess_exec`),
+  after a mirror of the Backend's allow-list / denied interpreters / metachar sets
+  (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). `cd`/`echo`/
+  `dir`/`type` are cmd builtins on Windows and are NOT executables → `spawn_failed`; use the
+  file tools. An agent-channel command needs a cwd inside an approved root.
+- **Manual terminal:** shell string as typed, needs `--grant manual_terminal`
+  (`grant_required` otherwise), logged `origin: human` in `~/.jarvis/audit.log`.
+- **Containment** (`resolve_in_approved_root`): lexical pass (shared grammar with
+  `tools/builtin/paired_path.py`: drive/UNC by shape, `..`-collapsed, Windows
+  case-insensitive, trailing-dot/space and `.. `-style components refused) AND a realpath
+  pass on the laptop (junction/symlink out of a root → `workspace_not_approved`). Every
+  file op and every cwd goes through it. The system-prefix write block-list is gone.
+- **Server:** `AgentRegistry.send_argv_to_agent` / `stream_argv_to_agent` are the only way
+  onto the agent channel and run `assess_agent_argv` themselves. `send_command_to_agent` /
+  `stream_command_from_agent` are the manual terminal only. Free text goes in `stdin`
+  (Claude's prompt, Jules's issue via `gh api --input -`, IDE commit via `git commit -F -`).
+  `canonicalize_for_shell` is deleted — no canonical string reaches a shell.
+- **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
+  the laptop by `--grant github_cli` / `--grant claude_code`.
+- **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
+  agent `_clamp_timeout`).
+
+**Gotchas learned:** `@dataclass` in the agent file needs real (non-string) annotations — the
+test loader imports it under a name absent from `sys.modules`. The app lifespan
+(`set_runtime_ai_provider`) writes the session home's `llm_runtime.json`, so
+`test_home_isolation`'s "file absent" assertion is order-dependent — keep app-starting
+tests in files that sort after it. Python 3.14 `ntpath.isabs(r"\foo")` is False; Win32
+strips trailing dots/spaces per component; `os.path.realpath` resolves junctions and 8.3
+names but may return a `\\?\` prefix.
+
+**Open:** the allow-list still admits `python`/`node` (an LLM can run arbitrary code through
+them — pre-existing policy, not changed here); argv arguments are not root-contained (only
+`cwd` is); `GET /github/auth/status` has no workspace so its `gh` sync is refused by the
+laptop until the app passes one.
+
 ---
 
 ## Agent skills

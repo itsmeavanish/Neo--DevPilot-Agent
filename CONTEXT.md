@@ -40,21 +40,34 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   inside an **Approved root**.
 - **Approved root** — a directory the laptop user granted the Laptop Agent permission to
   operate within. The containment boundary for every file operation and command cwd.
+  Kept, with the **Grants**, in `~/.jarvis/approved_roots.json`; edited only with
+  `jarvis_agent.py --allow <dir>` / `--disallow <dir>` / `--list-roots`.
+- **Grant** — an action the laptop user allows the Laptop Agent to perform. Every message
+  type is granted until revoked (`--revoke file_write`); `manual_terminal`, `claude_code`
+  and `github_cli` are granted only on request (`--grant`). Refused with `grant_required`
+  and the exact command to run.
 
 ## Talking to the laptop
 
 - **Protocol** — the WebSocket message protocol between Backend and Laptop Agent, versioned
   by `protocol_version`. Both sides must negotiate a supported version at `register`.
+  Protocol 4: every command names its **origin**.
 - **Capabilities** — the message types an agent handles and the Backend may send to it.
-  Negotiated at registration; enforced on both ends.
+  Negotiated at registration; enforced on both ends. An agent declares its granted message
+  types, so a revoked one is refused by the Backend before it reaches the laptop.
 - **Typed error** — how the Backend and the Laptop Agent refuse each other: a value with
   `success: false`, a machine-readable `error_type` (`reason` on a `registration_denied`)
   and a human-readable `error`. Never a bare string, and never a timeout standing in for a
-  refusal.
+  refusal. The laptop's own refusals include `workspace_not_approved` and `grant_required`.
 - **Manual terminal** (human channel) — commands typed by the phone user in the IDE
-  terminal. Shell semantics, typo-guarded, granted separately on the laptop.
+  terminal. Shell semantics, typo-guarded, granted separately on the laptop. On the wire:
+  `command` (the user's line, as typed) + `origin: "human"`; logged on the laptop as
+  `origin: human`.
 - **Agent channel** — commands issued by an agent path rather than typed by a human.
-  Executed argv-only under the **Command policy**.
+  Executed argv-only under the **Command policy**. On the wire: `argv` + `origin: "agent"`,
+  with an absolute `cwd` inside an approved root; free text for the program (a prompt, an
+  issue body) travels in `stdin`, never in the command line. The two channels never mix: a
+  shell string on the agent channel, or argv on the manual terminal, is refused.
 - **Command policy** — the allowlist policy for agent-channel commands
   (`security/command_policy.py`), applied on the server and re-checked on the laptop.
 - **Request id** — the server-minted correlation id on every command. The laptop dedupes
