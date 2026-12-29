@@ -1804,7 +1804,7 @@ def revoke(name: str) -> "tuple[bool, str]":
     return True, f"Revoked: {name}{note}"
 
 
-def _say(text: str) -> None:
+def _print_line(text: str) -> None:
     try:
         print(text)
     except UnicodeEncodeError:
@@ -1843,14 +1843,14 @@ def manage_policy(args: list) -> int:
         outcomes.append(("--revoke", revoke(opts.revoke)))
     for flag, (done, message) in outcomes:
         ok = ok and done
-        _say(("" if done else "FAILED ") + message)
+        _print_line(("" if done else "FAILED ") + message)
     if opts.list_roots:
         roots = load_policy()["roots"]
-        _say("Approved roots on this laptop:" if roots else "No approved roots on this laptop yet.")
+        _print_line("Approved roots on this laptop:" if roots else "No approved roots on this laptop yet.")
         for root in roots:
-            _say(f"  {root}")
+            _print_line(f"  {root}")
         if not roots:
-            _say("Add one with: " + _cli_command("--allow", "C:\\path\\to\\project"))
+            _print_line("Add one with: " + _cli_command("--allow", "C:\\path\\to\\project"))
     if not outcomes and not opts.list_roots:
         parser.print_help()
         return 2
