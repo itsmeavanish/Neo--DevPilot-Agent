@@ -33,11 +33,15 @@ execution plans (steps = tool calls) that run locally or on a paired remote lapt
   classic `Program Files` paths). `Get-Command code` resolves it; raw `where code`
   can appear silent in some shells, so don't rely on empty `where` output alone.
 - Python source lives under `src/`; add to path with `sys.path.insert(0, 'src')` for
-  quick scripts (see `repro_bug.py`).
+  quick scripts. A standalone script does NOT get the test suite's HOME redirect — see
+  Session 7 before running one that imports `jarvis`.
 
 ### Useful commands
-- Run a quick repro/scratch script: `python repro_bug.py` (it adds `src/` to path).
-- Tests live as top-level `test_*.py` files and under `tests/`.
+- Run the suite: `python -m pytest tests/ -q` (see Session 7 for the current count; CI runs
+  it on Linux with Python 3.12 + 3.14 and Node 24 from the hashed lockfiles).
+- Tests live under `tests/` only (`test_*.py`). The old root sanity scripts became real
+  tests (`tests/test_planner_open_intent.py`, `tests/test_jules_dispatch.py`); the live
+  paired smoke test is `scripts/smoke_phase0.py`.
 
 ---
 
@@ -67,6 +71,8 @@ opened a new VS Code window nor opened the folder at all.
 **Files changed:**
 - `src/jarvis/agent/planner.py` — new `_parse_open_intent()` + rewritten open/code branch.
 - `repro_bug.py` — populated with case checks (kept as a regression sanity script).
+  *(Historical: converted into `tests/test_planner_open_intent.py` in Session 7; the root
+  script no longer exists. Same for `test_jules_fix.py` → `tests/test_jules_dispatch.py`.)*
 
 **Verification:** `python repro_bug.py` — all forms parse correctly:
 `Open Folder <p>`, `open folder <p>`, `Open <p>`, `code <p with spaces>`,
@@ -412,7 +418,7 @@ self_heal, workflows, Kafka), repair the 33 drifted tests, CI gate, prod verific
   rotation + react_loop's one-turn retry already cover it; a client model list would add
   latency without resilience.
 
-**Installer (`install.bat` rewritten):** dead ngrok URL → real Render URL (optional CLI arg
+**Installer (`install.bat` rewritten):** dead tunnel URL → real Render URL (optional CLI arg
 override); per-install venv (no global pip); device name defaults to %COMPUTERNAME% (no
 hardcoded personal name); run script restarts the agent if it ever exits; hidden autostart
 via Scheduled Task (logon, wscript launcher) + minimized desktop shortcut; uninstall notes.
@@ -468,6 +474,121 @@ xhr.abort()); rate limiter still per-process in-memory; Render free tier still s
 (upgrade path documented in render.yaml); FreeLLM key rotation pending (dashboard action);
 approval UI beyond Mission screen pending; long-command job model (job-id + poll) pending —
 current execute path now waits correctly but holds one HTTP request.
+
+---
+
+### Session 7 — v1 plan → tickets → sub-agent implementation (waves 1–2); deploys made manual
+
+**Mandate:** turn the v1 implementation plan into tickets with the Matt Pocock skills
+(setup → to-tickets → implement → code-review), implement each ticket as a separate sub-agent
+on its own branch → PR → review → merge. The owner skipped credential rotation (does it last).
+**The owner paused after wave 2 to review before going further.**
+
+#### Before development
+- **PR #10 — merging to `main` no longer deploys.** `deploy-render.yml` is
+  `workflow_dispatch`-only (ref + typed `confirm` + `production` environment + full gate);
+  the broken `deploy-fly.yml` is deleted. The PR also published the four Phase 0–3 commits
+  that had NEVER been pushed — `origin/main` was still `e3d54d7`, so production was running
+  pre-Phase-0 code until someone deploys deliberately:
+  `gh workflow run deploy-render.yml -f ref=main -f confirm=deploy`.
+- **Tracker:** GitHub Issues. Epic #42 indexes agent tickets #16–#41 (+ follow-ups #46, #47,
+  #57, #58) and the owner's human tickets #11–#15. `CONTEXT.md` is the glossary (Device id is
+  NOT a Pairing code; Phone session; Approved root; Run / Proposal / Approval / Repair).
+- **Gap analysis first:** the plan was written against `e3d54d7`; Phases 0–3 had already
+  closed several of its items (the 33-failure triage, the CI gate, the key out of
+  `config.py`), so tickets cover only the real gaps.
+
+#### Merged — PR → ticket
+#43 → #22 fixture · #45 → #17 cleanup · #44 → #20 store · #49 → #16 toolchain ·
+#48 → #18 lockdown · #51 → #23 router · #52 → #21 protocol · #53 → #19 redaction ·
+#54 → #47 Router admin API · #55 → #24 signing · #50 → #46 test-home hygiene.
+
+**Suite: 177 → 747 passed / 0 failed on `main`** (clean env). CI now runs it on ubuntu with
+Python 3.12 + 3.14 and Node 24 from hashed lockfiles, plus Router vitest and gitleaks; it had
+only ever run on Windows before, and the process-kill tests no longer skip on Linux.
+
+What matters when resuming, per area:
+- **Tests never touch the real `~/.jarvis`** (#50). `tests/conftest.py` redirects
+  HOME/USERPROFILE to a temp dir BEFORE any `jarvis` import (`tests/test_home_isolation.py`
+  pins it). Root cause: any test that enters the app lifespan (`with TestClient(app)`) runs
+  `set_runtime_ai_provider()` against the real home and rewrote the owner's
+  `llm_runtime.json` to a 32-byte stub. **A standalone script does NOT get this protection —
+  set HOME/USERPROFILE to a temp dir before importing `jarvis` in one.** Still open: tests
+  read the repo's `.env` (#58).
+- **Storage** (#44): `src/jarvis/storage/` — SQLite `jarvis.db` under `data_dir`, ordered
+  transactional migrations (names compared; an older build boots on a newer DB when every
+  migration it knows is present), `DeviceCredentialRepository` (INSERT-only `enroll` →
+  `DeviceAlreadyEnrolledError`), `PhoneSessionRepository` (token = `<session id>.<secret>`;
+  lookup by id + `secrets.compare_digest`; only `sha256(secret)` stored).
+  `normalize_device_id` lives in `core/identifiers.py`. First start imports the old
+  `device_credentials.json` (renamed `.imported`); a corrupt one fails the boot on purpose.
+- **Lockdown** (#48, #54): `/project/ai/keys` is admin-only and 503 when no `JARVIS_API_KEY`;
+  the Router's `/v1/device-key` is gone; the Router's whole `/api/*` admin API sits behind
+  `requireAdmin` (`FREELLM_ADMIN_KEY`, fail-closed 503, must differ from the proxy key,
+  strict `Bearer`); the app no longer fetches a key; no fallback secrets anywhere;
+  whitespace-only means "not configured" on both sides.
+- **Router** (#51): retryability by upstream STATUS (not substrings); capacity 400s rotate;
+  a mid-stream failure is one explicit `stream_error` frame with no `[DONE]`; `ask-stream`
+  emits an SSE `error` and never saves an error as the answer; verified models carry
+  `verified_at` (in-Router probe, ≤ 12 requests/day, `MODEL_VERIFY_*`); `GET /project/ai/models`
+  + IDE picker. **Deploy the Router BEFORE or with the backend.**
+- **Protocol 3** (#52): `devices/protocol.py` — the version gate runs BEFORE enrollment (a
+  refused agent is never issued a token), declared capabilities are stored and echoed, an
+  undeclared type is refused (`unsupported_capability`), `cwd` is absolute, re-register is
+  atomic per device (old waiters settled with `agent_replaced`, old socket closed after the
+  swap — awaiting it first cost 10 s on a half-dead connection), registration fields are
+  bounded, every failure carries an `error_type`.
+- **Signing** (#55): `AgentRegistry.send_frame` is the single signed, sequenced send path
+  (AST-guarded); `hmac_auth.verify_frame` returns a tagged verdict in the order unsigned →
+  signature → sequence → clock; `hmac_strict` defaults ON; the agent's `_verify_inbound`
+  mirrors it and keeps a 256-id request ledger (a repeated `execute` never runs twice);
+  `websocket_url` refuses clear-text to any non-loopback host; the Admin key travels in the
+  `X-API-Key` header. **Transitional: a signed frame without `seq` is still accepted — #57.**
+  `AGENT_VERSION` 3.1.0.
+- **Redaction** (#53): `security/redact.py` — `redact(text)` (anchored shapes + registered
+  secrets via `register_secret`), `redact_obj(value)` (walks parsed structures, masks values
+  under credential-named keys), ONE `logging.Filter`, ONE `sse_frame` builder for every
+  emitter. **Never regex serialized JSON; never mask bare hex / SHAs** — the first attempt
+  mangled commit SHAs and emitted unparseable frames the phone silently dropped; review
+  caught it. gitleaks runs in CI; `.gitleaksignore` holds exactly one fingerprint
+  (the `render.yaml` key, TODO rotate).
+- **Toolchain** (#16): `requires-python >=3.12`; `requirements.lock` + `requirements-dev.lock`
+  (uv, hashed, regenerate command in the README); Dockerfiles `python:3.12-slim`;
+  `Frontend/.nvmrc` 24. **The next deploy is a PRODUCTION upgrade** (starlette 0.x → 1.x,
+  openai 2.x → 3.x, Python 3.11 → 3.12): smoke-test LLM/SSE paths after deploying.
+
+#### Open / paused
+- **#25 on-laptop enforcement — draft PR #56, unfinished.** Seven commits pass (670/0 on
+  their base `cae4fb9`) plus one labelled WIP commit that is untested. Needs: merge `main` +
+  #55 (conflicts in the agent file, `external_agents.py`, `agent_registry.py`,
+  `protocol.py`, `test_protocol_handshake.py`), reconcile **protocol 4** (this branch) with
+  3 (#55), the full suite on the merged tree, the two-axis review.
+- Not started: #26 cancel, #27 pairing, #28 session-authz, #29 installer, #30 runs,
+  #31 worktree, #32 app-session, #33 web-session, #34 approval, #35 resume, #36 claude-path,
+  #37 repair, #38 release-ci, #39 deploy-verify, #40 release, #41 rename.
+  Owner's: #11 test environment, #12 Render auth + secrets, #13 rollout, #14 key rotation
+  (LAST — pointless before the Router stops serving the key, which #18/#47 fixed),
+  #15 demo.
+
+#### Process lessons (hard-won)
+- **Sub-agents cannot spawn sub-agents**, so the two-axis `/code-review` (Standards vs Spec in
+  separate contexts) has to be run BY THE ORCHESTRATOR for every PR. It paid for itself on
+  every single one: non-constant-time token compare, a weakened test, the re-register race and
+  10 s stall, redaction that corrupted JSON, a test that called production with the real key,
+  an environment-dependent test, docs that contradicted the glossary.
+- **Parallel worktrees** live under `.wt/` (git-excluded via `.git/info/exclude`), one branch
+  per ticket, `Frontend/node_modules` as a junction. **Never `cd` into `.wt/*` from the main
+  session** — the session's default cwd is inherited by every sub-agent's shell, and deleting
+  that folder bricks them (it happened once). Use subshells or `git -C`. Never delete a
+  worktree directory while an agent launched during its lifetime is alive.
+- Sub-agents were cut off by the model usage limit mid-wave (resets 2027-01-01): prefer
+  smaller waves, and when an agent dies commit its WIP as a labelled commit + draft PR so the
+  work survives (that is what PR #56 is).
+- A nested worktree makes tree-scanning guard tests fail in the main checkout
+  (`test_lockdown.py` sees a stale placeholder under `.wt/`) — not a `main` defect; #58.
+- CI failing while local passes (or the reverse) has twice been the same story: unpinned
+  deps (fixed by the lockfiles) or the developer's `.env` (#58). Check the environment before
+  the code.
 
 ---
 
