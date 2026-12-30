@@ -11,6 +11,7 @@ Seams (pre-agreed in the ticket):
     imported as a standalone module
 """
 
+import ast
 import asyncio
 import json
 import re
@@ -21,6 +22,7 @@ from contextlib import contextmanager
 import pytest
 
 from jarvis.security import hmac_auth
+from tests.repo_tree import REPO_ROOT, tracked_files
 from tests.test_phase1_reliability import load_agent_module
 from tests.wire import SigningPeer, next_frame, signed
 
@@ -420,12 +422,9 @@ class TestOnlyTheRegistryWritesToAnAgentSocket:
         `registration_denied` are necessarily unsigned: they are what carries
         the secret, and they are protected by the Admin key, the device token
         and TLS instead."""
-        import ast
-        from pathlib import Path
-
-        src = Path(__file__).resolve().parents[1] / "src" / "jarvis"
+        src = REPO_ROOT / "src" / "jarvis"
         writers: dict[str, int] = {}
-        for path in sorted(src.rglob("*.py")):
+        for path in tracked_files("src/jarvis", suffixes={".py"}):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             hits = [
                 node for node in ast.walk(tree)

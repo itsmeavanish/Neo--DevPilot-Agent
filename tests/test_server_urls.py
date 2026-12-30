@@ -8,16 +8,17 @@ keep those copies from drifting apart again (issue #17).
 
 import ast
 import re
-from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from tests.repo_tree import REPO_ROOT
 
 # Independent source of truth: the production Backend (issue #17).
 CANONICAL_BACKEND_URL = "https://neo-api-oths.onrender.com"
 
 
 def _source(*parts: str) -> str:
-    """Read a tracked file from the repo, whatever directory pytest was started in."""
+    """Read a tracked file from the repo, whatever directory pytest was started
+    in. Each default lives in one named file, so nothing here walks the tree:
+    a nested worktree or a `node_modules` is never descended into."""
     return REPO_ROOT.joinpath(*parts).read_text(encoding="utf-8")
 
 
