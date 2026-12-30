@@ -6,8 +6,6 @@ no fallback secret ships in the source.
 
 import asyncio
 import json
-import os
-from pathlib import Path
 
 import httpx
 import pytest
@@ -23,6 +21,7 @@ from jarvis.security.session_token import (
     mint_session_token,
     verify_session_token,
 )
+from tests.repo_tree import REPO_ROOT, tracked_files
 
 
 # `isolated_home` (a temp `~/.jarvis`, cwd and runtime LLM config path) lives
@@ -309,8 +308,6 @@ class TestSessionRoute:
 # No committed fallback secrets
 # ─────────────────────────────────────────────────────────────────────────────
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SKIPPED_DIRS = {"__pycache__", "node_modules", "dist", "data", ".git"}
 TEXT_SUFFIXES = {
     ".py", ".ts", ".tsx", ".js", ".yml", ".yaml", ".json", ".toml", ".sql", ".sh", ".bat", ".txt", ".md",
 }
@@ -324,16 +321,9 @@ SECRET_SOURCE_ROOTS = ("src", "docker", "freellmapi")
 
 
 def _source_files(*roots, suffixes=TEXT_SUFFIXES, names=frozenset({".env", ".env.example"})):
-    """Every text source file under `roots`, pruning build/dependency dirs
-    (Frontend/node_modules is a junction into the shared install — never
-    walked). These are the places a default secret could be committed."""
-    for root in roots:
-        for dirpath, dirnames, filenames in os.walk(REPO_ROOT / root):
-            dirnames[:] = [d for d in dirnames if d not in SKIPPED_DIRS and not d.startswith(".")]
-            for name in filenames:
-                path = Path(dirpath) / name
-                if path.suffix in suffixes or name in names:
-                    yield path
+    """Every tracked text source file under `roots` — the places a default
+    secret could be committed. Tracked, not walked: `tests.repo_tree`."""
+    return tracked_files(*roots, suffixes=suffixes, names=names)
 
 
 def _files_containing(literal, *roots, **kwargs):
