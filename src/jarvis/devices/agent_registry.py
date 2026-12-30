@@ -8,22 +8,49 @@ Every dispatch to an agent is gated on what it declared at `register` (its
 capabilities — see `jarvis.devices.protocol`), and every failure comes back
 as a value: `success: False`, a machine-readable `error_type` and a
 human-readable `error`.
+
+After `registered` the connection carries signed, sequenced frames only, in
+both directions (#24). `send_frame` is the one way a frame reaches an agent's
+socket — capability gate, sequence, signature, write — and `verify_inbound`
+is the one way a frame from an agent is judged; what it refuses is dropped
+and counted here, so no handler ever sees an unsigned, tampered, replayed or
+clock-skewed frame.
 """
 
 import asyncio
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Iterable, Optional, Any, Sequence
 from dataclasses import dataclass, field
 
+from jarvis.config import get_settings
 from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT, DEFAULT_STREAM_TIMEOUT
 from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
 from jarvis.devices import protocol
+from jarvis.security import hmac_auth
 from jarvis.security.command_policy import assess_agent_argv
+from jarvis.security.redact import register_secret, unregister_secret
 
 logger = get_logger("jarvis.devices.agent_registry")
+
+#: How often an agent whose clock is off is told so. The notice is only ever
+#: sent for a frame the agent genuinely signed, and no more often than this —
+#: a laptop with a wrong clock, answering every ping with skewed frames, gets
+#: one notice per interval rather than one per frame.
+CLOCK_SKEW_NOTICE_EVERY_SECONDS = 30.0
+
+
+def _forget_secrets(agent: "RegisteredAgent") -> None:
+    """An agent's session token and HMAC secret live as long as its connection.
+
+    They were registered as known values when it connected; dropping them keeps
+    the registry from growing with every reconnect.
+    """
+    for secret in (agent.session_token, agent.hmac_secret):
+        unregister_secret(secret)
 
 
 def normalize_agent_device_id(device_id: str) -> str:
@@ -89,6 +116,20 @@ class RegisteredAgent:
     protocol_version: int = protocol.PROTOCOL_VERSION
     agent_version: str = "unknown"
     capabilities: frozenset[str] = field(default_factory=frozenset)
+    # Sequence numbers for this connection, one counter per direction. Both
+    # start after `registered` — the handshake frames are necessarily
+    # unsigned — so the first frame in each direction is 1.
+    outbound_seq: int = 0
+    inbound_seq: int = 0
+    #: Frames the inbound gate refused, by reason ("drop and count").
+    rejected_frames: Dict[str, int] = field(default_factory=dict)
+    #: Frames leave in sequence order: the number is assigned and the frame
+    #: written under one lock, so two concurrent sends cannot swap.
+    _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    #: When this agent was last told about clock skew (monotonic; never yet).
+    #: The notice is small and rate-limited — one per interval, never one per
+    #: frame.
+    _last_clock_skew_notice: float = field(default=float("-inf"), repr=False)
     # Store pending command responses
     pending_responses: Dict[str, asyncio.Future] = field(default_factory=dict)
     # Store pending stream queues for execute_stream
@@ -132,6 +173,7 @@ class RegisteredAgent:
             "protocol_version": self.protocol_version,
             "agent_version": self.agent_version,
             "capabilities": sorted(self.capabilities),
+            "rejected_frames": dict(self.rejected_frames),
         }
 
 
@@ -206,11 +248,16 @@ class AgentRegistry:
             agent_version=agent_version,
             capabilities=frozenset(capabilities),
         )
+        # Known values from here on: neither may appear in a log line, an
+        # audit row or an SSE frame, whatever its shape.
+        for secret in (agent.session_token, agent.hmac_secret):
+            register_secret(secret)
 
         async with self._lock_for(did):
             old_agent = self.agents.get(did)
             if old_agent is not None:
                 logger.info(f"Agent {did} re-registered: superseding its previous connection")
+                _forget_secrets(old_agent)  # its per-connection secrets die with it
                 _settle_waiters(
                     old_agent,
                     protocol.AGENT_REPLACED,
@@ -246,6 +293,7 @@ class AgentRegistry:
                 f"Agent {did} disconnected before answering this request.",
             )
             del self.agents[did]
+            _forget_secrets(agent)
             logger.info(f"Agent unregistered: {did}")
             return True
         return False
@@ -257,6 +305,112 @@ class AgentRegistry:
             return True
         return False
 
+    async def send_frame(self, agent: RegisteredAgent, message: dict) -> Optional[dict]:
+        """The only way a frame reaches an agent's socket.
+
+        Capability gate, sequence, signature, write — in that order, under one
+        lock so that concurrent sends cannot leave out of sequence. Nothing
+        this Backend sends after `registered` is unsigned; the only frames
+        that bypass this function are the two handshake frames in
+        `api/v1/agent_ws.py`.
+
+        Returns None once the frame is on the wire, or the typed failure that
+        kept it off. No exception escapes: a dead socket is a `send_failed`
+        value. A frame whose write failed still consumes its sequence number
+        — the write may have reached the agent, and a reused number would
+        make the receiver refuse the next frame as a replay.
+        """
+        if message.get("type") != protocol.TYPED_ERROR:
+            refusal = agent.refusal_for(message.get("type"))
+            if refusal:
+                return refusal
+
+        async with agent._send_lock:
+            agent.outbound_seq += 1
+            frame = hmac_auth.sign_message(message, agent.hmac_secret, seq=agent.outbound_seq)
+            try:
+                await agent.websocket.send_text(json.dumps(frame))
+            except Exception as e:
+                logger.info("Could not send %s to agent %s: %s", message.get("type"), agent.device_id, e)
+                return protocol.failure(
+                    protocol.SEND_FAILED,
+                    f"Could not send {message.get('type')} to agent {agent.device_id}: {e}",
+                )
+        return None
+
+    async def verify_inbound(self, agent: RegisteredAgent, raw: object) -> hmac_auth.FrameVerdict:
+        """The inbound gate: one frame from `agent`, judged, counted and —
+        when refused — dropped here, so no handler ever sees it.
+
+        Returns the verdict; `FrameAccepted.message` is the frame to
+        dispatch. The frame's authenticity, sequence and timestamp are judged
+        by `hmac_auth.verify_frame`; this adds what a pure function cannot:
+        the count of what was refused, the connection's sequence counter
+        (moved only by an accepted frame), and what clock skew means for the
+        requests the skewed frame claimed to answer — see `_report_clock_skew`.
+        """
+        try:
+            frame = json.loads(raw) if isinstance(raw, str) else None
+        except ValueError:
+            frame = None
+        verdict = hmac_auth.verify_frame(
+            frame, agent.hmac_secret,
+            last_seq=agent.inbound_seq, require_signature=get_settings().hmac_strict,
+        )
+        if isinstance(verdict, hmac_auth.FrameAccepted):
+            if verdict.seq is not None:
+                agent.inbound_seq = verdict.seq
+            return verdict
+
+        reason = agent.rejected_frames.get(verdict.reason, 0) + 1
+        agent.rejected_frames[verdict.reason] = reason
+        logger.warning(
+            "Dropped %s frame from agent %s (%s): %s [%d this connection]",
+            verdict.reason, agent.device_id,
+            (verdict.message or {}).get("type"), verdict.detail, reason,
+        )
+        if verdict.reason == hmac_auth.CLOCK_SKEW:
+            await self._report_clock_skew(agent, verdict)
+        return verdict
+
+    async def _report_clock_skew(self, agent: RegisteredAgent, verdict: hmac_auth.FrameRejected) -> None:
+        """A genuine frame with a wrong clock. Every frame from this agent
+        will be refused until the clock is synced, so the request this one
+        claimed to answer can never complete: fail it now with a typed
+        `clock_skew` rather than let it time out. Then tell the agent — once
+        per interval."""
+        message = verdict.message or {}
+        offset = int(round(verdict.clock_offset or 0))
+        error = (
+            f"Agent {agent.device_id} clock is {abs(offset)} s "
+            f"{'ahead of' if offset > 0 else 'behind'} the server's; sync the laptop's clock "
+            "(Windows: w32tm /resync)."
+        )
+        request_id = message.get("request_id")
+        # Settled on this connection's own waiters, not via a registry lookup:
+        # the frame arrived here, and a superseded agent's are already settled.
+        future = agent.pending_responses.pop(request_id, None)
+        if future is not None and not future.done():
+            future.set_result(protocol.failure(protocol.CLOCK_SKEW, error, request_id=request_id))
+        queue = agent.pending_streams.get(request_id)
+        if queue is not None:
+            queue.put_nowait(protocol.stream_end(protocol.CLOCK_SKEW, error))
+
+        now = time.monotonic()
+        if now - agent._last_clock_skew_notice < CLOCK_SKEW_NOTICE_EVERY_SECONDS:
+            return
+        agent._last_clock_skew_notice = now
+        notice = {
+            "type": protocol.TYPED_ERROR,
+            "error_type": protocol.CLOCK_SKEW,
+            "error": error,
+            "server_time": int(time.time()),
+            "clock_offset_seconds": offset,
+        }
+        if request_id:
+            notice["request_id"] = request_id
+        await self.send_frame(agent, notice)
+
     async def ping_agent(self, device_id: str) -> bool:
         """Application-level liveness ping; the agent's pong refreshes the
         heartbeat. A failed socket send marks the agent offline immediately."""
@@ -267,16 +421,12 @@ class AgentRegistry:
         if refusal:
             logger.warning("%s", refusal["error"])
             return False
-        try:
-            await agent.websocket.send_text(json.dumps({
-                "type": "ping",
-                "session_token": agent.session_token,
-            }))
-            return True
-        except Exception as e:
-            logger.info("Ping to agent %s failed (%s) — marking offline", device_id, e)
+        failure = await self.send_frame(agent, {"type": "ping", "session_token": agent.session_token})
+        if failure:
+            logger.info("Ping to agent %s failed (%s) — marking offline", device_id, failure["error"])
             agent.status = "offline"
             return False
+        return True
 
     async def ping_all(self) -> int:
         """Ping every registered agent; returns how many pings went out."""
@@ -373,7 +523,10 @@ class AgentRegistry:
             agent.pending_responses[req_id] = response_future
 
             message = {**payload, "request_id": req_id, "session_token": agent.session_token}
-            await agent.websocket.send_text(json.dumps(message))
+            failure = await self.send_frame(agent, message)
+            if failure:
+                agent.pending_responses.pop(req_id, None)
+                return failure
 
             try:
                 response = await asyncio.wait_for(response_future, timeout=wait_timeout)
@@ -478,7 +631,9 @@ class AgentRegistry:
         else:
             if not isinstance(command, str) or not command.strip():
                 return None, protocol.failure(
-                    protocol.INVALID_REQUEST, "the manual terminal sends a command string",
+                    protocol.INVALID_REQUEST,
+                    "the manual terminal sends a command string (origin: human); "
+                    "an agent-channel command goes through send_argv_to_agent",
                 )
             bad_cwd = protocol.cwd_error(cwd)
             if bad_cwd:
@@ -512,12 +667,25 @@ class AgentRegistry:
         frame, refusal = self._command_frame(agent, "execute", **channel)
         if refusal:
             return _no_process_result(refusal)
-        logger.info("Command to %s [%s]: %s", device_id, frame["origin"],
-                    (frame.get("command") or " ".join(frame["argv"]))[:200])
+        self._log_command(device_id, frame)
         response = await self.send_agent_request(
             device_id, {**frame, "timeout": timeout}, wait_timeout=timeout + 10,
         )
         return self._execute_result(response)
+
+    @staticmethod
+    def _log_command(device_id: str, frame: dict) -> None:
+        """The server-side evidence that a command was sent, whole — the
+        command is the evidence, and the logging filter masks whatever
+        credential it carries (#53). The manual terminal's line is the
+        long-standing one; the agent channel names its origin."""
+        if "argv" in frame:
+            logger.info(
+                "AUDIT LOG | Target: %s | Command [%s]: %s",
+                device_id, frame["origin"], " ".join(frame["argv"]),
+            )
+        else:
+            logger.info("AUDIT LOG | Target: %s | Command: %s", device_id, frame["command"])
 
     async def send_argv_to_agent(
         self,
@@ -609,9 +777,13 @@ class AgentRegistry:
         queue: asyncio.Queue = asyncio.Queue()
         agent.pending_streams[req_id] = queue
         try:
+            # The one signed, sequenced send path (#55): never a raw write.
             message = {**frame, "timeout": timeout, "request_id": req_id,
                        "session_token": agent.session_token}
-            await agent.websocket.send_text(json.dumps(message))
+            failure = await self.send_frame(agent, message)
+            if failure:
+                yield protocol.stream_end(failure["error_type"], failure["error"])
+                return
 
             while True:
                 try:

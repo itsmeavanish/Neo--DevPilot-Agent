@@ -1,6 +1,7 @@
 """
-Phase 1 reliability tests: agent staleness sweep + pings, FreeLLM tool-message
-passthrough, durable chat DB path, and the agent's process-tree kill.
+Laptop Agent + registry reliability: staleness sweep + pings, the agent's
+execute engine and process-tree kill, credential-free agent logs, FreeLLM
+tool-message passthrough, durable chat DB path.
 """
 
 import asyncio
@@ -12,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import psutil
+import pytest
 
 from jarvis.config import get_settings
 
@@ -327,6 +329,114 @@ class TestAgentExecuteEngine:
         # Byte sequences invalid in every cascade encoding still decode with
         # replacement instead of raising.
         assert mod._decode_output(b"\xfe\xff\x81") is not None
+
+
+class TestAgentNeverLogsItsKey:
+    """The agent's Admin key travels as the `X-API-Key` header of its
+    WebSocket handshake (#24) — it used to be the `?api_key=` of its URL.
+    The laptop's console — often screenshotted or pasted into a chat — must
+    never show it, and now neither must the URL it connects with."""
+
+    KEY = "test-secret-key-123"
+    HOST_AND_PATH = "neo-api-oths.onrender.com/api/v1/ws/agents/"
+
+    def _agent(self, tmp_path, monkeypatch, exc_factory=None):
+        """A real JarvisAgent built with JARVIS_API_KEY set; the network is the
+        only thing replaced — it raises whatever `exc_factory(url)` returns."""
+        monkeypatch.setenv("JARVIS_API_KEY", self.KEY)
+        mod = load_agent_module(tmp_path, monkeypatch)
+        if exc_factory is not None:
+            async def fake_connect(url, **kwargs):
+                raise exc_factory(url)
+
+            monkeypatch.setattr(mod.websockets, "connect", fake_connect)
+        return mod, mod.JarvisAgent()
+
+    @pytest.mark.parametrize(
+        "exc_factory",
+        [
+            lambda url: OSError("connection refused"),
+            lambda url: asyncio.TimeoutError(),
+            lambda url: RuntimeError(f"handshake rejected for {url}"),  # a library may echo the URL
+        ],
+        ids=["refused", "timeout", "exception-echoes-the-url"],
+    )
+    def test_connection_log_lines_never_show_the_key(self, tmp_path, monkeypatch, capsys, exc_factory):
+        _mod, agent = self._agent(tmp_path, monkeypatch, exc_factory)
+
+        assert asyncio.run(agent.connect()) is False
+
+        out = capsys.readouterr().out
+        assert self.KEY not in out
+        assert "api_key=" not in out  # the URL never carried it, so nothing echoes it
+        # Still a useful line: it says which server and which path it tried.
+        assert self.HOST_AND_PATH in out
+
+    def test_the_url_it_connects_with_carries_no_key(self, tmp_path, monkeypatch):
+        """The header is where the key goes (test_message_signing.py proves it
+        arrives there); the URL is something proxies and access logs keep."""
+        mod, agent = self._agent(tmp_path, monkeypatch)
+
+        assert "api_key" not in agent.ws_url and self.KEY not in agent.ws_url
+        assert agent.ws_url.endswith(f"/agents/{mod.PAIRING_CODE}")
+
+    def test_without_a_key_the_url_and_log_are_untouched(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent = mod.JarvisAgent()
+
+        agent.log(f"Connecting to {agent.ws_url}")
+
+        assert agent.ws_url.endswith(f"/agents/{mod.PAIRING_CODE}")
+        assert f"Connecting to {agent.ws_url}" in capsys.readouterr().out
+
+    def test_only_credential_parameters_are_masked(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.delenv("JARVIS_API_KEY", raising=False)
+        mod = load_agent_module(tmp_path, monkeypatch)
+        agent = mod.JarvisAgent()
+
+        agent.log("GET https://api.test/v1?timeout=60&token=AbCdEf1234567890&page=2 done")
+
+        out = capsys.readouterr().out
+        assert out.strip().endswith("GET https://api.test/v1?timeout=60&token=[REDACTED]&page=2 done")
+
+
+class TestAgentUrlSanitizerParity:
+    """The Laptop Agent cannot import from src/, so it carries its own copy of
+    the server's URL rule (`jarvis.security.redact.redact_url`). The two
+    drifted once — a header name was masked on one side only — so one URL set
+    goes through both here, and the outputs must be identical."""
+
+    URLS = [
+        "wss://neo-api.example/api/v1/ws/agents/E69B43?api_key=test-secret-key-123",
+        "https://router.example/v1/models?key=freellmapi-FAKE0000&model=auto",
+        "https://alice:hunter2hunter2@host/repo.git",
+        "https://alice@host/repo.git",
+        "https://host/cb?x-sig=AbCdEf12&x-auth=AbCdEf12&phone_id=3f2b8c1e-9d4&page=2",
+        "postgres://user:hunter2hunter2@db:5432/app?sslmode=require",
+        "https://api.test/v1?timeout=60&token=AbCdEf1234567890&page=2",
+        "https://api.test/v1/model?ordering=-created_at&max_tokens=8000",
+    ]
+
+    @pytest.mark.parametrize("url", URLS)
+    def test_both_sides_agree(self, tmp_path, monkeypatch, url):
+        from jarvis.security.redact import redact_url
+
+        agent = load_agent_module(tmp_path, monkeypatch)
+
+        assert agent._redact_url(url) == redact_url(url)
+
+    def test_and_the_agreed_output_is_this(self, tmp_path, monkeypatch):
+        """Parity of two no-ops would be worthless: the rule must also mask."""
+        agent = load_agent_module(tmp_path, monkeypatch)
+        urls = self.URLS
+
+        assert agent._redact_url(urls[4]) == (
+            "https://host/cb?x-sig=[REDACTED]&x-auth=[REDACTED]&phone_id=[REDACTED]&page=2"
+        )
+        assert agent._redact_url(urls[2]) == "https://alice:[REDACTED]@host/repo.git"
+        assert agent._redact_url(urls[3]) == "https://[REDACTED]@host/repo.git"  # no password part: a bare token
+        assert agent._redact_url(urls[7]) == urls[7]  # nothing to hide
 
 
 # ─────────────────────────────────────────────────────────────────────────────

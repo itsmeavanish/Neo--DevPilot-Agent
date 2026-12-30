@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from jarvis.api.deps import get_agent_async
 from jarvis.agent import AgentLoop
+from jarvis.api.sse import sse_frame
 from jarvis.config import get_settings
 from jarvis.core.logging import get_logger
 
@@ -252,7 +253,7 @@ async def _sse_generator(request: ChatRequest) -> AsyncIterator[str]:
         add_messages(sid, client_history)
 
     # Send session_id first
-    yield f"data: {json.dumps({'type': 'session', 'session_id': sid})}\n\n"
+    yield sse_frame({"type": "session", "session_id": sid})
 
     llm = await get_streaming_llm_client(preferred_provider="auto")
     if llm is None:
@@ -260,7 +261,7 @@ async def _sse_generator(request: ChatRequest) -> AsyncIterator[str]:
             "No LLM provider available. "
             "Configure FreeLLM or Ollama in Settings."
         )
-        yield f"data: {json.dumps({'type': 'error', 'content': error_msg})}\n\n"
+        yield sse_frame({"type": "error", "content": error_msg})
         yield "data: [DONE]\n\n"
         return
 
@@ -305,21 +306,21 @@ async def _sse_generator(request: ChatRequest) -> AsyncIterator[str]:
     try:
         async for step in agent.run(request.message, history=history[-10:], context=context):
             if step.type == "thinking":
-                yield f"data: {json.dumps({'type': 'thinking', 'content': step.content})}\n\n"
+                yield sse_frame({"type": "thinking", "content": step.content})
             elif step.type == "tool_call":
-                yield f"data: {json.dumps({'type': 'tool_call', 'tool': step.tool_name, 'args': step.tool_args})}\n\n"
+                yield sse_frame({"type": "tool_call", "tool": step.tool_name, "args": step.tool_args})
             elif step.type == "tool_result":
                 result_preview = step.tool_result
                 if isinstance(result_preview, dict):
                     output = result_preview.get("output", "")
                     if isinstance(output, str) and len(output) > 2000:
                         result_preview = {**result_preview, "output": output[:2000] + "... (truncated)"}
-                yield f"data: {json.dumps({'type': 'tool_result', 'tool': step.tool_name, 'result': result_preview}, default=str)}\n\n"
+                yield sse_frame({"type": "tool_result", "tool": step.tool_name, "result": result_preview})
             elif step.type == "final_answer":
                 final_answer = step.content
-                yield f"data: {json.dumps({'type': 'chunk', 'content': step.content})}\n\n"
+                yield sse_frame({"type": "chunk", "content": step.content})
             elif step.type == "error":
-                yield f"data: {json.dumps({'type': 'error', 'content': step.content})}\n\n"
+                yield sse_frame({"type": "error", "content": step.content})
 
         if final_answer:
             add_messages(sid, [
@@ -331,7 +332,7 @@ async def _sse_generator(request: ChatRequest) -> AsyncIterator[str]:
 
     except Exception as exc:
         logger.exception("Streaming chat error")
-        yield f"data: {json.dumps({'type': 'error', 'content': 'An internal error occurred. Please try again.'})}\n\n"
+        yield sse_frame({"type": "error", "content": "An internal error occurred. Please try again."})
         yield "data: [DONE]\n\n"
     finally:
         if pairing_tokens:

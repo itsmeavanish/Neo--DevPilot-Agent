@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 # Tests must never read or write the developer's real ~/.jarvis (runtime LLM
 # overrides, GitHub token, pairing state). Every reader resolves it through
 # Path.home() — several bind the path at import time — so the home directory is
@@ -66,6 +68,17 @@ def admin_key():
 
 
 @pytest.fixture()
+def live_client(fresh_data_dir, no_admin_key):
+    """A context-managed client. Its WebSocket sessions and HTTP requests
+    share one event loop, so a phone request can travel through the
+    registry to a fake agent on an open socket and back — which the plain
+    per-request client cannot do."""
+    from jarvis.main import app
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.fixture()
 def with_admin_key(monkeypatch, fresh_data_dir):
     """Server requires the Admin key (see the `admin_key` fixture)."""
     from jarvis.config import get_settings
@@ -98,3 +111,24 @@ def untouched_rate_limit_budget():
     limiter.minute_requests.clear()
     limiter.hour_requests.clear()
     yield
+
+
+@pytest.fixture()
+def isolated_home(fresh_data_dir, monkeypatch):
+    """`~/.jarvis` and the working directory point at a temp dir, so the
+    runtime LLM config written by POST /project/ai/keys (or read at startup)
+    never touches the shared test home and nothing in a local .env can leak in.
+
+    Two homes matter: `runtime_llm` bound its path at import time, while
+    `get_settings()` resolves `Path.home()` on every call."""
+    import jarvis.runtime_llm as runtime_llm
+    from jarvis.config import get_settings
+
+    monkeypatch.setenv("USERPROFILE", str(fresh_data_dir))
+    monkeypatch.setenv("HOME", str(fresh_data_dir))
+    monkeypatch.chdir(fresh_data_dir)
+    runtime_file = fresh_data_dir / ".jarvis" / "llm_runtime.json"
+    monkeypatch.setattr(runtime_llm, "_CONFIG_PATH", runtime_file)
+    get_settings.cache_clear()
+    yield runtime_file
+    get_settings.cache_clear()

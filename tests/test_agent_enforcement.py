@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_phase1_reliability import load_agent_module
+from tests.wire import SigningPeer
 
 AGENT_FILE = Path(__file__).resolve().parents[1] / "agent-installer" / "jarvis_agent.py"
 
@@ -26,6 +27,11 @@ AGENT_FILE = Path(__file__).resolve().parents[1] / "agent-installer" / "jarvis_a
 # judges the path lexically and so passes on any host.
 WIN_ROOT = r"C:\Users\me\proj"
 WIN_UNC_ROOT = r"\\fileserver\dev\proj"
+
+# The session secret the fake Backend issues at `registered`. Every frame it
+# sends the agent afterwards is signed with it and numbered (#55, and #57 for
+# protocol 4: a frame that is not both is refused before any handler runs).
+SESSION_SECRET = "test-session-secret"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -39,6 +45,10 @@ class Laptop:
     agent: object
     tmp_path: Path
     sent: list = field(default_factory=list)
+    #: The Backend's end of the socket: signs with the session secret and
+    #: numbers its frames, as the real one does (tests/wire.py).
+    server: SigningPeer = field(default_factory=lambda: SigningPeer({"hmac_secret": SESSION_SECRET}))
+    _requests: int = 0
 
     def cli(self, *args: str) -> int:
         """Run jarvis_agent.py with these flags, as the laptop user would."""
@@ -53,10 +63,12 @@ class Laptop:
 
     async def ask_all(self, msg_type: str, **fields) -> list:
         self.sent.clear()
-        await self.agent.handle_message(json.dumps({
-            "type": msg_type, "request_id": "r1", "session_token": self.agent.session_token,
-            **fields,
-        }))
+        # One request id per request, as the server mints them: a repeated id
+        # is a duplicate the agent answers from its ledger instead of running.
+        self._requests += 1
+        await self.agent.handle_message(json.dumps(
+            self.server.frame(msg_type, request_id=f"r{self._requests}", **fields)
+        ))
         return list(self.sent)
 
     def audit(self) -> list:
@@ -69,8 +81,8 @@ def laptop(tmp_path, monkeypatch) -> Laptop:
     agent = mod.JarvisAgent.__new__(mod.JarvisAgent)
     agent.hmac_secret = None
     agent.ws = None
-    agent.session_token = "test-session"
     agent._send_lock = asyncio.Lock()
+    agent._open_session(SESSION_SECRET)  # the transport state a real connect() sets up
     sent: list = []
 
     async def capture(payload):

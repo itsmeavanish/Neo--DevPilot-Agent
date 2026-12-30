@@ -27,12 +27,15 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   issued after a successful pairing. Stored hashed on the Backend, in SecureStore on the
   phone.
 - **Admin key** — the owner's credential, and the only thing that authorizes owner-only
-  actions (changing the Backend's LLM key, reading or rotating the FreeLLM key). On the
-  Backend it is the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key`
-  header; on the Router it is the env var `FREELLM_ADMIN_KEY`, sent by its dashboard as a
-  bearer token. Surrounding whitespace is never part of it: a whitespace-only value is
-  "not configured", and owner-only routes then fail closed (503) rather than run open.
-  It is never the FreeLLM key.
+  actions (changing the Backend's LLM key; on the Router, every `/api/*` route and the whole
+  dashboard). The one public `/api` route is the `/api/ping` liveness probe. `/v1/*` is the
+  proxy surface, not the admin surface: it never takes the Admin key. On the Backend it is
+  the env var `JARVIS_API_KEY`, sent by the Phone app as the `X-API-Key` header and by the
+  Laptop Agent as the same header on its WebSocket (never in the URL); on the Router it is
+  the env var `FREELLM_ADMIN_KEY`, sent as a bearer token. Surrounding whitespace
+  is never part of it: a whitespace-only value is "not configured", and owner-only routes then
+  fail closed (503) rather than run open. It is never the FreeLLM key — a Router whose two
+  values are equal refuses its Admin key the same way — and it is not a proxy credential.
 - **FreeLLM key** — the Router's own `freellmapi-…` bearer key, which the Backend presents
   to the Router (`JARVIS_FREELLM_API_KEY`). A secret the owner protects, not a credential
   for owner-only routes: it unlocks nothing by itself.
@@ -51,7 +54,14 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 
 - **Protocol** — the WebSocket message protocol between Backend and Laptop Agent, versioned
   by `protocol_version`. Both sides must negotiate a supported version at `register`.
-  Protocol 4: every command names its **origin**.
+  Protocol 4: every command names its **origin**, and every frame is signed **and**
+  sequenced — a signed frame without a `seq` is refused.
+- **Session secret** — the per-registration HMAC key the Backend issues in `registered`.
+  After that every **frame**, in both directions, is **signed** with it and carries `seq`,
+  a per-direction **sequence number**. A frame that is unsigned, tampered, replayed (its
+  `seq` does not advance), carries no `seq` at all, or is outside the timestamp window is
+  refused on both sides; the last is the typed error `clock_skew`. The handshake frames —
+  `register`, `registered`, `registration_denied` — are the only unsigned ones.
 - **Capabilities** — the message types an agent handles and the Backend may send to it.
   Negotiated at registration; enforced on both ends. An agent declares its granted message
   types, so a revoked one is refused by the Backend before it reaches the laptop.
@@ -71,7 +81,8 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 - **Command policy** — the allowlist policy for agent-channel commands
   (`security/command_policy.py`), applied on the server and re-checked on the laptop.
 - **Request id** — the server-minted correlation id on every command. The laptop dedupes
-  on it: a repeated id never runs twice.
+  on it: a repeated id never runs twice; it is answered with the first outcome (or the
+  typed error `duplicate` when that outcome was not kept).
 - **ToolInvoker** — the single gate every tool call passes through (schema →
   authorization → risk → timeout → audit).
 

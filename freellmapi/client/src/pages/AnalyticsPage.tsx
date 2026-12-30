@@ -5,9 +5,10 @@ import {
   LineChart, Line, Legend,
 } from 'recharts'
 import { apiFetch } from '@/lib/api'
+import { findLock } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { PageHeader } from '@/components/page-header'
+import { AdminPage } from '@/components/admin-page'
 
 type TimeRange = '24h' | '7d' | '30d'
 
@@ -45,57 +46,66 @@ const primaryFill = 'var(--foreground)'
 export default function AnalyticsPage() {
   const [range, setRange] = useState<TimeRange>('7d')
 
-  const { data: summary } = useQuery({
+  const summaryQuery = useQuery({
     queryKey: ['analytics', 'summary', range],
     queryFn: () => apiFetch<any>(`/api/analytics/summary?range=${range}`),
   })
+  const summary = summaryQuery.data
 
-  const { data: byPlatform = [] } = useQuery({
+  const byPlatformQuery = useQuery({
     queryKey: ['analytics', 'by-platform', range],
     queryFn: () => apiFetch<any[]>(`/api/analytics/by-platform?range=${range}`),
   })
+  const byPlatform = byPlatformQuery.data ?? []
 
-  const { data: timeline = [] } = useQuery({
+  const timelineQuery = useQuery({
     queryKey: ['analytics', 'timeline', range],
     queryFn: () => apiFetch<any[]>(`/api/analytics/timeline?range=${range}`),
   })
+  const timeline = timelineQuery.data ?? []
 
-  const { data: byModel = [] } = useQuery({
+  const byModelQuery = useQuery({
     queryKey: ['analytics', 'by-model', range],
     queryFn: () => apiFetch<any[]>(`/api/analytics/by-model?range=${range}`),
   })
+  const byModel = byModelQuery.data ?? []
 
-  const { data: errors = [] } = useQuery({
+  const errorsQuery = useQuery({
     queryKey: ['analytics', 'errors', range],
     queryFn: () => apiFetch<any[]>(`/api/analytics/errors?range=${range}`),
   })
+  const errors = errorsQuery.data ?? []
 
-  const { data: errorDist } = useQuery({
+  const errorDistQuery = useQuery({
     queryKey: ['analytics', 'error-distribution', range],
     queryFn: () => apiFetch<{ byCategory: any[]; byPlatform: any[]; detailed: any[] }>(`/api/analytics/error-distribution?range=${range}`),
   })
+  const errorDist = errorDistQuery.data
+
+  // Six requests per range; if the Router refuses the Admin key, each of them
+  // says so — and one lock notice replaces the whole dashboard of zeros.
+  const lock = findLock(summaryQuery, byPlatformQuery, timelineQuery, byModelQuery, errorsQuery, errorDistQuery)
 
   return (
-    <div>
-      <PageHeader
-        title="Analytics"
-        description="Request volume, latency, token usage, and failures."
-        actions={
-          <div className="flex gap-1 rounded-md border p-0.5">
-            {(['24h', '7d', '30d'] as TimeRange[]).map(r => (
-              <Button
-                key={r}
-                variant={range === r ? 'secondary' : 'ghost'}
-                size="xs"
-                onClick={() => setRange(r)}
-              >
-                {r}
-              </Button>
-            ))}
-          </div>
-        }
-      />
-
+    <AdminPage
+      title="Analytics"
+      description="Request volume, latency, token usage, and failures."
+      lock={lock}
+      actions={
+        <div className="flex gap-1 rounded-md border p-0.5">
+          {(['24h', '7d', '30d'] as TimeRange[]).map(r => (
+            <Button
+              key={r}
+              variant={range === r ? 'secondary' : 'ghost'}
+              size="xs"
+              onClick={() => setRange(r)}
+            >
+              {r}
+            </Button>
+          ))}
+        </div>
+      }
+    >
       <div className="space-y-6">
         {/* Summary stats */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -243,6 +253,6 @@ export default function AnalyticsPage() {
           </Panel>
         </div>
       </div>
-    </div>
+    </AdminPage>
   )
 }

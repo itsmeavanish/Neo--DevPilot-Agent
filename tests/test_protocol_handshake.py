@@ -23,9 +23,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from jarvis.config import get_settings
 
-# `fresh_data_dir` and `no_admin_key` come from conftest.py. The loader for the
-# Laptop Agent script is shared with the execute-engine suite.
+# `fresh_data_dir`, `no_admin_key` and `live_client` come from conftest.py. The
+# loader for the Laptop Agent script is shared with the execute-engine suite;
+# the signing helpers with the signed-frames suite.
 from tests.test_phase1_reliability import load_agent_module  # noqa: F401
+from tests.wire import SigningPeer, next_frame as _next_frame  # noqa: F401
 
 AGENT_FILE = Path(__file__).resolve().parents[1] / "agent-installer" / "jarvis_agent.py"
 
@@ -37,22 +39,6 @@ def client():
     """A plain per-request client — enough for the handshake itself."""
     from jarvis.main import app
     return TestClient(app)
-
-
-@pytest.fixture()
-def live_client(fresh_data_dir, no_admin_key):
-    """A context-managed client. Its WebSocket sessions and HTTP requests
-    share one event loop, so a phone request can travel through the
-    registry to a fake agent on an open socket and back — which the plain
-    per-request client cannot do."""
-    from jarvis.main import app
-    with TestClient(app) as client:
-        yield client
-
-
-def _next_frame(pool: ThreadPoolExecutor, ws, timeout: float = 15) -> str:
-    """One frame from the server, or a failure instead of a hang."""
-    return pool.submit(ws.receive_text).result(timeout=timeout)
 
 
 def _register(**overrides) -> dict:
@@ -512,7 +498,7 @@ class TestCwdOnTheWire:
         client = live_client
         with client.websocket_connect("/api/v1/ws/agents/CC33EF") as ws:
             ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
-            assert json.loads(ws.receive_text())["type"] == "registered"
+            peer = SigningPeer(json.loads(ws.receive_text()))  # answers must be signed (#24)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(
@@ -521,10 +507,8 @@ class TestCwdOnTheWire:
                     json={"command": "cd app && npm run dev", "timeout": 10 ** 12},
                 )
                 frame = json.loads(_next_frame(pool, ws))
-                ws.send_text(json.dumps({
-                    "type": "result", "request_id": frame["request_id"],
-                    "success": True, "stdout": "dev server up\n", "stderr": "", "exit_code": 0,
-                }))
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="dev server up\n", stderr="", exit_code=0)
                 resp = pending.result(timeout=15)
 
         assert frame["type"] == "execute"
@@ -540,7 +524,7 @@ class TestCwdOnTheWire:
         client = live_client
         with client.websocket_connect("/api/v1/ws/agents/CC33EE") as ws:
             ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
-            assert json.loads(ws.receive_text())["type"] == "registered"
+            peer = SigningPeer(json.loads(ws.receive_text()))  # answers must be signed (#24)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(
@@ -551,10 +535,8 @@ class TestCwdOnTheWire:
                 frame = json.loads(_next_frame(pool, ws))
                 assert frame["type"] == "execute"
                 assert frame["cwd"] == "C:/work"
-                ws.send_text(json.dumps({
-                    "type": "result", "request_id": frame["request_id"],
-                    "success": True, "stdout": "hi\n", "stderr": "", "exit_code": 0,
-                }))
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="hi\n", stderr="", exit_code=0)
                 resp = pending.result(timeout=15)
 
         assert resp.json()["stdout"] == "hi\n"
@@ -843,14 +825,19 @@ ALL_CAPABILITIES = sorted([
     "file_read", "file_write", "file_search", "telemetry_request",
 ])
 
+# The session secret the fake server issues at `registered`. Every frame it
+# sends the agent afterwards is signed with it (#24) — `agent.server` signs.
+SESSION_SECRET = "test-session-secret"
+
 
 def _bare_agent(mod):
     """An agent with no socket: `_send` is captured instead of written."""
     agent = mod.JarvisAgent.__new__(mod.JarvisAgent)
     agent.hmac_secret = None
     agent.ws = None
-    agent.session_token = "test-session"
     agent._send_lock = asyncio.Lock()
+    agent._open_session(SESSION_SECRET)  # the transport state a real connect() sets up
+    agent.server = SigningPeer({"hmac_secret": SESSION_SECRET})
     sent: list[dict] = []
 
     async def capture(payload):
@@ -958,11 +945,13 @@ class TestAgentHonoursCwd:
         assert mod.main(["--allow", str(tmp_path)]) == 0
         bad_cwd = str(tmp_path / "no-such-dir")
 
-        for msg_type in ("execute", "execute_stream"):
-            await agent.handle_message(json.dumps({
-                "type": msg_type, **_human("echo hi", cwd=bad_cwd),
-                "request_id": "r11", "session_token": "test-session",
-            }))
+        # Signed, as the server sends it; one request id each, as the server
+        # mints them — a repeated id is a duplicate the agent answers from its
+        # ledger instead of running.
+        for n, msg_type in enumerate(("execute", "execute_stream")):
+            await agent.handle_message(json.dumps(agent.server.frame(
+                msg_type, **_human("echo hi", cwd=bad_cwd), request_id=f"r11-{n}",
+            )))
 
         assert [(m["type"], m.get("error_type")) for m in sent] == [
             ("result", "invalid_cwd"),
@@ -1005,14 +994,22 @@ class FakeSocket:
 
 def _agent_with_replies(mod, monkeypatch, replies, connect_log=None):
     """A real agent whose server is a FakeSocket answering `replies` (one
-    JSON frame per connect)."""
+    JSON frame per connect). A `registered` reply carries `SESSION_SECRET`,
+    as the real server's does; `agent.server` signs frames with it."""
+    batches = [
+        [{**r, "hmac_secret": SESSION_SECRET} if r.get("type") == "registered" else r for r in batch]
+        for batch in replies
+    ]
+
     async def fake_connect(url, **kwargs):
         if connect_log is not None:
             connect_log.append(url)
-        return FakeSocket([json.dumps(r) for r in replies.pop(0)])
+        return FakeSocket([json.dumps(r) for r in batches.pop(0)])
 
     monkeypatch.setattr(mod.websockets, "connect", fake_connect)
-    return mod.JarvisAgent()
+    agent = mod.JarvisAgent()
+    agent.server = SigningPeer({"hmac_secret": SESSION_SECRET})
+    return agent
 
 
 class TestAgentSpeaksProtocol4:
@@ -1048,9 +1045,9 @@ class TestAgentSpeaksProtocol4:
 
         async def ask(msg_type):
             agent.ws.sent.clear()
-            await agent.handle_message(json.dumps({
-                "type": msg_type, "request_id": "r", "session_token": agent.session_token,
-            }))
+            await agent.handle_message(json.dumps(
+                agent.server.frame(msg_type, request_id=f"r-{msg_type}")
+            ))
             return agent.ws.sent
 
         for declared in ALL_CAPABILITIES:
@@ -1136,8 +1133,8 @@ class TestAgentSpeaksProtocol4:
                 await run
 
         assert delays[0] == 300.0
-        # The retry went through.
-        assert agent.session_token == "sess"
+        # The retry went through: a session was opened.
+        assert agent.hmac_secret == SESSION_SECRET
 
 
 # Every `error_type` the Laptop Agent may put on a failure frame. Pinned here
@@ -1147,7 +1144,8 @@ AGENT_ERROR_TYPES = {
     "invalid_request", "not_found", "not_a_directory", "permission_denied",
     "too_large", "io_error", "failed", "invalid_cwd", "rejected_command",
     "timeout", "spawn_failed", "unauthorized", "unsupported_capability",
-    "workspace_not_approved", "grant_required",
+    "workspace_not_approved", "grant_required",  # the laptop's own refusals (#25)
+    "clock_skew", "duplicate",  # with signed, sequenced frames (#24)
 }
 
 
@@ -1231,11 +1229,13 @@ class TestAgentFailuresAreTyped:
             ({"type": "file_search", "query": "x", "path": str(tmp_path / "missing")}, "search_result", "not_found"),
         ]
 
-        for message, reply_type, error_type in cases:
+        for n, (message, reply_type, error_type) in enumerate(cases):
             sent.clear()
-            await agent.handle_message(json.dumps({
-                "request_id": "r", "session_token": agent.session_token, **message,
-            }))
+            # Signed, as the server sends it; one request id each — a
+            # repeated id is a duplicate, answered from the ledger.
+            await agent.handle_message(json.dumps(
+                agent.server.frame(request_id=f"r{n}", **message)
+            ))
             assert len(sent) == 1, message
             assert (sent[0]["type"], sent[0]["success"]) == (reply_type, False), message
             assert sent[0]["error_type"] == error_type, message
@@ -1271,12 +1271,12 @@ class TestAgentFailuresAreTyped:
 
 
 def _ask(agent, msg_type: str, **fields) -> list:
-    """Send one message to a connected agent as the server would and return
-    everything it sent back."""
+    """Send one message to a connected agent as the server would — signed,
+    with the next sequence number — and return everything it sent back."""
     agent.ws.sent.clear()
-    asyncio.run(agent.handle_message(json.dumps({
-        "type": msg_type, "request_id": "r", "session_token": agent.session_token, **fields,
-    })))
+    asyncio.run(agent.handle_message(json.dumps(
+        agent.server.frame(msg_type, request_id=f"r-{msg_type}", **fields)
+    )))
     return agent.ws.sent
 
 
@@ -1303,7 +1303,7 @@ class TestDeadMessageTypesAreGone:
         client = live_client
         with client.websocket_connect("/api/v1/ws/agents/EE55HH") as ws:
             ws.send_text(json.dumps(_register(capabilities=["ping", "execute"])))
-            assert json.loads(ws.receive_text())["type"] == "registered"
+            peer = SigningPeer(json.loads(ws.receive_text()))  # answers must be signed (#24)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(
@@ -1314,14 +1314,11 @@ class TestDeadMessageTypesAreGone:
                 frame = json.loads(_next_frame(pool, ws))
                 assert frame["type"] == "execute"
                 # First the removed type posing as the answer, then the real one.
-                ws.send_text(json.dumps({
-                    "type": dead_type, "request_id": frame["request_id"],
-                    "success": True, "stdout": "spoofed", "stderr": "", "exit_code": 0,
-                }))
-                ws.send_text(json.dumps({
-                    "type": "result", "request_id": frame["request_id"],
-                    "success": True, "stdout": "real", "stderr": "", "exit_code": 0,
-                }))
+                # Both genuine: the type is what keeps the first from answering.
+                peer.send(ws, dead_type, request_id=frame["request_id"],
+                          success=True, stdout="spoofed", stderr="", exit_code=0)
+                peer.send(ws, "result", request_id=frame["request_id"],
+                          success=True, stdout="real", stderr="", exit_code=0)
                 resp = pending.result(timeout=15)
 
         assert resp.json()["stdout"] == "real"

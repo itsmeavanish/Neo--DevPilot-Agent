@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from jarvis.config import get_settings
+from jarvis.security.redact import register_secret
 
 
 class SigningSecretNotConfigured(RuntimeError):
@@ -46,7 +47,9 @@ def mint_session_token(pairing_code: str, ttl_seconds: int = 3600) -> str:
     payload = json.dumps({"p": code, "exp": exp}, separators=(",", ":")).encode()
     body = base64.urlsafe_b64encode(payload).decode().rstrip("=")
     sig = hmac.new(signing_key, body.encode(), hashlib.sha256).hexdigest()[:32]
-    return f"{body}.{sig}"
+    token = f"{body}.{sig}"
+    register_secret(token)  # never shown in a log line, audit row or SSE frame
+    return token
 
 
 def verify_session_token(token: str) -> dict[str, Any] | None:

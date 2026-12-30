@@ -26,11 +26,14 @@ from jarvis.core.constants import MAX_COMMAND_TIMEOUT, MIN_COMMAND_TIMEOUT
 #: sent before any side effect (enrollment, socket registration) so an old
 #: agent is never locked out by a handshake that failed.
 #:
-#: 4 — every command names its origin (#25): the agent channel carries an
+#: 4 — every command names its origin (#25) and every frame is signed AND
+#:     sequenced, with no exception (#57): the agent channel carries an
 #:     allow-listed `argv` (plus optional `cwd` / `stdin`), the manual
-#:     terminal carries the user's `command` string. A protocol-3 agent would
-#:     run an argv frame as an empty shell line and report success, so it is
-#:     refused at register and told to update.
+#:     terminal carries the user's `command` string, and a signed frame
+#:     without a `seq` is refused on both sides (`bad_sequence`). A protocol-3
+#:     agent would run an argv frame as an empty shell line and report
+#:     success, and it may send frames with no sequence, so it is refused at
+#:     register and told to update.
 PROTOCOL_VERSION = 4
 SUPPORTED_PROTOCOL_VERSIONS: tuple[int, ...] = (4,)
 
@@ -105,6 +108,12 @@ RESPONSE_TYPES: frozenset[str] = frozenset({
 #: Message types an agent sends while one `execute_stream` is running.
 STREAM_TYPES: frozenset[str] = frozenset({"stream_chunk", "stream_end"})
 
+#: The message type of a **typed error** frame, in either direction. An agent
+#: sends it to refuse a request; the Backend sends it for the one refusal that
+#: is not about a request — see `CLOCK_SKEW`. It asks the receiver for nothing,
+#: so it is not a capability: every agent is sent it.
+TYPED_ERROR = "error"
+
 #: `error_type` values — the machine-readable kind on a typed error. Every
 #: failure the registry returns is a value with `success: False`, an
 #: `error_type` and a human-readable `error`. (The Laptop Agent uses the same
@@ -127,6 +136,12 @@ GRANT_REQUIRED = "grant_required"
 #: registration of the same device, or disconnected.
 AGENT_REPLACED = "agent_replaced"
 AGENT_DISCONNECTED = "agent_disconnected"
+#: A frame from the laptop was genuine but its timestamp is outside the
+#: window: the laptop's clock and this server's disagree by more than the
+#: tolerance. Every frame from it is refused until the clock is synced, so a
+#: request answered with this is a request that could never have completed —
+#: it must not be left to time out.
+CLOCK_SKEW = "clock_skew"
 
 
 def failure(error_type: str, error: str, **extra: Any) -> dict:
@@ -409,6 +424,8 @@ __all__ = [
     "ORIGIN_AGENT",
     "ORIGIN_HUMAN",
     "ORIGINS",
+    "CLOCK_SKEW",
+    "TYPED_ERROR",
     "failure",
     "stream_end",
     "cwd_error",

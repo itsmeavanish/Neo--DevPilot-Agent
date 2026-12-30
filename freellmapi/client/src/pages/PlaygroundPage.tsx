@@ -1,10 +1,11 @@
 import { useState, useRef, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { apiFetch, isLockedError } from '@/lib/api'
+import { apiFetch } from '@/lib/api'
+import { findLock, useAdminAccess } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { PageHeader } from '@/components/page-header'
+import { LockedNotice } from '@/components/locked-notice'
 
 interface FallbackEntry {
   modelDbId: number
@@ -29,7 +30,7 @@ interface ChatMessage {
 }
 
 export default function PlaygroundPage() {
-  const navigate = useNavigate()
+  const admin = useAdminAccess()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -37,22 +38,24 @@ export default function PlaygroundPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
-  // Requests are signed with the unified API key, which only the Admin key can
-  // reveal. Until this browser is unlocked (Keys page) the server answers
-  // 401/503 — retrying cannot fix that, so don't; point at Unlock instead.
-  const { data: keyData, error: keyError, refetch: refetchKey } = useQuery<{ apiKey: string }>({
+  // Both the unified API key (which signs the requests) and the model list
+  // are behind the Admin key. If the Router refuses it, the page is locked —
+  // there is nothing here to send with.
+  const keyQuery = useQuery<{ apiKey: string }>({
     queryKey: ['unified-key'],
     queryFn: () => apiFetch('/api/settings/api-key'),
-    retry: false,
   })
-  const locked = isLockedError(keyError)
+  const { data: keyData, error: keyError, refetch: refetchKey } = keyQuery
   // Without the key the proxy would answer "Invalid API key" — never send then.
   const canSend = !!keyData?.apiKey && !keyError
 
-  const { data: fallbackEntries = [] } = useQuery<FallbackEntry[]>({
+  const fallbackQuery = useQuery<FallbackEntry[]>({
     queryKey: ['fallback'],
     queryFn: () => apiFetch('/api/fallback'),
   })
+  const fallbackEntries = fallbackQuery.data ?? []
+
+  const lock = findLock(keyQuery, fallbackQuery)
 
   const availableModels = fallbackEntries.filter(e => e.keyCount > 0 && e.enabled)
 
@@ -145,22 +148,28 @@ export default function PlaygroundPage() {
     ? 'Auto (fallback chain)'
     : availableModels.find(m => m.modelId === selectedModel)?.displayName ?? selectedModel
 
+  // While locked there is nothing here to send with: the lock notice is the page.
+  if (lock) {
+    return (
+      <div className="flex flex-col h-[calc(100vh-8rem)]">
+        <PageHeader
+          title="Playground"
+          description="Send a chat completion through the router and see which provider serves it."
+        />
+        <LockedNotice lock={lock} onUnlock={admin.unlock} onRetry={admin.retry} />
+      </div>
+    )
+  }
+
+  // An ordinary failure to load the key (a locked Router never gets this far).
   const keyNotice = keyError && (
     <div className="flex flex-wrap items-center gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
       <span className="text-muted-foreground">
-        {locked
-          ? 'Locked — the Playground signs requests with the unified API key, which only the Admin key can reveal.'
-          : `Couldn't load the unified API key: ${keyError.message}`}
+        {`Couldn't load the unified API key: ${keyError.message}`}
       </span>
-      {locked ? (
-        <Button variant="outline" size="sm" onClick={() => navigate('/keys')}>
-          Unlock on the Keys page
-        </Button>
-      ) : (
-        <Button variant="outline" size="sm" onClick={() => refetchKey()}>
-          Retry
-        </Button>
-      )}
+      <Button variant="outline" size="sm" onClick={() => refetchKey()}>
+        Retry
+      </Button>
     </div>
   )
 
@@ -256,7 +265,7 @@ export default function PlaygroundPage() {
               value={input}
               onChange={e => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={canSend ? 'Type a message… (⏎ to send, ⇧⏎ for newline)' : 'Unlock on the Keys page to send messages'}
+              placeholder={canSend ? 'Type a message… (⏎ to send, ⇧⏎ for newline)' : 'Unavailable until the unified API key loads'}
               rows={1}
               className="flex-1 resize-none rounded-md border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring/50 min-h-[40px] max-h-[160px]"
               style={{ height: 'auto', overflow: 'hidden' }}

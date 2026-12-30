@@ -12,8 +12,10 @@ services:
       # from the shell or the .env file next to this compose file. Generate one:
       #   node -e "console.log('freellmapi-' + require('crypto').randomBytes(24).toString('hex'))"
       FREELLM_STATIC_API_KEY: ${FREELLM_STATIC_API_KEY:?FREELLM_STATIC_API_KEY must be set (no committed default)}
-      # Optional: the Admin key for the dashboard's owner-only routes. Unset or
-      # empty = locked (those routes answer 503). See .env.example.
+      # The Admin key for the admin API and the dashboard (every /api route
+      # except /api/ping). Only optional for a headless Router (SEED_API_KEYS +
+      # a static key): unset or empty = locked — those routes answer 503 and
+      # the dashboard cannot be used. See .env.example.
       FREELLM_ADMIN_KEY: ${FREELLM_ADMIN_KEY:-}
     # Bound to localhost by default — FreeLLMAPI is single-user and must not be
     # exposed to the internet. Set HOST_BIND=0.0.0.0 to reach it from your LAN.

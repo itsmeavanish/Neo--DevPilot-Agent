@@ -1,0 +1,27 @@
+# Gitleaks rules for this repository — used by the "secret-scan" job in
+# .github/workflows/ci.yml and runnable locally with:
+#
+#   gitleaks dir . --config .gitleaks.toml --redact
+#
+# The default ruleset is extended with the one key format this project mints
+# itself. The default rules cannot see that key where it lives: in render.yaml
+# it sits on a `value:` line, away from the `…API_KEY` name that generic-api-key
+# keys off.
+#
+# Findings this scan accepts live in .gitleaksignore — exactly one, the Router
+# key in render.yaml, pending rotation. Do not widen that file.
+
+title = "Neo DevPilot"
+
+[extend]
+useDefault = true
+
+# FreeLLM Router API key: `freellmapi-` + crypto.randomBytes(24).toString('hex')
+[[rules]]
+id = "freellmapi-key"
+description = "FreeLLM Router API key"
+regex = '''(?i)freellmapi-[0-9a-f]{48}'''
+keywords = ["freellmapi-"]
+# Random hex sits near 4 bits/char. The threshold keeps real keys in and lets
+# obvious placeholders (all zeros, repeated blocks) through.
+entropy = 3.0

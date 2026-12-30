@@ -12,6 +12,13 @@ Connection gates (in order):
   3. Device token on registration — a device that has enrolled before must
      present the token it was issued; a bare pairing code can no longer
      steal an established laptop's session.
+  4. Every frame after `registered` is signed with the per-session secret
+     and sequenced — judged by `AgentRegistry.verify_inbound`, which drops
+     and counts what is not genuine.
+
+The `register` frame and the `registered` / `registration_denied` replies are
+the only unsigned frames: they are what carries the secret, and they are
+protected by gates 1–3 and by TLS instead.
 
 After registration the Backend only sends an agent the message types it
 declared (its capabilities) — see `AgentRegistry`.
@@ -27,6 +34,7 @@ from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reaso
 from jarvis.devices import device_credentials, protocol
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
+from jarvis.security import hmac_auth
 
 logger = get_logger("jarvis.api.agent_ws")
 
@@ -183,22 +191,15 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
 
         logger.info(f"Agent {hostname} registered successfully (HMAC enabled)")
 
-        # Main message loop
+        # Main message loop. Every frame passes the registry's inbound gate
+        # first: unsigned, tampered, replayed or clock-skewed frames are
+        # dropped and counted there, and never reach the dispatch below.
         while True:
             data = await websocket.receive_text()
-            message = json.loads(data)
-
-            # HMAC verification for signed messages
-            if agent.hmac_secret and message.get("_hmac_signature"):
-                from jarvis.security.hmac_auth import verify_message
-                valid, reason = verify_message(message, agent.hmac_secret)
-                if not valid:
-                    logger.warning(f"HMAC verification failed for {hostname}: {reason}")
-                    if reason != "missing_hmac_fields":
-                        continue  # drop messages with bad signatures
-            elif agent.hmac_secret and not message.get("_hmac_signature"):
-                # Backward-compatible: warn but accept unsigned messages during transition
-                logger.debug(f"Unsigned message from {hostname} (HMAC not enforced yet)")
+            verdict = await registry.verify_inbound(agent, data)
+            if isinstance(verdict, hmac_auth.FrameRejected):
+                continue
+            message = verdict.message
 
             msg_type = message.get("type")
 

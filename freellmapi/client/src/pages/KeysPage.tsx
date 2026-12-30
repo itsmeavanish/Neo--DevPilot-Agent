@@ -1,12 +1,13 @@
 import { useState } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiFetch, isLockedError, setAdminKey } from '@/lib/api'
+import { useQuery, useMutation, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
+import { apiFetch, isLockedError } from '@/lib/api'
+import { findLock, useAdminAccess } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import { PageHeader } from '@/components/page-header'
+import { AdminPage } from '@/components/admin-page'
 import type { ApiKey, Platform } from '../../../shared/types'
 
 const PLATFORMS: { value: Platform; label: string }[] = [
@@ -59,21 +60,21 @@ interface HealthData {
   keys: { id: number; platform: string; status: string; lastCheckedAt: string | null }[]
 }
 
-function UnifiedKeySection() {
+function UnifiedKeySection({
+  unifiedKey,
+  onLock,
+}: {
+  unifiedKey: UseQueryResult<{ apiKey: string }>
+  /** Forget the Admin key in this browser; every page then locks. */
+  onLock: () => void
+}) {
   const queryClient = useQueryClient()
   const [showKey, setShowKey] = useState(false)
   const [copied, setCopied] = useState(false)
-  const [adminKeyInput, setAdminKeyInput] = useState('')
 
-  // Behind the Admin key on the server: without a valid one it answers
-  // 401/503, which retrying cannot fix — so don't.
-  const { data, error, refetch } = useQuery<{ apiKey: string }>({
-    queryKey: ['unified-key'],
-    queryFn: () => apiFetch('/api/settings/api-key'),
-    retry: false,
-  })
-  const locked = isLockedError(error)
-
+  // A locked Router never reaches this section (the page shows LockedNotice
+  // instead), so an error here is an ordinary one — say so, and offer a retry.
+  const { data, error, refetch } = unifiedKey
   const regenerate = useMutation({
     mutationFn: () => apiFetch('/api/settings/api-key/regenerate', { method: 'POST' }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['unified-key'] }),
@@ -91,21 +92,6 @@ function UnifiedKeySection() {
     setTimeout(() => setCopied(false), 1500)
   }
 
-  function unlock(event: React.FormEvent) {
-    event.preventDefault()
-    setAdminKey(adminKeyInput)
-    setAdminKeyInput('')
-    refetch()
-  }
-
-  function lock() {
-    // Forget the Admin key in this browser and let every page that cached
-    // the key (the Playground too) see the locked state again.
-    setAdminKey('')
-    setShowKey(false)
-    queryClient.invalidateQueries({ queryKey: ['unified-key'] })
-  }
-
   return (
     <section className="rounded-lg border bg-card p-5">
       <div className="flex items-start justify-between gap-4 mb-3">
@@ -120,11 +106,11 @@ function UnifiedKeySection() {
             variant="ghost"
             size="sm"
             onClick={() => regenerate.mutate()}
-            disabled={regenerate.isPending || locked}
+            disabled={regenerate.isPending}
           >
             Regenerate
           </Button>
-          <Button variant="outline" size="sm" onClick={lock} disabled={locked}>
+          <Button variant="outline" size="sm" onClick={onLock}>
             Lock
           </Button>
         </div>
@@ -133,20 +119,9 @@ function UnifiedKeySection() {
       {error && (
         <div className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
           <p className="text-muted-foreground">{error.message}</p>
-          {locked && (
-            <form onSubmit={unlock} className="mt-2 flex gap-2">
-              <Input
-                type="password"
-                placeholder="Admin key (FREELLM_ADMIN_KEY)"
-                value={adminKeyInput}
-                onChange={(e) => setAdminKeyInput(e.target.value)}
-                autoComplete="off"
-              />
-              <Button type="submit" variant="outline" size="sm" disabled={!adminKeyInput.trim()}>
-                Unlock
-              </Button>
-            </form>
-          )}
+          <Button variant="outline" size="sm" className="mt-2" onClick={() => refetch()}>
+            Retry
+          </Button>
         </div>
       )}
 
@@ -154,10 +129,10 @@ function UnifiedKeySection() {
         <code className="flex-1 font-mono text-xs bg-muted px-3 py-2 rounded-md select-all truncate tabular-nums">
           {showKey ? apiKey : masked}
         </code>
-        <Button variant="outline" size="sm" onClick={() => setShowKey(!showKey)} disabled={locked}>
+        <Button variant="outline" size="sm" onClick={() => setShowKey(!showKey)}>
           {showKey ? 'Hide' : 'Show'}
         </Button>
-        <Button variant="outline" size="sm" onClick={copy} disabled={locked}>
+        <Button variant="outline" size="sm" onClick={copy}>
           {copied ? 'Copied' : 'Copy'}
         </Button>
       </div>
@@ -174,21 +149,32 @@ function UnifiedKeySection() {
 
 export default function KeysPage() {
   const queryClient = useQueryClient()
+  const admin = useAdminAccess()
   const [platform, setPlatform] = useState<Platform | ''>('')
   const [apiKey, setApiKey] = useState('')
   const [accountId, setAccountId] = useState('')
   const [label, setLabel] = useState('')
 
-  const { data: keys = [], isLoading } = useQuery<ApiKey[]>({
+  // Every query here is behind the Admin key. Any of them refusing locks the
+  // whole page — one LockedNotice instead of three sections failing apart.
+  const unifiedKey = useQuery<{ apiKey: string }>({
+    queryKey: ['unified-key'],
+    queryFn: () => apiFetch('/api/settings/api-key'),
+  })
+  const keysQuery = useQuery<ApiKey[]>({
     queryKey: ['keys'],
     queryFn: () => apiFetch('/api/keys'),
   })
-
-  const { data: healthData } = useQuery<HealthData>({
+  const healthQuery = useQuery<HealthData>({
     queryKey: ['health'],
     queryFn: () => apiFetch('/api/health'),
-    refetchInterval: 30000,
+    // Polling a locked Router can only ever be answered "locked" again.
+    refetchInterval: query => (isLockedError(query.state.error) ? false : 30000),
   })
+  const keys = keysQuery.data ?? []
+  const healthData = healthQuery.data
+  const isLoading = keysQuery.isLoading
+  const lock = findLock(unifiedKey, keysQuery, healthQuery)
 
   const addKey = useMutation({
     mutationFn: (body: { platform: string; key: string; label?: string }) =>
@@ -260,21 +246,20 @@ export default function KeysPage() {
   })).filter(p => p.keys.length > 0)
 
   return (
-    <div>
-      <PageHeader
-        title="Keys"
-        description="Provider credentials and the unified API key your apps connect with."
-        actions={
-          keys.length > 0 && (
-            <Button variant="outline" size="sm" onClick={() => checkAll.mutate()} disabled={checkAll.isPending}>
-              {checkAll.isPending ? 'Checking…' : 'Check all'}
-            </Button>
-          )
-        }
-      />
-
+    <AdminPage
+      title="Keys"
+      description="Provider credentials and the unified API key your apps connect with."
+      lock={lock}
+      actions={
+        keys.length > 0 && (
+          <Button variant="outline" size="sm" onClick={() => checkAll.mutate()} disabled={checkAll.isPending}>
+            {checkAll.isPending ? 'Checking…' : 'Check all'}
+          </Button>
+        )
+      }
+    >
       <div className="space-y-8">
-        <UnifiedKeySection />
+        <UnifiedKeySection unifiedKey={unifiedKey} onLock={admin.lock} />
 
         <section>
           <h2 className="text-sm font-medium mb-3">Add a provider key</h2>
@@ -393,6 +378,6 @@ export default function KeysPage() {
           )}
         </section>
       </div>
-    </div>
+    </AdminPage>
   )
 }
