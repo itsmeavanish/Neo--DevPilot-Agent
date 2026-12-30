@@ -217,6 +217,65 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX phone_sessions_device_id ON phone_sessions(device_id)",
         ),
     ),
+    Migration(
+        3,
+        "coding_runs",
+        statements=(
+            """
+            CREATE TABLE runs (
+                id            TEXT PRIMARY KEY,
+                device_id     TEXT NOT NULL,
+                workspace     TEXT NOT NULL,
+                intent        TEXT NOT NULL,
+                agent_path    TEXT NOT NULL,
+                base_revision TEXT,
+                provider      TEXT,
+                model         TEXT,
+                status        TEXT NOT NULL,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                finished_at   TEXT
+            )
+            """,
+            "CREATE INDEX runs_device_created ON runs(device_id, created_at DESC, id DESC)",
+            "CREATE INDEX runs_workspace_created ON runs(workspace, created_at DESC, id DESC)",
+            "CREATE INDEX runs_updated ON runs(updated_at)",
+            """
+            CREATE TABLE run_events (
+                run_id     TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                seq        INTEGER NOT NULL,
+                type       TEXT NOT NULL,
+                payload    TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            )
+            """,
+            """
+            CREATE TABLE run_approvals (
+                id            TEXT PRIMARY KEY,
+                run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                base_revision TEXT NOT NULL,
+                patch_hash    TEXT NOT NULL,
+                decision      TEXT NOT NULL,
+                decided_by    TEXT NOT NULL,
+                decided_at    TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX run_approvals_run ON run_approvals(run_id, decided_at)",
+            """
+            CREATE TABLE run_receipts (
+                id           TEXT PRIMARY KEY,
+                run_id       TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                command      TEXT NOT NULL,
+                cwd          TEXT,
+                exit_code    INTEGER,
+                duration_ms  INTEGER NOT NULL,
+                recorded_at  TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX run_receipts_run ON run_receipts(run_id, recorded_at)",
+        ),
+    ),
 )
 
 

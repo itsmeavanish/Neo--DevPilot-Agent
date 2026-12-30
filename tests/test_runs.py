@@ -1,0 +1,481 @@
+"""
+Coding runs (issue #30): the Run record with its ordered Event log, its
+Approvals and Receipts on the persistent store, and the retention sweep.
+
+Seams under test (pre-agreed in the ticket): the run repository against a
+tmp-path database, retention. Tests observe the store through its public API;
+where the assertion is about the file itself ("a planted token is not on
+disk", "a pruned run left no orphans") they read the raw tables.
+
+Every secret is a fake, low-entropy placeholder (tests/redaction_fixtures.py).
+"""
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Iterator
+
+import pytest
+
+from jarvis.storage import Database
+from jarvis.storage.runs import RunRepository
+
+#: A fixed instant, so "older than the policy" is arithmetic, not a sleep.
+T0 = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
+DAY = timedelta(days=1)
+WORKSPACE = r"C:\Users\me\proj"
+
+
+@pytest.fixture()
+def db(tmp_path) -> Database:
+    return Database(tmp_path / "jarvis.db")
+
+
+@pytest.fixture()
+def runs(db) -> RunRepository:
+    return RunRepository(db)
+
+
+def _restarted(tmp_path) -> RunRepository:
+    """A repository on a handle opened after a "process restart" — the
+    previous handle is dropped, every connection is new."""
+    return RunRepository(Database(tmp_path / "jarvis.db"))
+
+
+@contextmanager
+def _open_raw(tmp_path) -> Iterator[sqlite3.Connection]:
+    """A plain connection, outside the store's own API, to observe the file."""
+    conn = sqlite3.connect(tmp_path / "jarvis.db")
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _store_bytes(tmp_path) -> bytes:
+    """Everything the store has on disk: the database file and any journal
+    beside it."""
+    return b"".join(p.read_bytes() for p in sorted(tmp_path.glob("jarvis.db*")))
+
+
+class TestRunRecord:
+    def test_a_run_survives_a_restart(self, tmp_path, runs):
+        created = runs.create("ab12cd", workspace=WORKSPACE, intent="fix the failing test", now=T0)
+
+        found = _restarted(tmp_path).get(created.id)
+
+        assert found == created
+        assert found.status == "pending"
+        assert found.device_id == "AB12CD"  # canonical, like every other Device id key
+        assert found.workspace == WORKSPACE
+        assert found.agent_path == "react"
+        assert found.created_at == T0 and found.created_at.utcoffset() == timedelta(0)
+        assert found.finished_at is None
+
+    def test_what_a_run_is_told_about_itself_comes_back(self, runs):
+        created = runs.create(
+            "ab12cd",
+            workspace=WORKSPACE,
+            intent="fix the failing test",
+            agent_path="claude",
+            base_revision="3a1f9c2",
+            provider="freellm",
+            model="groq/llama",
+            now=T0,
+        )
+
+        found = runs.get(created.id)
+
+        assert (found.agent_path, found.base_revision) == ("claude", "3a1f9c2")
+        assert (found.provider, found.model) == ("freellm", "groq/llama")
+
+    def test_an_unknown_run_is_none_not_an_error(self, runs):
+        assert runs.get("no-such-run") is None
+
+    @pytest.mark.parametrize("missing", ["", "   ", None])
+    def test_a_run_is_bound_to_a_device_and_a_workspace(self, runs, missing):
+        with pytest.raises(ValueError, match="device_id"):
+            runs.create(missing, workspace=WORKSPACE, intent="fix")
+        with pytest.raises(ValueError, match="workspace"):
+            runs.create("ab12cd", workspace=missing, intent="fix")
+
+    def test_an_agent_path_that_is_not_one_of_the_two_is_refused(self, runs):
+        with pytest.raises(ValueError, match="agent_path"):
+            runs.create("ab12cd", workspace=WORKSPACE, intent="fix", agent_path="jules")
+
+
+def _append(runs, run_id: str, kinds, *, start=T0):
+    """One event per kind, a second apart; returns them as recorded."""
+    return [
+        runs.append_event(run_id, kind, {"n": n}, now=start + n * timedelta(seconds=1))
+        for n, kind in enumerate(kinds, start=1)
+    ]
+
+
+class TestEventLog:
+    KINDS = ["status", "tool_call", "tool_result", "step"]
+
+    def test_events_come_back_in_the_order_they_were_recorded(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        recorded = _append(runs, run.id, self.KINDS)
+
+        assert [e.seq for e in recorded] == [1, 2, 3, 4]
+        events = runs.events(run.id)
+        assert [e.seq for e in events] == [1, 2, 3, 4]
+        assert [e.type for e in events] == self.KINDS
+        assert [e.payload for e in events] == [{"n": 1}, {"n": 2}, {"n": 3}, {"n": 4}]
+        assert events[0].run_id == run.id
+        assert events[0].created_at == T0 + timedelta(seconds=1)
+
+    def test_events_survive_a_restart(self, tmp_path, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        recorded = _append(runs, run.id, self.KINDS)
+
+        assert _restarted(tmp_path).events(run.id) == recorded
+
+    def test_after_seq_returns_exactly_the_tail(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        _append(runs, run.id, ["step"] * 5)
+
+        tails = {
+            after: [e.seq for e in runs.events(run.id, after_seq=after)]
+            for after in (0, 3, 5, 6)
+        }
+
+        assert tails == {0: [1, 2, 3, 4, 5], 3: [4, 5], 5: [], 6: []}
+
+    def test_a_page_is_at_most_limit_events_long_and_still_the_tail(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        _append(runs, run.id, ["step"] * 5)
+
+        assert [e.seq for e in runs.events(run.id, after_seq=1, limit=2)] == [2, 3]
+        assert [e.seq for e in runs.events(run.id, limit=2)] == [1, 2]
+
+    @pytest.mark.parametrize("not_a_type", ["thinking", "FINAL", "", None, 3])
+    def test_an_event_type_outside_the_vocabulary_is_refused(self, runs, not_a_type):
+        """The vocabulary is closed so that every reader — the Claude path
+        (#36) included — can be total over it."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        with pytest.raises(ValueError, match="type"):
+            runs.append_event(run.id, not_a_type, {})
+        assert runs.events(run.id) == []
+
+    @pytest.mark.parametrize("not_an_object", ["text", ["a", "b"], 3, None])
+    def test_an_event_payload_is_an_object(self, runs, not_an_object):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        with pytest.raises(ValueError, match="payload"):
+            runs.append_event(run.id, "step", not_an_object)
+
+    def test_no_events_for_an_unknown_run(self, runs):
+        assert runs.events("no-such-run") == []
+
+    def test_an_event_cannot_be_appended_to_an_unknown_run(self, runs):
+        from jarvis.storage.runs import UnknownRunError
+
+        with pytest.raises(UnknownRunError, match="no-such-run"):
+            runs.append_event("no-such-run", "step", {})
+
+    def test_an_event_that_is_not_json_still_lands(self, runs):
+        """Tool output is anything: bytes, a datetime, a nested object."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        runs.append_event(run.id, "tool_result", {"output": b"\xff\xfe", "at": T0, "deep": {"x": [1.5, True]}})
+
+        [event] = runs.events(run.id)
+        assert event.payload == {"output": "b'\\xff\\xfe'", "at": "2026-12-30 09:00:00+00:00", "deep": {"x": [1.5, True]}}
+
+    def test_appending_an_event_touches_the_run(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=T0)
+
+        runs.append_event(run.id, "step", {}, now=T0 + timedelta(minutes=3))
+
+        assert runs.get(run.id).updated_at == T0 + timedelta(minutes=3)
+
+    def test_concurrent_appends_never_share_a_seq(self, db, runs):
+        """Writers on other threads — FastAPI's threadpool beside the event
+        loop. The log must come out as one sequence: no number twice, none
+        missing, and each writer's own events in the order it wrote them."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        writers, each = 8, 12
+
+        def hammer(writer: int) -> None:
+            for n in range(each):
+                RunRepository(db).append_event(run.id, "step", {"writer": writer, "n": n})
+
+        with ThreadPoolExecutor(max_workers=writers) as pool:
+            list(pool.map(hammer, range(writers)))
+
+        events = runs.events(run.id, limit=1000)
+        assert [e.seq for e in events] == list(range(1, writers * each + 1))
+        written = {(e.payload["writer"], e.payload["n"]) for e in events}
+        assert len(written) == writers * each  # nothing lost, nothing twice
+        for writer in range(writers):
+            mine = [e.payload["n"] for e in events if e.payload["writer"] == writer]
+            assert mine == list(range(each))
+
+
+PYTEST = "python -m pytest tests/ -q"
+
+
+class TestReceipts:
+    def test_a_receipt_says_what_ran(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        receipt = runs.record_receipt(
+            run.id, command=PYTEST, cwd=WORKSPACE, exit_code=0, duration_ms=4210, now=T0 + timedelta(minutes=1)
+        )
+
+        assert (receipt.command, receipt.cwd, receipt.exit_code, receipt.duration_ms) == (
+            PYTEST, WORKSPACE, 0, 4210,
+        )
+        assert receipt.recorded_at == T0 + timedelta(minutes=1)
+        assert runs.receipts(run.id) == [receipt]
+
+    def test_a_command_that_never_exited_has_no_exit_status(self, runs):
+        """Killed on timeout: there is a receipt, and no status to report."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        receipt = runs.record_receipt(run.id, command="npm run build", exit_code=None, duration_ms=120_000)
+
+        assert receipt.exit_code is None
+        assert receipt.cwd is None
+        assert runs.receipts(run.id) == [receipt]
+
+    def test_a_receipt_is_also_an_event_in_the_log(self, runs):
+        """One timeline: the log shows the command between the steps around it."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        runs.append_event(run.id, "step", {"n": 1}, now=T0)
+        receipt = runs.record_receipt(
+            run.id, command=PYTEST, cwd=WORKSPACE, exit_code=1, duration_ms=4210, now=T0 + timedelta(seconds=1)
+        )
+        runs.append_event(run.id, "step", {"n": 2}, now=T0 + timedelta(seconds=2))
+
+        events = runs.events(run.id)
+        assert [e.type for e in events] == ["step", "receipt", "step"]
+        [as_event] = [e for e in events if e.type == "receipt"]
+        assert as_event.payload == {
+            "receipt_id": receipt.id, "command": PYTEST, "cwd": WORKSPACE,
+            "exit_code": 1, "duration_ms": 4210,
+        }
+
+    def test_receipts_survive_a_restart(self, tmp_path, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        receipt = runs.record_receipt(run.id, command=PYTEST, exit_code=0, duration_ms=10)
+
+        assert _restarted(tmp_path).receipts(run.id) == [receipt]
+
+    @pytest.mark.parametrize("no_command", ["", "   ", None, 3])
+    def test_a_receipt_needs_a_command(self, runs, no_command):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        with pytest.raises(ValueError, match="command"):
+            runs.record_receipt(run.id, command=no_command, exit_code=0, duration_ms=10)
+        assert runs.receipts(run.id) == []
+
+    @pytest.mark.parametrize("bad", [-1, 1.5, "10", None])
+    def test_a_duration_is_a_non_negative_whole_number_of_milliseconds(self, runs, bad):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        with pytest.raises(ValueError, match="duration_ms"):
+            runs.record_receipt(run.id, command=PYTEST, exit_code=0, duration_ms=bad)
+
+    def test_a_receipt_for_an_unknown_run_is_refused_and_records_nothing(self, runs):
+        from jarvis.storage.runs import UnknownRunError
+
+        with pytest.raises(UnknownRunError):
+            runs.record_receipt("no-such-run", command=PYTEST, exit_code=0, duration_ms=10)
+
+        assert runs.events("no-such-run") == []
+
+
+#: SHA-256 of a proposal patch. A hash is evidence, not a credential.
+PATCH_HASH = "7c1f" * 16
+REVISION = "3a1f9c2"
+
+
+def _bound() -> dict:
+    """A well-formed approval: everything an Approval is bound to."""
+    return {
+        "base_revision": REVISION, "patch_hash": PATCH_HASH, "decision": "approved", "decided_by": "phone",
+    }
+
+
+class TestApprovals:
+    def test_an_approval_is_bound_to_the_revision_and_the_patch(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", base_revision=REVISION)
+
+        approval = runs.record_approval(
+            run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved",
+            decided_by="phone", now=T0 + timedelta(minutes=1),
+        )
+
+        assert (approval.base_revision, approval.patch_hash) == (REVISION, PATCH_HASH)
+        assert (approval.decision, approval.decided_by) == ("approved", "phone")
+        assert approval.decided_at == T0 + timedelta(minutes=1)
+        assert runs.approvals(run.id) == [approval]
+
+    def test_a_rejection_is_recorded_too(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        runs.record_approval(run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="rejected", decided_by="phone")
+
+        [approval] = runs.approvals(run.id)
+        assert approval.decision == "rejected"
+
+    def test_an_approval_is_also_an_event_in_the_log(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        runs.append_event(run.id, "proposal", {"patch_hash": PATCH_HASH}, now=T0)
+        approval = runs.record_approval(
+            run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved",
+            decided_by="phone", now=T0 + timedelta(seconds=1),
+        )
+
+        events = runs.events(run.id)
+        assert [e.type for e in events] == ["proposal", "approval"]
+        assert events[1].payload == {
+            "approval_id": approval.id, "base_revision": REVISION, "patch_hash": PATCH_HASH,
+            "decision": "approved", "decided_by": "phone",
+        }
+
+    def test_approvals_survive_a_restart(self, tmp_path, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        approval = runs.record_approval(
+            run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved", decided_by="phone"
+        )
+
+        assert _restarted(tmp_path).approvals(run.id) == [approval]
+
+    @pytest.mark.parametrize("field", ["patch_hash", "base_revision"])
+    @pytest.mark.parametrize("blank", ["", "   ", None])
+    def test_an_approval_must_name_the_patch_and_the_revision(self, runs, field, blank):
+        """An approval bound to nothing approves anything."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        bound = _bound() | {field: blank}
+
+        with pytest.raises(ValueError, match=field):
+            runs.record_approval(run.id, **bound)
+        assert runs.approvals(run.id) == []
+
+    @pytest.mark.parametrize("not_a_decision", ["APPROVED", "approve", "yes", "", None, True])
+    def test_a_decision_is_approve_or_reject(self, runs, not_a_decision):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        with pytest.raises(ValueError, match="decision"):
+            runs.record_approval(
+                run.id, base_revision=REVISION, patch_hash=PATCH_HASH,
+                decision=not_a_decision, decided_by="phone",
+            )
+
+    @pytest.mark.parametrize("nobody", ["", "   ", None])
+    def test_an_approval_says_who_decided(self, runs, nobody):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        with pytest.raises(ValueError, match="decided_by"):
+            runs.record_approval(
+                run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved", decided_by=nobody
+            )
+
+    def test_an_approval_for_an_unknown_run_is_refused_and_records_nothing(self, runs):
+        from jarvis.storage.runs import UnknownRunError
+
+        with pytest.raises(UnknownRunError):
+            runs.record_approval(
+                "no-such-run", base_revision=REVISION, patch_hash=PATCH_HASH,
+                decision="approved", decided_by="phone",
+            )
+
+        assert runs.events("no-such-run") == []
+
+
+class TestStatus:
+    def test_starting_moves_a_pending_run_to_running_and_logs_it(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=T0)
+
+        assert runs.start(run.id, now=T0 + timedelta(minutes=1)) is True
+
+        started = runs.get(run.id)
+        assert started.status == "running"
+        assert started.updated_at == T0 + timedelta(minutes=1)
+        assert started.finished_at is None
+        assert [(e.type, e.payload) for e in runs.events(run.id)] == [("status", {"status": "running"})]
+
+    def test_starting_names_what_drives_the_run(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        runs.start(run.id, provider="freellm", model="groq/llama")
+
+        started = runs.get(run.id)
+        assert (started.provider, started.model) == ("freellm", "groq/llama")
+
+    def test_a_run_starts_once(self, runs):
+        """The second stream to arrive is refused — it must not interleave
+        its events into a log that is already being written."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        runs.start(run.id)
+
+        assert runs.start(run.id) is False
+
+        assert [e.seq for e in runs.events(run.id)] == [1]
+
+    def test_finishing_records_how_it_ended_and_when(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=T0)
+        runs.start(run.id, now=T0 + timedelta(seconds=1))
+
+        assert runs.finish(run.id, "completed", now=T0 + timedelta(minutes=2)) is True
+
+        done = runs.get(run.id)
+        assert done.status == "completed"
+        assert done.finished_at == T0 + timedelta(minutes=2)
+        assert done.updated_at == done.finished_at
+        assert [(e.type, e.payload) for e in runs.events(run.id)] == [
+            ("status", {"status": "running"}), ("status", {"status": "completed"}),
+        ]
+
+    def test_a_failed_run_is_finished_too(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        runs.start(run.id)
+
+        runs.finish(run.id, "failed")
+
+        done = runs.get(run.id)
+        assert done.status == "failed" and done.finished_at is not None
+
+    def test_only_a_running_run_can_be_finished(self, runs):
+        """A run nobody started is not "failed" — it is still waiting."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        assert runs.finish(run.id, "failed") is False
+
+        assert runs.get(run.id).status == "pending"
+        assert runs.events(run.id) == []
+
+    def test_finishing_twice_changes_nothing(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        runs.start(run.id)
+        runs.finish(run.id, "completed", now=T0)
+
+        assert runs.finish(run.id, "failed", now=T0 + timedelta(minutes=1)) is False
+
+        assert runs.get(run.id).status == "completed"
+        assert len(runs.events(run.id)) == 2
+
+    @pytest.mark.parametrize("not_an_ending", ["running", "pending", "COMPLETE", "", None])
+    def test_finishing_needs_an_ending(self, runs, not_an_ending):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        runs.start(run.id)
+
+        with pytest.raises(ValueError, match="status"):
+            runs.finish(run.id, not_an_ending)
+
+    def test_starting_or_finishing_an_unknown_run_is_refused(self, runs):
+        from jarvis.storage.runs import UnknownRunError
+
+        with pytest.raises(UnknownRunError):
+            runs.start("no-such-run")
+        with pytest.raises(UnknownRunError):
+            runs.finish("no-such-run", "completed")

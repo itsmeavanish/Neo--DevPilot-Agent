@@ -83,6 +83,9 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        # Declared references are enforced, and ON DELETE CASCADE does what it
+        # says. Off by default in SQLite, and per connection.
+        conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
 

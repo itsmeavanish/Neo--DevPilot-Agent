@@ -1,0 +1,607 @@
+"""
+Coding-run repository: the Run record, its ordered Event log, its Approvals
+and Receipts (issue #30).
+
+A Run is one delegated change on one Device (CONTEXT.md, "Coding runs"). What
+happened during it is an append-only log: every Event takes the next `seq`
+inside the write transaction, so events come back in the order they were
+recorded and two writers never share a number. Approvals and Receipts are rows
+of their own — an Approval is bound to a base revision and a patch hash, a
+Receipt says what ran — and each is written as an event in the same
+transaction, so the log stays the one timeline.
+
+Everything written here is redacted first (`redact_obj`). A Run is the record
+of what an agent did on a laptop, and tool output quotes credentials; what is
+on disk never held one.
+
+The status of a Run moves one way: ``pending`` (created) → ``running`` (a
+stream is recording into it) → ``completed`` | ``failed``. ``start`` is the
+one atomic step, so two streams can never interleave their events in one log.
+Retention deletes a run nobody has touched for the policy period, whatever
+its status, with everything that hangs off it.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+
+from jarvis.core.identifiers import normalize_device_id
+from jarvis.security.redact import redact_obj
+from jarvis.storage.columns import as_utc, decode_timestamp, encode_timestamp, utcnow
+from jarvis.storage.database import Database
+
+__all__ = [
+    "AGENT_PATHS",
+    "APPROVAL_DECISIONS",
+    "EVENT_TYPES",
+    "FINISHED_STATUSES",
+    "RUN_STATUSES",
+    "AgentPath",
+    "ApprovalDecision",
+    "EventType",
+    "Run",
+    "RunApproval",
+    "RunEvent",
+    "RunReceipt",
+    "RunRepository",
+    "RunStatus",
+    "UnknownRunError",
+]
+
+#: The two coding-run paths (CONTEXT.md, "Agent path"). Jules is dispatch-only.
+AGENT_PATHS = ("react", "claude")
+AgentPath = Literal["react", "claude"]
+
+RUN_STATUSES = ("pending", "running", "completed", "failed")
+#: A run that will not change again — until #35 resumes one.
+FINISHED_STATUSES = ("completed", "failed")
+RunStatus = Literal["pending", "running", "completed", "failed"]
+
+#: The event vocabulary. Small on purpose, and shared with the Claude path
+#: (#36): a `step` is anything the agent said (reasoning, an answer, a phase).
+EVENT_TYPES = (
+    "step", "tool_call", "tool_result", "proposal", "approval", "test_run", "receipt", "status",
+)
+EventType = Literal[
+    "step", "tool_call", "tool_result", "proposal", "approval", "test_run", "receipt", "status",
+]
+
+APPROVAL_DECISIONS = ("approved", "rejected")
+ApprovalDecision = Literal["approved", "rejected"]
+
+
+class UnknownRunError(LookupError):
+    """A write named a run that is not there — never created, or pruned."""
+
+
+@dataclass(frozen=True)
+class Run:
+    """One run. Timestamps are timezone-aware UTC."""
+    id: str
+    device_id: str
+    workspace: str
+    intent: str
+    agent_path: AgentPath
+    base_revision: str | None
+    provider: str | None
+    model: str | None
+    status: RunStatus
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "device_id": self.device_id,
+            "workspace": self.workspace,
+            "intent": self.intent,
+            "agent_path": self.agent_path,
+            "base_revision": self.base_revision,
+            "provider": self.provider,
+            "model": self.model,
+            "status": self.status,
+            "created_at": encode_timestamp(self.created_at),
+            "updated_at": encode_timestamp(self.updated_at),
+            "finished_at": encode_timestamp(self.finished_at) if self.finished_at else None,
+        }
+
+
+@dataclass(frozen=True)
+class RunReceipt:
+    """What ran on the laptop for a run (CONTEXT.md, "Receipt")."""
+    id: str
+    run_id: str
+    command: str
+    cwd: str | None
+    exit_code: int | None
+    duration_ms: int
+    recorded_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "run_id": self.run_id,
+            "command": self.command,
+            "cwd": self.cwd,
+            "exit_code": self.exit_code,
+            "duration_ms": self.duration_ms,
+            "recorded_at": encode_timestamp(self.recorded_at),
+        }
+
+
+@dataclass(frozen=True)
+class RunApproval:
+    """The phone user's decision on a Proposal (CONTEXT.md, "Approval"),
+    bound to the base revision and the patch hash it was given for."""
+    id: str
+    run_id: str
+    base_revision: str
+    patch_hash: str
+    decision: ApprovalDecision
+    decided_by: str
+    decided_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "run_id": self.run_id,
+            "base_revision": self.base_revision,
+            "patch_hash": self.patch_hash,
+            "decision": self.decision,
+            "decided_by": self.decided_by,
+            "decided_at": encode_timestamp(self.decided_at),
+        }
+
+
+@dataclass(frozen=True)
+class RunEvent:
+    """One line of a run's log. `payload` is what was recorded, redacted."""
+    run_id: str
+    seq: int
+    type: EventType
+    payload: dict[str, Any]
+    created_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "seq": self.seq,
+            "type": self.type,
+            "payload": self.payload,
+            "created_at": encode_timestamp(self.created_at),
+        }
+
+
+#: Column order, shared by the insert and the record it reads back.
+_COLUMNS = (
+    "id", "device_id", "workspace", "intent", "agent_path", "base_revision", "provider", "model",
+    "status", "created_at", "updated_at", "finished_at",
+)
+
+_SELECT_RUN = """
+SELECT id, device_id, workspace, intent, agent_path, base_revision, provider, model,
+       status, created_at, updated_at, finished_at
+  FROM runs
+"""
+
+
+def _instant(now: datetime | None) -> datetime:
+    """`now`, or the clock: always timezone-aware UTC."""
+    return as_utc(now) if now is not None else utcnow()
+
+
+def _required(value: object, name: str) -> str:
+    """A text field a row cannot do without — as a string, or a refusal."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} is required")
+    return value
+
+
+class RunRepository:
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    def create(
+        self,
+        device_id: str,
+        *,
+        workspace: str,
+        intent: str,
+        agent_path: AgentPath = "react",
+        base_revision: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        now: datetime | None = None,
+    ) -> Run:
+        """
+        A new run, `pending`, bound to `device_id` and `workspace`.
+
+        `intent` is what the user asked for. `agent_path` is one of
+        `AGENT_PATHS`; the base revision, provider and model may be unknown
+        yet (`None`) — `start` can name what drives the run later.
+        """
+        did = normalize_device_id(device_id)
+        if not did:
+            raise ValueError("device_id is required — a Run is work on one Device")
+        _required(workspace, "workspace")
+        _required(intent, "intent")
+        if agent_path not in AGENT_PATHS:
+            raise ValueError(f"agent_path must be one of {AGENT_PATHS}, got {agent_path!r}")
+        created_at = encode_timestamp(_instant(now))
+        row = redact_obj(
+            {
+                "id": uuid.uuid4().hex,
+                "device_id": did,
+                "workspace": workspace,
+                "intent": intent,
+                "agent_path": agent_path,
+                "base_revision": base_revision,
+                "provider": provider,
+                "model": model,
+                "status": "pending",
+                "created_at": created_at,
+                "updated_at": created_at,
+                "finished_at": None,
+            }
+        )
+        with self._db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (id, device_id, workspace, intent, agent_path, base_revision,
+                                  provider, model, status, created_at, updated_at, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                tuple(row[key] for key in _COLUMNS),
+            )
+        return _run(row)  # the record as stored, redaction included
+
+    def get(self, run_id: str) -> Run | None:
+        """The run, or None if there is none (never created, or pruned)."""
+        with self._db.connection() as conn:
+            row = conn.execute(_SELECT_RUN + " WHERE id = ?", (run_id,)).fetchone()
+        return _run(row) if row is not None else None
+
+    def start(
+        self,
+        run_id: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """
+        Move a `pending` run to `running`, and log it. False — and nothing
+        written — if the run was not pending: already running, or finished.
+
+        This is the one step two streams compete for, so it is one statement:
+        the first to start a run owns its log. `provider` and `model` name
+        what drives it, where the run did not know yet.
+        """
+        at = _instant(now)
+        stamp = encode_timestamp(at)
+        driver = redact_obj({"provider": provider, "model": model})
+        with self._db.transaction() as conn:
+            _require_run(conn, run_id)
+            changed = conn.execute(
+                """
+                UPDATE runs
+                   SET status = 'running',
+                       provider = COALESCE(?, provider),
+                       model = COALESCE(?, model),
+                       updated_at = ?
+                 WHERE id = ? AND status = 'pending'
+                """,
+                (driver["provider"], driver["model"], stamp, run_id),
+            ).rowcount
+            if changed:
+                _append_event(conn, run_id, "status", {"status": "running"}, at)
+        return changed == 1
+
+    def finish(
+        self, run_id: str, status: Literal["completed", "failed"], *, now: datetime | None = None
+    ) -> bool:
+        """
+        End a `running` run as `status`, stamp `finished_at`, and log it.
+        False — and nothing written — if the run was not running: never
+        started, or already finished.
+        """
+        if status not in FINISHED_STATUSES:
+            raise ValueError(f"status must be one of {FINISHED_STATUSES}, got {status!r}")
+        at = _instant(now)
+        stamp = encode_timestamp(at)
+        with self._db.transaction() as conn:
+            _require_run(conn, run_id)
+            changed = conn.execute(
+                """
+                UPDATE runs SET status = ?, finished_at = ?, updated_at = ?
+                 WHERE id = ? AND status = 'running'
+                """,
+                (status, stamp, stamp, run_id),
+            ).rowcount
+            if changed:
+                _append_event(conn, run_id, "status", {"status": status}, at)
+        return changed == 1
+
+    def append_event(
+        self, run_id: str, event_type: EventType, payload: dict[str, Any], *, now: datetime | None = None
+    ) -> RunEvent:
+        """
+        Add one event to the end of the run's log and return it, with the `seq`
+        it took.
+
+        The number is assigned inside the write transaction, so concurrent
+        writers get distinct, increasing numbers and the log order is the
+        commit order. Raises `UnknownRunError` for a run that is not there —
+        an event can never be an orphan.
+        """
+        if event_type not in EVENT_TYPES:
+            raise ValueError(f"event type must be one of {EVENT_TYPES}, got {event_type!r}")
+        if not isinstance(payload, dict):
+            raise ValueError(f"event payload must be an object, got {type(payload).__name__}")
+        at = _instant(now)
+        with self._db.transaction() as conn:
+            _require_run(conn, run_id)
+            seq = _append_event(conn, run_id, event_type, payload, at)
+            _touch(conn, run_id, at)
+        return RunEvent(
+            run_id=run_id, seq=seq, type=event_type, payload=redact_obj(payload), created_at=at
+        )
+
+    def events(
+        self, run_id: str, *, after_seq: int = 0, limit: int = 100
+    ) -> list[RunEvent]:
+        """
+        The events after `after_seq`, in `seq` order, at most `limit` of them.
+
+        `after_seq=0` is the whole log. Nothing for a run that is not there.
+        """
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq, type, payload, created_at FROM run_events
+                 WHERE run_id = ? AND seq > ?
+                 ORDER BY seq
+                 LIMIT ?
+                """,
+                (run_id, max(after_seq, 0), max(limit, 0)),
+            ).fetchall()
+        return [_event(run_id, row) for row in rows]
+
+    def record_receipt(
+        self,
+        run_id: str,
+        *,
+        command: str,
+        duration_ms: int,
+        cwd: str | None = None,
+        exit_code: int | None = None,
+        now: datetime | None = None,
+    ) -> RunReceipt:
+        """
+        What ran on the laptop for the run: the command, where, how it exited
+        and how long it took. `exit_code` is None for a command that never
+        exited (killed on timeout).
+
+        The receipt is also appended to the event log, in the same
+        transaction, so the timeline shows it where it happened.
+        """
+        _required(command, "command")
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
+            raise ValueError(f"duration_ms must be a non-negative whole number, got {duration_ms!r}")
+        if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+            raise ValueError(f"exit_code must be a whole number or None, got {exit_code!r}")
+        if cwd is not None and not isinstance(cwd, str):
+            raise ValueError(f"cwd must be text or None, got {cwd!r}")
+        at = _instant(now)
+        row = redact_obj(
+            {
+                "id": uuid.uuid4().hex,
+                "run_id": run_id,
+                "command": command,
+                "cwd": cwd,
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "recorded_at": encode_timestamp(at),
+            }
+        )
+        with self._db.transaction() as conn:
+            _require_run(conn, run_id)
+            conn.execute(
+                """
+                INSERT INTO run_receipts (id, run_id, command, cwd, exit_code, duration_ms, recorded_at)
+                VALUES (:id, :run_id, :command, :cwd, :exit_code, :duration_ms, :recorded_at)
+                """,
+                row,
+            )
+            _append_event(
+                conn, run_id, "receipt",
+                {
+                    "receipt_id": row["id"],
+                    "command": row["command"],
+                    "cwd": row["cwd"],
+                    "exit_code": row["exit_code"],
+                    "duration_ms": row["duration_ms"],
+                },
+                at,
+            )
+            _touch(conn, run_id, at)
+        return _receipt(row)
+
+    def receipts(self, run_id: str) -> list[RunReceipt]:
+        """Every receipt of the run, oldest first. Nothing for an unknown run."""
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, command, cwd, exit_code, duration_ms, recorded_at FROM run_receipts
+                 WHERE run_id = ?
+                 ORDER BY recorded_at, id
+                """,
+                (run_id,),
+            ).fetchall()
+        return [_receipt(row) for row in rows]
+
+    def record_approval(
+        self,
+        run_id: str,
+        *,
+        base_revision: str,
+        patch_hash: str,
+        decision: ApprovalDecision,
+        decided_by: str,
+        now: datetime | None = None,
+    ) -> RunApproval:
+        """
+        The phone user's decision on a Proposal, bound to the base revision
+        and the patch hash it was given for — so a later reader can tell a
+        still-valid approval from one a changed patch made stale.
+
+        `decided_by` names the approver. Also appended to the event log, in
+        the same transaction.
+        """
+        _required(base_revision, "base_revision")
+        _required(patch_hash, "patch_hash")
+        if decision not in APPROVAL_DECISIONS:
+            raise ValueError(f"decision must be one of {APPROVAL_DECISIONS}, got {decision!r}")
+        _required(decided_by, "decided_by")
+        at = _instant(now)
+        row = redact_obj(
+            {
+                "id": uuid.uuid4().hex,
+                "run_id": run_id,
+                "base_revision": base_revision,
+                "patch_hash": patch_hash,
+                "decision": decision,
+                "decided_by": decided_by,
+                "decided_at": encode_timestamp(at),
+            }
+        )
+        with self._db.transaction() as conn:
+            _require_run(conn, run_id)
+            conn.execute(
+                """
+                INSERT INTO run_approvals (id, run_id, base_revision, patch_hash, decision, decided_by, decided_at)
+                VALUES (:id, :run_id, :base_revision, :patch_hash, :decision, :decided_by, :decided_at)
+                """,
+                row,
+            )
+            _append_event(
+                conn, run_id, "approval",
+                {
+                    "approval_id": row["id"],
+                    "base_revision": row["base_revision"],
+                    "patch_hash": row["patch_hash"],
+                    "decision": row["decision"],
+                    "decided_by": row["decided_by"],
+                },
+                at,
+            )
+            _touch(conn, run_id, at)
+        return _approval(row)
+
+    def approvals(self, run_id: str) -> list[RunApproval]:
+        """Every approval of the run, oldest first. Nothing for an unknown run."""
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, base_revision, patch_hash, decision, decided_by, decided_at
+                  FROM run_approvals
+                 WHERE run_id = ?
+                 ORDER BY decided_at, id
+                """,
+                (run_id,),
+            ).fetchall()
+        return [_approval(row) for row in rows]
+
+
+def _run(row) -> Run:
+    """A `Run` from a row — a sqlite3.Row or the dict an insert was built from."""
+    return Run(
+        id=row["id"],
+        device_id=row["device_id"],
+        workspace=row["workspace"],
+        intent=row["intent"],
+        agent_path=row["agent_path"],
+        base_revision=row["base_revision"],
+        provider=row["provider"],
+        model=row["model"],
+        status=row["status"],
+        created_at=decode_timestamp(row["created_at"]),
+        updated_at=decode_timestamp(row["updated_at"]),
+        finished_at=decode_timestamp(row["finished_at"]) if row["finished_at"] else None,
+    )
+
+
+def _event(run_id: str, row) -> RunEvent:
+    return RunEvent(
+        run_id=run_id,
+        seq=row["seq"],
+        type=row["type"],
+        payload=json.loads(row["payload"]),
+        created_at=decode_timestamp(row["created_at"]),
+    )
+
+
+def _receipt(row) -> RunReceipt:
+    return RunReceipt(
+        id=row["id"],
+        run_id=row["run_id"],
+        command=row["command"],
+        cwd=row["cwd"],
+        exit_code=row["exit_code"],
+        duration_ms=row["duration_ms"],
+        recorded_at=decode_timestamp(row["recorded_at"]),
+    )
+
+
+def _approval(row) -> RunApproval:
+    return RunApproval(
+        id=row["id"],
+        run_id=row["run_id"],
+        base_revision=row["base_revision"],
+        patch_hash=row["patch_hash"],
+        decision=row["decision"],
+        decided_by=row["decided_by"],
+        decided_at=decode_timestamp(row["decided_at"]),
+    )
+
+
+def _dump(payload: Any) -> str:
+    """An event payload as the text its column holds: redacted as a structure,
+    then serialised once — no pattern ever runs over the serialised JSON."""
+    return json.dumps(redact_obj(payload), default=str)
+
+
+def _require_run(conn, run_id: str) -> None:
+    """Inside a write transaction: refuse one that names no run."""
+    known = conn.execute("SELECT 1 FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if known is None:
+        raise UnknownRunError(f"No such run: {run_id!r}")
+
+
+def _append_event(conn, run_id: str, event_type: str, payload: dict[str, Any], at: datetime) -> int:
+    """
+    The next event of a run, on an open write transaction. The write lock is
+    held from BEGIN IMMEDIATE, so this read-then-write is one atomic step:
+    concurrent writers queue behind each other and never take the same number.
+    """
+    seq = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?", (run_id,)
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO run_events (run_id, seq, type, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+        (run_id, seq, event_type, _dump(payload), encode_timestamp(at)),
+    )
+    return seq
+
+
+def _touch(conn, run_id: str, at: datetime) -> None:
+    """Everything that happens to a run moves `updated_at` — the clock
+    retention reads."""
+    conn.execute(
+        "UPDATE runs SET updated_at = ? WHERE id = ?", (encode_timestamp(at), run_id)
+    )
