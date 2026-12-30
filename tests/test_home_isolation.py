@@ -1,10 +1,17 @@
-"""The suite must never touch the developer's real home directory.
+"""The suite must never read the developer's local state: the real home
+directory, and the working directory's ``.env``.
 
 `~/.jarvis` holds the owner's runtime LLM overrides, GitHub token and pairing
 state. Readers resolve it through ``Path.home()`` (some bind the path at import
 time), so ``conftest.py`` redirects HOME/USERPROFILE to a session temp dir
 before any ``jarvis`` import. This module pins that redirect, because losing it
 silently rewrote the real ``llm_runtime.json`` to a stub (issue #46).
+
+The other local file is ``.env``: pydantic Settings load one from the working
+directory, which under pytest is the repo root — the developer's own overrides,
+which turned four signing tests red locally while CI was green on identical
+content (issue #58). ``conftest.py`` switches that source off for the whole
+session.
 """
 
 from __future__ import annotations
@@ -77,3 +84,21 @@ class TestSessionHomeIsShared:
         assert saved["freellm_api_key"] == "fake-owner-key"  # it went to the home of this test
         after = shared.read_bytes() if shared.exists() else None
         assert after == before  # and nowhere else
+
+
+class TestDotEnvIsNotRead:
+    """Settings are pydantic BaseSettings: without the redirect they load a
+    `.env` from the working directory, and a test asserting a default asserts
+    the developer's overrides instead (issue #58)."""
+
+    def test_a_dot_env_in_the_working_directory_is_not_read(self, tmp_path, monkeypatch):
+        from jarvis.config import get_settings
+
+        (tmp_path / ".env").write_text("JARVIS_HMAC_STRICT=false\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("JARVIS_HMAC_STRICT", raising=False)
+        get_settings.cache_clear()
+        try:
+            assert get_settings().hmac_strict is True
+        finally:
+            get_settings.cache_clear()

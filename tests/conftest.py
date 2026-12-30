@@ -27,6 +27,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import pytest
 
+# Tests must never read the working directory's `.env` either (#58). Settings
+# are pydantic BaseSettings: they load one from wherever the process was
+# started — under pytest the repo root, i.e. the developer's own overrides — so
+# a test asserting a default asserted their `.env` instead. Switched off here,
+# once, before any test module (or any jarvis module it imports) can call
+# `get_settings()`. A test that needs a value sets it: an env var plus
+# `get_settings.cache_clear()`, or an explicit `Settings(_env_file=...)`, which
+# still wins over this. (`model_config` is read when a Settings is built, so
+# unlike a field default this class attribute does take effect.)
+from jarvis.config import Settings
+
+Settings.model_config["env_file"] = None
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Admin-key fixtures (shared by the security suites)
