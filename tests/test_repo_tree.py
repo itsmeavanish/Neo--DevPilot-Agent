@@ -45,19 +45,22 @@ def tiny_repo(tmp_path_factory) -> Path:
 
 class TestTrackedFiles:
     def test_only_what_git_tracks_is_listed_however_it_is_named(self, tiny_repo):
-        """The failure this replaces: a guard walked the working directory and
-        read a stale copy of itself inside a nested worktree. What is not in
-        the index is not a guard's business — untracked, a dependency
-        directory, ignored — whatever it is called."""
-        assert set(tracked_files(repo=tiny_repo)) == {
-            tiny_repo / name
-            for name in (".gitignore", "src/.env.example", "src/kept.py", "src/notes.txt", "src_extra/other.py")
-        }
+        """The weakness this replaces: a guard walked the working directory and
+        read whatever sat beneath its roots — an untracked scratch file, an
+        ignored build export, anything it had forgotten to prune by name — as
+        if it were source, so it failed on files nobody would commit. What is
+        not in the index is not a guard's business, whatever it is called."""
+        expected = (
+            ".gitignore", "src/.env.example", "src/kept.py", "src/notes.txt", "src_extra/other.py",
+        )
+        assert set(tracked_files(repo=tiny_repo)) == {tiny_repo / name for name in expected}
 
     def test_under_and_the_suffixes_narrow_within_the_tracked_set(self, tiny_repo):
         """``under`` is whole path components, so ``src`` does not reach
         ``src_extra``; a suffix or a file name then picks among what is left."""
-        assert tracked_files("src", suffixes={".py"}, repo=tiny_repo) == [tiny_repo / "src" / "kept.py"]
+        assert tracked_files("src", suffixes={".py"}, repo=tiny_repo) == [
+            tiny_repo / "src" / "kept.py"
+        ]
         assert tracked_files("src", suffixes={".py"}, names={".env.example"}, repo=tiny_repo) == [
             tiny_repo / "src" / ".env.example",
             tiny_repo / "src" / "kept.py",

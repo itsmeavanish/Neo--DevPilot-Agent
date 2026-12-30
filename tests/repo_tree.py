@@ -1,11 +1,13 @@
 """The repository's files as git tracks them, for tests that scan the tree.
 
-A guard that walks the working directory reads what git would never pack —
-``node_modules``, build output, and in the main checkout every nested worktree
-under ``.wt/``, each a stale checkout holding a copy of the guard's own literals
-(issue #58). So a guard does not walk: it asks git, and reads the tracked set,
-which is exactly what could ship. A nested worktree, a dependency directory and
-an ignored file are invisible to it by construction, whatever they are named.
+A guard that walked the working directory read whatever sat beneath its roots:
+an untracked scratch file, an ignored build export, and anything it had
+forgotten to prune by name — ``node_modules``, or in the main checkout every
+nested worktree under ``.wt/``, each a stale checkout holding a copy of the
+guard's own literals (issue #58). So a guard does not walk: it asks git, and
+reads the tracked set, which is exactly what could ship. A nested worktree, a
+dependency directory and an ignored file are invisible to it by construction,
+whatever they are named.
 
 A tracked path that is gone from the working tree (deleted, not yet staged) has
 nothing to scan and is left out. No checkout at all is an error: a guard that
