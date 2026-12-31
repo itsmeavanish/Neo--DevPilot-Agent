@@ -148,6 +148,20 @@ GRANT_REQUIRED = "grant_required"
 LAPTOP_REFUSALS: frozenset[str] = frozenset({
     WORKSPACE_NOT_APPROVED, GRANT_REQUIRED, REJECTED_COMMAND, INVALID_CWD,
 })
+
+
+def laptop_refusal(result: object) -> str | None:
+    """What the laptop said when it refused to run a command, else None.
+
+    Only the laptop knows its own paths and grants, so its refusal — the
+    exact command, for that laptop — is the message a sender relays, as it
+    came. Every sender asks here; none tests the set on its own.
+    """
+    if not isinstance(result, dict) or result.get("error_type") not in LAPTOP_REFUSALS:
+        return None
+    return result.get("error") or "The laptop refused this command."
+
+
 #: The connection a waiter was talking to is gone: superseded by a newer
 #: registration of the same device, or disconnected.
 AGENT_REPLACED = "agent_replaced"
@@ -448,6 +462,7 @@ __all__ = [
     "cwd_error",
     "stdin_error",
     "clamp_timeout",
+    "laptop_refusal",
     "RegistrationAccepted",
     "RegistrationDenied",
     "RegistrationOutcome",

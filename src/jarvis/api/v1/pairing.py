@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Depends, WebSocket, WebSocketDisconnect
 from dataclasses import dataclass, field
 
+from jarvis.api.manual_terminal import manual_terminal_check
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
 from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT
 from jarvis.devices import protocol
@@ -78,26 +79,6 @@ class PairingSession:
 def _session_owns_device(session: PairingSession, device_id: str) -> bool:
     """A phone session controls only the laptop whose pairing code it verified."""
     return normalize_agent_device_id(session.pairing_code) == normalize_agent_device_id(device_id)
-
-
-def _manual_terminal_check(command: object) -> dict | None:
-    """Both pairing routes are the phone's manual terminal: the user's own
-    shell line, typo-guarded here, labelled origin "human" on the wire and
-    granted on the laptop. Returns the typed error to answer with, or None."""
-    from jarvis.security.command_policy import assess_human_command
-
-    if not isinstance(command, str) or not command.strip():
-        return protocol.failure(protocol.INVALID_REQUEST, "command is required")
-    decision = assess_human_command(command)
-    if not decision.allowed:
-        audit_log(
-            "pairing_execute_blocked",
-            pairing_code=None,
-            detail={"command": command, "reason": decision.reason, "origin": protocol.ORIGIN_HUMAN},
-            success=False,
-        )
-        return protocol.failure(protocol.REJECTED_COMMAND, decision.reason or "Command not allowed")
-    return None
 
 
 class PairingManager:
@@ -314,7 +295,9 @@ async def execute_on_device(
             detail="This phone session is not paired with that device"
         )
 
-    refused = _manual_terminal_check(request.command)
+    refused = manual_terminal_check(
+        request.command, blocked_as="pairing_execute_blocked", device=device_id,
+    )
     if refused:
         return refused
 
@@ -419,7 +402,9 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
                     })
                     continue
 
-                refused = _manual_terminal_check(command)
+                refused = manual_terminal_check(
+                    command, blocked_as="pairing_execute_blocked", device=device_id,
+                )
                 if refused:
                     await websocket.send_json({
                         "type": "command_response", "request_id": request_id, **refused,

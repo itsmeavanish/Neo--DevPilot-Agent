@@ -30,12 +30,14 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, WebSocketDisconnect, WebSocket
 from pydantic import BaseModel, Field
 
+from jarvis.api.manual_terminal import manual_terminal_check
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
 from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT
 from jarvis.devices import device_credentials, protocol
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
 from jarvis.security import hmac_auth
+from jarvis.security.audit import audit_log
 
 logger = get_logger("jarvis.api.agent_ws")
 
@@ -54,8 +56,6 @@ async def _deny_registration(
 ) -> None:
     """Refuse a handshake the same way every time: audit it, tell the agent
     why (typed `registration_denied`), close 1008."""
-    from jarvis.security.audit import audit_log
-
     audit_log(
         "agent_registration_denied",
         pairing_code=device_id,
@@ -117,8 +117,6 @@ async def agent_websocket_endpoint(websocket: WebSocket, device_id: str):
 
         # Gate 3: device credential. A known (already-enrolled) device must
         # present the token it was issued at enrollment.
-        from jarvis.security.audit import audit_log
-
         fresh_device_token = None
         try:
             if device_credentials.known(did):
@@ -273,32 +271,22 @@ async def execute_on_agent(device_id: str, request: dict):
 
     Trust model: the command comes from the user's own phone terminal, so
     shell semantics are kept and the line is sent as typed — labelled
-    origin "human" — after the catastrophic-typo guard. The laptop then
-    requires its `manual_terminal` grant and logs it as human.
-    (Agent/LLM-generated commands go through the strict argv policy in
-    run_paired_command instead.)
+    origin "human" — after the one gate every manual-terminal route calls
+    (`manual_terminal_check`). The laptop then requires its
+    `manual_terminal` grant and logs it as human. (Agent/LLM-generated
+    commands go through the strict argv policy in run_paired_command instead.)
     """
-    from jarvis.security.command_policy import assess_human_command
-    from jarvis.security.audit import audit_log
-
     registry = get_agent_registry()
 
     command = request.get("command")
     timeout = protocol.clamp_timeout(request.get("timeout"), DEFAULT_COMMAND_TIMEOUT)
     cwd = request.get("cwd")
 
-    if not command or not isinstance(command, str):
-        return protocol.failure(protocol.INVALID_REQUEST, "command is required")
-
-    decision = assess_human_command(command)
-    if not decision.allowed:
-        audit_log(
-            "direct_execute_blocked",
-            pairing_code=device_id,
-            detail={"command": command, "reason": decision.reason, "origin": protocol.ORIGIN_HUMAN},
-            success=False,
-        )
-        return protocol.failure(protocol.REJECTED_COMMAND, decision.reason or "Command not allowed")
+    refused = manual_terminal_check(
+        command, blocked_as="direct_execute_blocked", device=device_id.strip().upper(),
+    )
+    if refused:
+        return refused
 
     result = await registry.send_command_to_agent(
         device_id.strip().upper(),

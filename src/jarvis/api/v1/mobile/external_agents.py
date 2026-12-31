@@ -32,14 +32,6 @@ logger = get_logger("jarvis.api.mobile.external_agents")
 _REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-def _laptop_refusal(result: dict) -> Optional[str]:
-    """What the laptop said when it refused to run a command, else None — one
-    of the typed refusals it answers before running anything."""
-    if result.get("error_type") in protocol.LAPTOP_REFUSALS:
-        return result.get("error") or "The laptop refused this command."
-    return None
-
-
 def _not_installed(result: dict) -> bool:
     """The program is not on the laptop at all."""
     if result.get("error_type") == "spawn_failed":
@@ -117,7 +109,7 @@ async def claude_code_stream(request: ClaudeCodeRequest):
 
             # Step 1: the CLI is there — and the laptop is willing to run it.
             check = await registry.send_argv_to_agent(code, ["claude", "--version"], cwd=workspace, timeout=15)
-            refusal = _laptop_refusal(check)
+            refusal = protocol.laptop_refusal(check)
             if refusal:
                 yield sse_frame({"type": "error", "content": refusal})
                 yield "data: [DONE]\n\n"
@@ -304,7 +296,7 @@ async def run_jules_agent(request: JulesRequest):
 
         # Is the GitHub CLI there — and is the laptop willing to run it?
         gh_check = await registry.send_argv_to_agent(code, ["gh", "--version"], cwd=workspace, timeout=15)
-        refusal = _laptop_refusal(gh_check)
+        refusal = protocol.laptop_refusal(gh_check)
         if refusal:
             return JulesResponse(success=False, message=refusal)
         if _not_installed(gh_check) or gh_check.get("exit_code", 1) != 0:
@@ -320,7 +312,7 @@ async def run_jules_agent(request: JulesRequest):
                 code, ["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
                 cwd=workspace, timeout=15,
             )
-            refusal = _laptop_refusal(view)
+            refusal = protocol.laptop_refusal(view)
             if refusal:
                 return JulesResponse(success=False, message=refusal)
             repo = (view.get("stdout") or "").strip()
@@ -339,7 +331,7 @@ async def run_jules_agent(request: JulesRequest):
         assignee = (request.assignee or "").strip()
         fallback_note = ""
         result = await _create_issue(registry, code, workspace, repo, title, body, assignee)
-        refusal = _laptop_refusal(result)
+        refusal = protocol.laptop_refusal(result)
         if refusal:
             return JulesResponse(success=False, message=refusal)
 
@@ -348,7 +340,7 @@ async def run_jules_agent(request: JulesRequest):
         if exit_code != 0 and assignee and _is_assignee_error(stderr):
             logger.warning("Jules assignee '%s' failed (%s); retrying without assignee", assignee, stderr[:160])
             result = await _create_issue(registry, code, workspace, repo, title, body, "")
-            refusal = _laptop_refusal(result)
+            refusal = protocol.laptop_refusal(result)
             if refusal:
                 return JulesResponse(success=False, message=refusal)
             exit_code = result.get("exit_code", 1)

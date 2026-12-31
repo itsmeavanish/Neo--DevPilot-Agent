@@ -338,3 +338,34 @@ class TestManualTerminalRoute:
         )
         assert blocked["success"] is False and blocked["error_type"] == "rejected_command"
         assert len(ws.sent) == 1
+
+    @pytest.mark.parametrize(
+        ("line", "error_type"),
+        [
+            pytest.param("   ", "invalid_request", id="whitespace-only"),
+            pytest.param("", "invalid_request", id="empty"),
+            pytest.param("format c: quick", "rejected_command", id="catastrophic-typo"),
+            pytest.param("rm -rf /", "rejected_command", id="another-one"),
+        ],
+    )
+    async def test_both_routes_answer_a_bad_line_alike(self, no_admin_key, monkeypatch, line, error_type):
+        """O. Each route had a copy of the gate and they had drifted: the
+        direct route accepted a whitespace-only line. One gate now, so the
+        same line gets the same typed answer everywhere, and nothing is sent."""
+        from jarvis.api.v1 import agent_ws, pairing
+
+        manager = pairing.get_pairing_manager()
+        code, phone_id = manager.generate_pairing_code()
+        assert manager.verify_pairing_code(code) == phone_id
+        reg, ws = await _registered(device_id=code)
+        monkeypatch.setattr(agent_ws, "get_agent_registry", lambda: reg)
+        monkeypatch.setattr(pairing, "get_agent_registry", lambda: reg)
+
+        direct = await agent_ws.execute_on_agent(code, {"command": line})
+        via_pairing = await pairing.execute_on_device(
+            code, pairing.ExecuteCommandRequest(device_id=code, command=line, timeout=3), phone_id,
+        )
+
+        assert direct["error_type"] == error_type, direct
+        assert via_pairing["error_type"] == error_type, via_pairing
+        assert ws.sent == []

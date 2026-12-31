@@ -54,12 +54,13 @@ async def get_github_auth_status(workspace_root: str | None = None):
         agent = agents[0]
         cwd = (workspace_root or "").strip() or None
         res = await reg.send_argv_to_agent(agent.device_id, ["gh", "auth", "token"], cwd=cwd, timeout=10)
-        if res.get("error_type") in protocol.LAPTOP_REFUSALS:
+        refused = protocol.laptop_refusal(res)
+        if refused:
             # Not granted, no approved folder, or no cwd at all: the laptop has
             # already said exactly what to do about it, for that laptop.
             return GitHubAuthStatus(
                 authenticated=False,
-                message=res.get("error") or "The paired laptop refused to run gh.",
+                message=refused,
                 has_token=False,
             )
         if res.get("success") and res.get("stdout"):
