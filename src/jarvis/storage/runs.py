@@ -640,7 +640,7 @@ class RunRepository:
         events, approvals and receipts, and return how many went.
 
         The clock is `updated_at` — moved by every event, receipt, approval
-        and status change — so a run still in progress is never pruned, a
+        and status change — so a run that is still moving is never pruned, a
         finished one goes `older_than` after it finished, and one that was
         abandoned (never started, or its stream died) goes too, whatever its
         status. Strictly older: a run at exactly the boundary is kept.

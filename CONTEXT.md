@@ -99,7 +99,10 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   Run, and its Event log is written once.
 - **Run retention** — how long a Run is kept after the last thing that happened
   to it (`JARVIS_RUN_RETENTION_DAYS`, 30 by default), then deleted together with
-  its Events, Approvals and Receipts. A Run still in progress is never pruned.
+  its Events, Approvals and Receipts. The clock is the last change, not the
+  status: a Run that is still moving is never pruned, and one that stopped
+  without finishing — never started, or its stream died — is pruned whatever
+  its status says.
 
 ## LLM
 
