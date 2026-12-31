@@ -2073,6 +2073,9 @@ _GIT_TAIL = re.compile(r"(?i)\.git(?:[\\/]|$)")
 # it is called — `git init --separate-git-dir=<dir>` makes one that is not
 # `.git` — and of nothing else a project keeps.
 _GIT_DIR_MARKERS = ("HEAD", "objects", "refs")
+# Windows on a name it cannot hold at all (`https:` as a directory, a path too
+# long): it names nothing, like a missing one.
+_WIN_NAMES_NOTHING = frozenset({123, 161, 206})  # INVALID_NAME, BAD_PATHNAME, FILENAME_EXCED_RANGE
 
 
 def _git_directory_message(path: str) -> str:
@@ -2094,14 +2097,19 @@ def _git_config_message(path: str) -> str:
 
 
 def _is_git_directory(folder: str) -> bool:
-    """`folder` by its contents. An OSError other than "nothing by that name"
-    is not caught: a folder the filesystem will not speak of is not thereby
-    not git's, and the caller fails closed on it."""
+    """`folder` by its contents. Only "nothing by that name" says "not git's"
+    — a name the filesystem cannot hold included. Any other OSError is not
+    caught: a folder the filesystem will not speak of is not thereby not
+    git's, and the caller fails closed on it."""
     try:
         for name in _GIT_DIR_MARKERS:
             os.stat(os.path.join(folder, name))
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as e:
+        if getattr(e, "winerror", None) in _WIN_NAMES_NOTHING:
+            return False
+        raise
     return True
 
 
@@ -2490,9 +2498,14 @@ def _resolve_program(name: str) -> "str | None":
     file planted wherever the agent happened to start ran as the real one,
     and that directory is often one the model can write. None when no entry
     has the program.
+
+    On Windows the PATHEXT forms are tried before the bare name, as cmd.exe
+    and `shutil.which` do: npm, code and the rest ship a POSIX shell script
+    next to their `.cmd` shim under the same name, and the bare name is that
+    script — which Windows cannot run.
     """
     lower = name.lower()
-    names = [name] + [name + ext for ext in _program_extensions() if not lower.endswith(ext.lower())]
+    names = [name + ext for ext in _program_extensions() if not lower.endswith(ext.lower())] + [name]
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         directory = entry.strip().strip('"')
         if not directory or not os.path.isabs(directory):

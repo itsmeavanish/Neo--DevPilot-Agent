@@ -616,6 +616,24 @@ class TestAgentChannel:
         assert laptop.mod._resolve_program("where") is None
         assert laptop.mod._resolve_program("no-such-program") is None
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="PATHEXT is Windows'")
+    async def test_the_patiext_forms_are_tried_before_the_bare_name(self, laptop, approved_work, monkeypatch):
+        """npm, code and the rest ship a POSIX shell script next to their
+        `.cmd` shim, under the same name. The bare name was tried first in
+        each directory, so Windows was handed the script — "not a valid Win32
+        application" for every `npm` and `code` on the agent channel. cmd.exe
+        and `shutil.which` try PATHEXT first; so does this."""
+        bin_dir = laptop.tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "echo").write_text("#!/usr/bin/env bash\n", encoding="ascii")
+        (bin_dir / "echo.cmd").write_text("@echo %*\r\n", encoding="ascii")
+        monkeypatch.setenv("PATH", str(bin_dir))
+
+        assert os.path.normcase(laptop.mod._resolve_program("echo")) == os.path.normcase(str(bin_dir / "echo.cmd"))
+        assert os.path.normcase(laptop.mod._resolve_program("echo.cmd")) == os.path.normcase(str(bin_dir / "echo.cmd"))
+        result = await laptop.ask("execute", **_agent_frame(["echo", "hello world"], cwd=approved_work))
+        assert result["success"] is True and "hello world" in result["stdout"], result
+
     async def test_an_argument_with_a_double_quote_is_refused_for_a_cmd_shim(
         self, laptop, approved_work, monkeypatch
     ):
@@ -1814,6 +1832,14 @@ class TestGitOwnDirectoryIsProtected:
         assert around["success"] is True, around
         assert not [hit for hit in around["results"] if "SECRET" in hit["content"]], around["results"]
         assert not [hit for hit in around["results"] if os.path.normcase(hit["file"]).endswith(os.path.normcase(".git/config"))]
+
+    async def test_an_argument_that_names_nothing_is_no_reason_to_refuse(self, laptop, repo, no_spawn):
+        """Every argument is taken as a path, and most are not one: a URL,
+        a branch, a message. A name the filesystem cannot hold is "nothing by
+        that name" — not "cannot tell", which would refuse the command."""
+        for argv in (["curl", "-o", "out.txt", "https://h/x"], ["git", "clone", "https://h/r.git"], ["git", "log", "--oneline"]):
+            result = await laptop.ask("execute", **_agent_frame(argv, cwd=repo))
+            assert result["error_type"] != "protected_path", (argv, result)
 
     async def test_the_manual_terminal_is_not_affected(self, laptop, repo):
         laptop.cli("--grant", "manual_terminal")
