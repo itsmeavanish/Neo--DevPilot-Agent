@@ -468,30 +468,91 @@ class TestTheSendPathIsGated:
         assert json.loads(agent.websocket.frames[0])["seq"] == 2
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# One writer per socket
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: Every method a WebSocket (or a raw socket) writes with.
+SEND_METHODS = frozenset({"send", "send_text", "send_bytes", "send_binary", "send_json", "send_str"})
+
+#: The only socket writes in the Backend, by module (from src/jarvis) and
+#: method. `AgentRegistry.send_frame` sends every frame to a laptop; the two
+#: handshake frames in agent_ws.py are necessarily unsigned — they are what
+#: carries the secret, and they are protected by the Admin key, the device
+#: token and TLS instead; pairing.py writes to the PHONE's socket.
+ALLOWED_SOCKET_WRITES = {
+    "devices/agent_registry.py": {"send_text": 1},
+    "api/v1/agent_ws.py": {"send_text": 2},
+    "api/v1/pairing.py": {"send_json": 6},
+}
+
+
+def socket_writes(tree: ast.AST) -> dict[str, int]:
+    """Every call to a socket's send method in `tree`, counted by method —
+    whatever the receiver is called, and whatever the argument looks like.
+    (`send_text(json.dumps(…))` was all an earlier guard looked for; `.send(…)`
+    and `.send_bytes(…)` went past it.)"""
+    counts: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in SEND_METHODS:
+            counts[node.func.attr] = counts.get(node.func.attr, 0) + 1
+    return counts
+
+
+def stray_socket_writes(modules: dict[str, ast.AST]) -> dict[str, dict[str, int]]:
+    """`modules` (path from src/jarvis → tree) reduced to the writes the
+    allow-list above does not name: by module, method and count."""
+    strays = {}
+    for path, tree in modules.items():
+        counts = socket_writes(tree)
+        allowed = ALLOWED_SOCKET_WRITES.get(path, {})
+        extra = {method: count for method, count in counts.items() if count != allowed.get(method)}
+        if extra:
+            strays[path] = extra
+    return strays
+
+
 class TestOnlyTheRegistryWritesToAnAgentSocket:
     def test_no_other_module_can_put_a_frame_on_an_agent_socket(self):
-        """`AgentRegistry.send_frame` is the only writer. The two exceptions
-        are the handshake frames in agent_ws.py — `registered` and
-        `registration_denied` are necessarily unsigned: they are what carries
-        the secret, and they are protected by the Admin key, the device token
-        and TLS instead."""
+        """`AgentRegistry.send_frame` is the only writer to a laptop."""
         src = REPO_ROOT / "src" / "jarvis"
-        writers: dict[str, int] = {}
-        for path in tracked_files("src/jarvis", suffixes={".py"}):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            hits = [
-                node for node in ast.walk(tree)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute) and node.func.attr == "send_text"
-                and node.args and isinstance(node.args[0], ast.Call)
-                and isinstance(node.args[0].func, ast.Attribute) and node.args[0].func.attr == "dumps"
-            ]
-            if hits:
-                writers[path.relative_to(src).as_posix()] = len(hits)
+        modules = {
+            path.relative_to(src).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
+            for path in tracked_files("src/jarvis", suffixes={".py"})
+        }
 
-        assert writers == {
-            "devices/agent_registry.py": 1,
-            "api/v1/agent_ws.py": 2,
+        assert stray_socket_writes(modules) == {}
+
+    def test_the_guard_sees_every_send_method(self):
+        """Q. A fixture module with a forbidden call in every shape a socket
+        can be written in — all caught; what is no socket write is not."""
+        fixture = (
+            "async def smuggle(ws, frame, raw, queue):\n"
+            "    await ws.send(json.dumps(frame))\n"
+            "    await ws.send_bytes(raw)\n"
+            "    await ws.send_json(frame)\n"
+            "    await ws.send_text('not even json')\n"
+            "    await ws.send_binary(raw)\n"
+            "    await ws.send_str('x')\n"
+            "    laptop.websocket.send_text(frame)\n"     # no await, no json: still a write
+            "    queue.put_nowait(frame)\n"
+            "    await send_frame(ws, frame)\n"
+        )
+
+        everything = {
+            "send": 1, "send_bytes": 1, "send_json": 1, "send_text": 2, "send_binary": 1, "send_str": 1,
+        }
+        assert socket_writes(ast.parse(fixture)) == everything
+        # Where it matters: the same module planted anywhere in the Backend is
+        # caught, method by method ...
+        assert stray_socket_writes({"api/v1/mobile/git.py": ast.parse(fixture)}) == {"api/v1/mobile/git.py": everything}
+        # ... and under an allowed name, only what the allowance names passes.
+        assert stray_socket_writes({"api/v1/agent_ws.py": ast.parse(fixture)}) == {
+            "api/v1/agent_ws.py": {method: count for method, count in everything.items() if method != "send_text"},
+        }
+        assert stray_socket_writes({"api/v1/agent_ws.py": ast.parse("await ws.send_text('a')\nawait ws.send_text('b')")}) == {}
+        assert stray_socket_writes({"api/v1/agent_ws.py": ast.parse("await ws.send_text('a')")}) == {
+            "api/v1/agent_ws.py": {"send_text": 1},
         }
 
 
