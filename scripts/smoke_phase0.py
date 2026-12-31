@@ -1,13 +1,18 @@
 """
-Phase 0 smoke: boot the real app, drive the new agent-handshake over a real
-WebSocket, and prove the security gates + command round-trip work end to end.
+Phase 0 smoke: boot the real app, drive the agent handshake over a real
+WebSocket as a protocol-4 Laptop Agent, and prove the security gates + the
+command round-trip work end to end on the signed, sequenced transport.
 Run from anywhere: python scripts/smoke_phase0.py
 
 Not part of the pytest suite: it boots a real server on port 8907 and writes
-to the repo's gitignored data/ directory.
+to the repo's gitignored data/ directory. Like any standalone script it does
+NOT get the test suite's HOME redirect — point HOME and USERPROFILE at a
+scratch directory before running it, or the app's startup will touch the
+real ~/.jarvis (see tests/conftest.py and AGENTS.md, #50).
 """
 
 import asyncio
+import importlib.util
 import json
 import subprocess
 import sys
@@ -21,6 +26,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PORT = 8907
 BASE = f"http://127.0.0.1:{PORT}"
 WS = f"ws://127.0.0.1:{PORT}/api/v1/ws/agents/SMOKE01"
+
+
+def load_hmac_auth():
+    """The Backend's own signer and verifier, loaded by file path. The module
+    imports nothing else from the package, so this pulls in none of the app's
+    import-time configuration — and a smoke agent that signs with the very code
+    the server verifies with cannot drift from it."""
+    spec = importlib.util.spec_from_file_location(
+        "smoke_hmac_auth", REPO_ROOT / "src" / "jarvis" / "security" / "hmac_auth.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def http(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -40,30 +58,36 @@ def http(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
 async def agent_flow():
     import websockets
 
+    hmac_auth = load_hmac_auth()
+
     async def register(url: str, msg: dict) -> dict:
         async with websockets.connect(url, open_timeout=10) as ws:
             await ws.send(json.dumps(msg))
             return json.loads(await asyncio.wait_for(ws.recv(), 10))
 
-    # Protocol-3 register: version, agent version and declared capabilities.
+    # Protocol-4 register: version, agent version and declared capabilities.
+    # The handshake frames are the only unsigned ones on the connection.
     reg = {
         "type": "register", "hostname": "SMOKE-LAPTOP", "platform": "Windows",
-        "protocol_version": 3, "agent_version": "smoke",
+        "protocol_version": 4, "agent_version": "smoke-4.0.0",
         "capabilities": ["ping", "execute"],
     }
 
     # 1. Fresh enrollment → registered + device_token issued
     r1 = await register(WS, reg)
     assert r1.get("type") == "registered", r1
+    assert r1.get("protocol_version") == 4, r1
     assert r1.get("capabilities") == ["execute", "ping"], r1
+    assert r1.get("hmac_secret"), "a registered agent is issued a session secret"
     token = r1.get("device_token")
     assert token, "fresh enrollment must issue a device token"
-    print("PASS fresh enrollment issued device token")
+    print("PASS fresh enrollment issued device token (protocol 4, session secret issued)")
 
     # 2. Reconnect WITH token → registered, token not reissued
     r2 = await register(WS, {**reg, "device_token": token})
     assert r2.get("type") == "registered", r2
     assert "device_token" not in r2, "token must not be reissued"
+    assert r2.get("hmac_secret") != r1.get("hmac_secret"), "each session has its own secret"
     print("PASS reconnect with token accepted")
 
     # 3. Hijack attempt with bare code → denied
@@ -75,11 +99,14 @@ async def agent_flow():
     #    (simulated here by the credential store persisting across this
     #    process; step 2 already proved re-verification)
 
-    # 5. Command round-trip: phone (HTTP) → server → agent (WS) → back
+    # 5. Command round-trip: phone (HTTP) → server → agent (WS) → back,
+    #    on the signed, sequenced transport.
     async with websockets.connect(WS, open_timeout=10) as ws:
         await ws.send(json.dumps({**reg, "device_token": token}))
         hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
         assert hello.get("type") == "registered", hello
+        # Everything after `registered` is signed with the secret it issued.
+        secret = hello["hmac_secret"]
 
         loop = asyncio.get_running_loop()
         phone_task = loop.run_in_executor(
@@ -90,18 +117,42 @@ async def agent_flow():
         # Agent side: receive the execute request and reply like the real agent
         msg = json.loads(await asyncio.wait_for(ws.recv(), 20))
         assert msg.get("type") == "execute", msg
+        # The server's frame is signed with the secret it issued and numbered 1
+        # — the first frame of the session — and, protocol 4, names its channel.
+        verdict = hmac_auth.verify_frame(msg, secret, last_seq=0)
+        assert isinstance(verdict, hmac_auth.FrameAccepted) and verdict.seq == 1, verdict
+        assert msg.get("origin") == "human", msg
+        assert msg.get("command") == "echo smoke_ok", msg
+        print("PASS execute frame to the agent is signed and sequenced (seq 1), origin human")
+
+        # An answer that is not signed is dropped by the inbound gate and
+        # counted; the request stays pending. Only the signed, sequenced
+        # answer resolves it — so the phone sees "smoke_ok", never "spoofed".
         await ws.send(json.dumps({
+            "type": "result",
+            "request_id": msg["request_id"],
+            "success": True,
+            "stdout": "spoofed\n",
+            "stderr": "",
+            "exit_code": 0,
+        }))
+        reply = hmac_auth.sign_message({
             "type": "result",
             "request_id": msg["request_id"],
             "success": True,
             "stdout": "smoke_ok\n",
             "stderr": "",
             "exit_code": 0,
-        }))
+        }, secret, seq=1)
+        await ws.send(json.dumps(reply))
         status, body = await phone_task
         assert status == 200 and body.get("success"), (status, body)
-        assert "smoke_ok" in body.get("stdout", ""), body
-        print("PASS execute round-trip phone→server→agent→phone:", body["stdout"].strip())
+        assert body.get("stdout") == "smoke_ok\n", body
+        # While the socket is still open: a closed one is unregistered.
+        s, listed = http("GET", "/api/v1/ws/agents/SMOKE01")
+        assert s == 200 and listed["agent"].get("rejected_frames") == {"unsigned": 1}, listed
+        print("PASS unsigned answer dropped and counted; signed answer completed:",
+              body["stdout"].strip())
 
 
 def main():
