@@ -2255,7 +2255,72 @@ def _check_agent_argv(argv, current: frozenset) -> list:
             f"Rejected: '{base}' is not in the agent command allow-list. "
             "Programs that run code (python, node, npm, ...) are a grant of their own: --grant run_code"
         ))
+    if base == "git":
+        reason = _git_refusal(argv)
+        if reason:
+            raise _Refused(ERR_REJECTED_COMMAND, "Rejected: " + reason)
     return list(argv)
+
+
+# git can be pointed at a program of the caller's choosing through its own
+# arguments. The Backend's tables (security/command_policy.py), mirrored:
+# tests/test_agent_enforcement.py runs one table through both.
+GIT_REFUSED_OPTIONS = (
+    "-c", "--config-env",               # configuration on the command line
+    "-C", "--git-dir", "--work-tree",   # another directory, another repository
+    "--exec-path", "--upload-pack", "--receive-pack",
+)
+GIT_REFUSED_SUBCOMMANDS = frozenset({"difftool", "mergetool", "filter-branch"})
+GIT_CONFIG_REFUSED_PREFIXES = ("alias.",)
+GIT_CONFIG_REFUSED_SUFFIXES = (
+    "command", "fsmonitor", "pager", "editor", "helper", "external",
+    "driver", "smudge", "clean", "hookspath", "askpass", "gitproxy",
+)
+GIT_REFUSED_PAIRS = frozenset({("bisect", "run"), ("rebase", "--exec"), ("rebase", "-x")})
+GIT_REFUSED_VALUE_PREFIXES = ("ext::",)
+
+
+def _git_option_refused(argument: str) -> bool:
+    for option in GIT_REFUSED_OPTIONS:
+        if argument == option or argument.startswith(option + "="):
+            return True
+        if len(option) == 2 and argument.startswith(option) and not argument.startswith("--"):
+            return True
+    return False
+
+
+def _git_refusal(argv: list) -> "str | None":
+    """Why this git argv is refused on the agent channel, or None."""
+    args = [item for item in argv[1:] if isinstance(item, str)]
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        if _git_option_refused(args[index]):
+            return (
+                f"git's '{args[index].split('=', 1)[0][:24]}' names configuration, a program "
+                "or another repository, and git runs whatever it is pointed at. "
+                "Use the laptop's own configuration."
+            )
+        index += 1
+    subcommand = args[index] if index < len(args) else ""
+    after = args[index + 1:]
+    if subcommand in GIT_REFUSED_SUBCOMMANDS:
+        return (
+            f"'git {subcommand}' runs whatever tool, command or filter it is "
+            "configured with. It is not run on the agent channel."
+        )
+    if subcommand == "config":
+        key = next((item for item in after if not item.startswith("-")), "")
+        folded = key.lower().replace("_", "-")
+        if folded.startswith(GIT_CONFIG_REFUSED_PREFIXES) or folded.endswith(GIT_CONFIG_REFUSED_SUFFIXES):
+            return (
+                f"'git config {key[:40]}' names a setting through which git runs a program. "
+                "Only the laptop user sets those."
+            )
+    if any(subcommand == first and item.split("=", 1)[0] == second for first, second in GIT_REFUSED_PAIRS for item in after):
+        return f"'git {subcommand} ...' runs a command of yours on every step. It is not run on the agent channel."
+    if any(item.startswith(GIT_REFUSED_VALUE_PREFIXES) for item in args):
+        return "An 'ext::' URL is a command: git runs what follows it. Clone, fetch and push a real URL."
+    return None
 
 
 def _program_extensions() -> "tuple[str, ...]":

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_command_policy import GIT_ALLOWED, GIT_REFUSED
 from tests.test_phase1_reliability import load_agent_module
 from tests.wire import SigningPeer
 
@@ -1223,6 +1224,26 @@ class TestCommandPolicyMirror:
         assert laptop.mod.AGENT_GRANT_GATED == command_policy.LAPTOP_GRANT_GATED
         this_os = "windows" if sys.platform == "win32" else "posix"
         assert laptop.mod.METACHARS == command_policy.shell_metacharacters(this_os)
+        for rules in ("GIT_REFUSED_OPTIONS", "GIT_REFUSED_SUBCOMMANDS", "GIT_CONFIG_REFUSED_PREFIXES",
+                      "GIT_CONFIG_REFUSED_SUFFIXES", "GIT_REFUSED_VALUE_PREFIXES"):
+            assert getattr(laptop.mod, rules) == getattr(command_policy, rules), rules
+
+
+class TestGitOnTheLaptop:
+    """P. The table the Backend is judged by, through the real agent: what
+    it refuses is refused here too, and what a session needs passes."""
+
+    @pytest.mark.parametrize("argv", GIT_REFUSED)
+    async def test_refused(self, laptop, approved_work, argv):
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["error_type"] == "rejected_command", (argv, result)
+        assert "git" in result["error"].lower()
+
+    @pytest.mark.parametrize("argv", GIT_ALLOWED)
+    async def test_what_a_session_needs_reaches_the_program(self, laptop, approved_work, monkeypatch, argv):
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda name: None)
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["error_type"] == "spawn_failed", (argv, result)
 
     @pytest.mark.parametrize("program", ["gh", "claude"])
     async def test_an_external_agent_cli_runs_only_with_its_grant(self, laptop, approved_work, program):

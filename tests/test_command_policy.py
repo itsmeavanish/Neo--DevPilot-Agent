@@ -211,6 +211,61 @@ class TestArgvIsJudgedLikeACommandString:
         assert not decision.allowed and parsed is None
         assert decision.reason
 
+
+# git can be pointed at a program of the caller's choosing through its own
+# arguments. One table, judged on the server and on the laptop alike
+# (tests/test_agent_enforcement.py runs it through the real agent). No row
+# holds shell syntax: the metacharacter screen would refuse it first, and
+# the row would pass without any git rule.
+GIT_REFUSED = [
+    pytest.param(["git", "-c", "core.pager=whoami", "log"], id="config-on-the-command-line"),
+    pytest.param(["git", "-ccore.pager=whoami", "log"], id="config-attached"),
+    pytest.param(["git", "-C", "C:/elsewhere", "log"], id="another-directory"),
+    pytest.param(["git", "--git-dir=C:/elsewhere/.git", "log"], id="another-repository"),
+    pytest.param(["git", "--exec-path=.", "status"], id="exec-path"),
+    pytest.param(["git", "--upload-pack=whoami", "fetch", "u"], id="upload-pack"),
+    pytest.param(["git", "--config-env=core.editor=X", "status"], id="config-env"),
+    pytest.param(["git", "config", "alias.st", "status"], id="config-alias"),
+    pytest.param(["git", "config", "core.fsmonitor", "evil"], id="config-fsmonitor"),
+    pytest.param(["git", "config", "core.pager", "evil"], id="config-pager"),
+    pytest.param(["git", "config", "credential.helper", "evil"], id="config-credential-helper"),
+    pytest.param(["git", "config", "--add", "core.sshCommand", "evil"], id="config-ssh-command"),
+    pytest.param(["git", "bisect", "run", "whoami"], id="bisect-run"),
+    pytest.param(["git", "rebase", "--exec", "whoami"], id="rebase-exec"),
+    pytest.param(["git", "difftool", "--extcmd=whoami"], id="difftool"),
+    pytest.param(["git", "mergetool", "-t", "evil"], id="mergetool"),
+    pytest.param(["git", "filter-branch", "--tree-filter", "whoami"], id="filter-branch"),
+    pytest.param(["git", "clone", "ext::sh -c whoami"], id="ext-transport"),
+]
+GIT_ALLOWED = [
+    pytest.param(["git", "status", "-sb"], id="status"),
+    pytest.param(["git", "add", "-A"], id="add"),
+    pytest.param(["git", "commit", "-F", "-"], id="commit"),
+    pytest.param(["git", "push", "-u", "origin", "main"], id="push"),
+    pytest.param(["git", "pull"], id="pull"),
+    pytest.param(["git", "log", "--oneline", "-10"], id="log"),
+    pytest.param(["git", "config", "user.name"], id="config-read"),
+    pytest.param(["git", "config", "user.email", "a@b.c"], id="config-set-a-harmless-key"),
+    pytest.param(["git", "commit", "-m", "fix the pager layout"], id="an-ordinary-message"),
+    pytest.param(["git", "checkout", "-b", "alias-cleanup"], id="a-branch-named-like-a-key"),
+]
+
+
+class TestGitOnTheAgentChannel:
+    """P. The smallest acceptable version: git arguments through which git
+    runs a program, or goes to another repository, are refused."""
+
+    @pytest.mark.parametrize("argv", GIT_REFUSED)
+    def test_refused(self, argv):
+        decision, parsed = assess_agent_argv(argv)
+        assert not decision.allowed and parsed is None
+        assert decision.reason and "git" in decision.reason.lower(), decision.reason
+
+    @pytest.mark.parametrize("argv", GIT_ALLOWED)
+    def test_what_a_session_needs_still_passes(self, argv):
+        decision, parsed = assess_agent_argv(argv)
+        assert decision.allowed and parsed is not None, decision.reason
+
     @pytest.mark.parametrize("program", sorted(command_policy.LAPTOP_GRANT_GATED))
     def test_a_gated_program_passes_here_and_is_gated_on_the_laptop(self, program):
         """The Backend lets a grant-gated program through its allow-list;
