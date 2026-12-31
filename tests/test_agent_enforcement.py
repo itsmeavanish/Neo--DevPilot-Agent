@@ -1539,7 +1539,7 @@ class TestTheAgentsOwnDirectoryIsUnreachable:
             script = bin_dir / "rg"
             script.write_text(
                 f"#!{sys.executable}\n"
-                f"for path in {str(inside)!r}, {str(beside)!r}:\n    print(f'{path}:1:NEEDLE')\n",
+                f"for path in {str(inside)!r}, {str(beside)!r}:\n    print(path + ':1:NEEDLE')\n",
                 encoding="utf-8",
             )
             script.chmod(0o755)
