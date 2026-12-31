@@ -88,10 +88,9 @@ def leaky_tool(monkeypatch):
     tool_registry.unregister(LeakyTool.name)
 
 
-def _open(client) -> str:
-    response = client.post(
-        "/api/v1/runs", json={"device_id": DEVICE, "workspace": WORKSPACE, "intent": "show the service key"}
-    )
+def _open(client, **overrides) -> str:
+    body = {"device_id": DEVICE, "workspace": WORKSPACE, "intent": "show the service key"} | overrides
+    response = client.post("/api/v1/runs", json=body)
     assert response.status_code == 201, response.text
     return response.json()["id"]
 
@@ -180,10 +179,10 @@ class TestStreamRecordsIntoTheRun:
     def test_an_unknown_run_id_is_refused_before_the_stream_starts(self, client, no_admin_key, store, leaky_tool):
         response = client.post(
             "/project/ai/agent-stream",
-            json={"message": "show the service key", "max_steps": 4, "run_id": "no-such-run"},
+            json={"message": "show the service key", "max_steps": 4, "run_id": "no-such-run", "pairing_code": DEVICE},
         )
 
-        assert response.status_code == 404
+        assert _refusal(response) == (404, "run_not_found")
         assert "data:" not in response.text  # an HTTP error, not an SSE error frame
         assert store.list_runs() == []
 
@@ -196,10 +195,10 @@ class TestStreamRecordsIntoTheRun:
 
         response = client.post(
             "/project/ai/agent-stream",
-            json={"message": "show the service key", "max_steps": 4, "run_id": run_id},
+            json={"message": "show the service key", "max_steps": 4, "run_id": run_id, "pairing_code": DEVICE},
         )
 
-        assert response.status_code == 409
+        assert _refusal(response) == (409, "run_not_pending")
         assert _log(store, run_id) == first_log
 
     def test_a_stream_that_loses_the_race_records_nothing_into_the_winners_log(
@@ -236,6 +235,7 @@ class TestStreamRecordsIntoTheRun:
         )
 
         assert response.status_code == 409
+        assert response.json()["detail"]["error_type"] == "run_device_mismatch"
         assert store.get(run_id).status == "pending"  # untouched
 
     def test_when_the_loop_fails_the_run_is_finished_as_failed_and_says_why(
@@ -295,6 +295,81 @@ class TestStreamRecordsIntoTheRun:
 
 
 HEALTHY = ["run", "session", "thinking", "tool_call", "tool_result", "thinking", "token", "done"]
+
+
+def _refusal(response) -> tuple[int, str]:
+    """`(status, error_type)` of a request the endpoint refused before any
+    stream started — a typed reason, in the shape the store's errors use."""
+    return response.status_code, response.json()["detail"]["error_type"]
+
+
+class TestARunIsRecordedOnlyByTheStreamItBelongsTo:
+    """A run is one Device's, on one agent path. The ReAct stream may record
+    into it only when it is that Device's ReAct stream — the device is
+    identified the way the no-`run_id` path identifies it, by `pairing_code`.
+    Nothing is recorded on a refusal."""
+
+    def test_without_a_device_the_stream_cannot_say_whose_run_it_is(self, client, no_admin_key, store, leaky_tool):
+        run_id = _open(client)
+
+        response = client.post(
+            "/project/ai/agent-stream",
+            json={"message": "show the service key", "max_steps": 4, "run_id": run_id},
+        )
+
+        assert _refusal(response) == (400, "run_needs_device")
+        assert store.get(run_id).status == "pending"
+        assert _log(store, run_id) == []
+
+    def test_another_devices_run_is_refused_whatever_the_case_of_the_code(self, client, no_admin_key, store, leaky_tool):
+        run_id = _open(client)  # DEVICE's run
+
+        response = client.post(
+            "/project/ai/agent-stream",
+            json={"message": "show the service key", "max_steps": 4, "run_id": run_id, "pairing_code": " EF34GH "},
+        )
+
+        assert _refusal(response) == (409, "run_device_mismatch")
+        assert _log(store, run_id) == []
+
+    def test_the_same_device_in_any_case_is_its_own(self, client, no_admin_key, store, leaky_tool):
+        run_id = _open(client)
+
+        status, body = _stream(client, run_id=run_id, pairing_code=" ab12cd ")
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == HEALTHY
+        assert store.get(run_id).status == "completed"
+
+    def test_a_claude_runs_log_is_not_this_react_streams_to_write(self, client, no_admin_key, store, leaky_tool):
+        run_id = _open(client, agent_path="claude")
+
+        response = client.post(
+            "/project/ai/agent-stream",
+            json={"message": "show the service key", "max_steps": 4, "run_id": run_id, "pairing_code": DEVICE},
+        )
+
+        assert _refusal(response) == (409, "run_agent_path_mismatch")
+        assert store.get(run_id).status == "pending"
+
+    def test_every_refusal_before_the_stream_carries_a_typed_reason(self, client, no_admin_key, store, leaky_tool):
+        taken = _open(client)
+        _stream(client, run_id=taken)
+
+        unknown = client.post(
+            "/project/ai/agent-stream",
+            json={"message": "show the service key", "max_steps": 4, "run_id": "no-such-run", "pairing_code": DEVICE},
+        )
+        recorded_already = client.post(
+            "/project/ai/agent-stream",
+            json={"message": "show the service key", "max_steps": 4, "run_id": taken, "pairing_code": DEVICE},
+        )
+
+        assert _refusal(unknown) == (404, "run_not_found")
+        assert _refusal(recorded_already) == (409, "run_not_pending")
+        for response in (unknown, recorded_already):
+            detail = response.json()["detail"]
+            assert set(detail) == {"error_type", "error"} and detail["error"]  # machine-readable, and readable
 
 
 class TestTheStoreFailingDoesNotTakeTheStreamDown:
@@ -458,6 +533,7 @@ class TestTheStoreStaysOffTheEventLoop:
                     delivered = True
                     return {"type": "http.request", "body": json.dumps({
                         "message": "show the service key", "max_steps": 4, "run_id": run_id,
+                        "pairing_code": DEVICE,
                     }).encode(), "more_body": False}
                 await asyncio.Event().wait()  # never a disconnect: the phone is "there" until cancelled
 
@@ -541,6 +617,7 @@ class TestTheStoreStaysOffTheEventLoop:
                 delivered = True
                 return {"type": "http.request", "body": json.dumps({
                     "message": "show the service key", "max_steps": 4, "run_id": run_id,
+                    "pairing_code": DEVICE,
                 }).encode(), "more_body": False}
             await asyncio.Event().wait()  # never a disconnect: the phone is "there" until cancelled
 

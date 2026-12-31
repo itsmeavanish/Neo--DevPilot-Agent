@@ -14,7 +14,7 @@ frame. Every other frame is the same with or without a run (#30).
 
 import asyncio
 import sqlite3
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Literal, NoReturn
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -212,6 +212,7 @@ class _StepLog:
         a future: when the stream is cancelled mid-write nobody awaits that
         future, and an exception in it would only surface as loop noise.
         """
+
         def attempt():
             try:
                 return operation(self._run_id, *args, **kwargs)
@@ -231,24 +232,50 @@ class _StepLog:
         return outcome
 
 
+#: Why a request with a `run_id` was refused before its stream started. The
+#: machine-readable half of the refusal (`error_type`), beside `error`.
+RunRefusal = Literal[
+    "run_needs_device", "run_not_found", "run_device_mismatch", "run_agent_path_mismatch", "run_not_pending",
+]
+
+
+def _refuse(status: int, error_type: RunRefusal, error: str) -> NoReturn:
+    raise HTTPException(status_code=status, detail={"error_type": error_type, "error": error})
+
+
 def _recordable_run(request: AgentStreamRequest) -> Run:
     """
     The run this request may record into — or an HTTP error before the
-    stream starts, where it is still an HTTP error and not a frame.
+    stream starts, where it is still an HTTP error and not a frame, with a
+    typed reason.
 
-    Unknown: 404. Already recorded, or being recorded: 409 — a run's log is
-    written once, by the stream that started it. For another Device than the
-    one this stream drives: 409 — the log must not say laptop B did laptop
-    A's work.
+    A run is one Device's, on one agent path, and its log is written once.
+    This stream is the ReAct path, and the Device it drives is the one its
+    `pairing_code` names — the same way the no-`run_id` path finds it. So a
+    `run_id` needs a `pairing_code` (400), the run must be that Device's and
+    a ReAct run (409), and still waiting to be recorded (409).
     """
-    runs = RunRepository(default_database())
-    run = runs.get(request.run_id)
+    device = normalize_device_id(request.pairing_code)
+    if not device:
+        _refuse(
+            400, "run_needs_device",
+            "A run belongs to one Device: send pairing_code (the Device id) with run_id.",
+        )
+    run = RunRepository(default_database()).get(request.run_id)
     if run is None:
-        raise HTTPException(status_code=404, detail="No such run")
-    if request.pairing_code and normalize_device_id(request.pairing_code) != run.device_id:
-        raise HTTPException(status_code=409, detail=f"Run {run.id} belongs to device {run.device_id}")
+        _refuse(404, "run_not_found", "No such run")
+    if run.device_id != device:
+        _refuse(
+            409, "run_device_mismatch",
+            f"Run {run.id} belongs to device {run.device_id}, not {device}",
+        )
+    if run.agent_path != "react":
+        _refuse(
+            409, "run_agent_path_mismatch",
+            f"Run {run.id} is a {run.agent_path} run; this stream records ReAct runs",
+        )
     if run.status != "pending":
-        raise HTTPException(status_code=409, detail=f"Run {run.id} is already {run.status}; it is recorded once")
+        _refuse(409, "run_not_pending", f"Run {run.id} is already {run.status}; it is recorded once")
     return run
 
 
@@ -274,7 +301,7 @@ async def agent_stream(request: AgentStreamRequest):
     if request.max_steps < 1 or request.max_steps > 30:
         raise HTTPException(status_code=400, detail="max_steps must be between 1 and 30")
 
-    run = _recordable_run(request) if request.run_id else None
+    run = await asyncio.to_thread(_recordable_run, request) if request.run_id else None
 
     async def event_generator() -> AsyncIterator[str]:
         from jarvis.chat.history import get_or_create_session, get_session_history, add_messages
