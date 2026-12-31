@@ -17,7 +17,7 @@ from jarvis.tools.base import BaseTool, ToolResult
 from jarvis.tools.registry import tool_registry
 from jarvis.core.constants import RiskLevel, DEFAULT_COMMAND_TIMEOUT
 from jarvis.core.logging import get_logger
-from jarvis.devices.protocol import clamp_timeout, cwd_error
+from jarvis.devices.protocol import ORIGIN_AGENT, clamp_timeout, cwd_error
 from jarvis.execution_context import get_pairing_code, get_capabilities, get_workspace_root
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.security.command_policy import assess_agent_command
@@ -108,20 +108,22 @@ class RunPairedCommandTool(BaseTool):
         if parsed.base_command in ("curl", "wget") and "network" not in caps:
             return ToolResult.failure("Network commands require the network capability")
 
-        cwd, cwd_error = self._working_directory(parsed.cwd or params.get("cwd"))
-        if cwd_error:
+        cwd, bad_cwd = self._working_directory(parsed.cwd or params.get("cwd"))
+        if bad_cwd:
             audit_log(
                 "paired_shell_blocked",
                 pairing_code=code,
-                detail={"command": command, "reason": cwd_error},
+                detail={"command": command, "reason": bad_cwd},
                 success=False,
             )
-            return ToolResult.failure(cwd_error)
+            return ToolResult.failure(bad_cwd)
 
         audit_log(
             "paired_shell_exec",
             pairing_code=code,
-            detail={"argv": list(parsed.argv)[:32], "cwd": cwd, "risk": decision.risk, "origin": "agent"},
+            detail={
+                "argv": list(parsed.argv)[:32], "cwd": cwd, "risk": decision.risk, "origin": ORIGIN_AGENT,
+            },
             success=None,
         )
         try:

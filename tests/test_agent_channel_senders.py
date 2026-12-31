@@ -221,6 +221,50 @@ class TestGitHubAuthStatus:
         assert status.authenticated is False
         assert "grant" in status.message.lower()
 
+    @pytest.mark.parametrize(
+        ("error_type", "workspace", "what_the_laptop_said"),
+        [
+            (
+                "grant_required",
+                "C:\\code\\acme",
+                "Not granted on this laptop: the GitHub CLI (gh). The laptop user has to "
+                "allow it once, on this laptop:\n\n    python \"C:\\Users\\me\\.jarvis\\jarvis_agent.py\" "
+                "--grant github_cli",
+            ),
+            (
+                "workspace_not_approved",
+                None,
+                "An agent-channel command runs inside an approved root, and this request named "
+                "no working directory (cwd). Send an absolute cwd inside one.\n"
+                "Approved roots on this laptop:\n  (none)\n"
+                "Add one with: python \"C:\\Users\\me\\.jarvis\\jarvis_agent.py\" --allow \"C:\\path\\to\\project\"",
+            ),
+        ],
+        ids=["not-granted", "no-workspace"],
+    )
+    async def test_the_laptops_own_remediation_is_relayed_as_it_came(
+        self, monkeypatch, no_admin_key, error_type, workspace, what_the_laptop_said
+    ):
+        """Only the laptop knows its own paths and grants, so its refusal — the
+        exact command, for that laptop — is the message. Not a reworded one
+        with a relative path that would not run from everywhere."""
+        from jarvis.api.v1.mobile import git
+        saved = []
+        laptop = await _pair_laptop(
+            monkeypatch, _by_argv({tuple(GH_TOKEN): _refusal(error_type, what_the_laptop_said)}),
+        )
+        monkeypatch.setattr(git, "get_agent_registry", lambda: laptop.registry)
+        monkeypatch.setattr(git, "get_stored_github_token", lambda: None)
+        monkeypatch.setattr(git, "save_github_token", lambda tok, user: saved.append((tok, user)))
+
+        status = await git.get_github_auth_status(workspace)
+
+        assert status.authenticated is False and status.has_token is False
+        assert status.message == what_the_laptop_said
+        assert saved == []
+        # One request only: a refused `gh auth token` is not followed by `gh api user`.
+        assert [argv for _, argv, _ in _ran(laptop, in_workspace=False)] == [GH_TOKEN]
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # IDE quick actions: deterministic git, as argv
@@ -254,6 +298,8 @@ class TestIdeQuickActions:
         spec = parse_agent_intent("run git log --oneline & whoami")
         assert spec["argv"] == [] and spec["refused"]
         assert "shell syntax" in spec["refused"]
+        # The summary still names what was refused, so the phone can say so.
+        assert spec["summary"] == "git log --oneline & whoami"
 
     async def test_every_action_runs_as_argv_in_the_workspace(self, monkeypatch):
         from jarvis.api.ide_agent_actions import run_agent_action

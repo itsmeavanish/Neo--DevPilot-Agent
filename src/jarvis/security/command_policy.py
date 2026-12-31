@@ -84,8 +84,9 @@ AGENT_DENIED_INTERPRETERS = frozenset({
 LAPTOP_GRANT_GATED = {"claude": "claude_code", "gh": "github_cli"}
 
 # Characters that enable injection in cmd.exe or POSIX shells. Quotes are
-# NOT in this set: they are consumed as token delimiters by the parser and
-# re-emitted only by our own canonicalizer. The laptop carries the same sets.
+# NOT in this set: they are consumed as token delimiters by the parser, and
+# what reaches the laptop is the parsed argv — no string is ever rebuilt
+# from it. The laptop carries the same sets.
 _METACHARS_COMMON = set("&|;<>()\n\r\x00")
 _METACHARS_WINDOWS = _METACHARS_COMMON | set("%!^")
 _METACHARS_POSIX = _METACHARS_COMMON | set("$`")

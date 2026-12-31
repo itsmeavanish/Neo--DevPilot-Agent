@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from jarvis.api.sse import sse_frame
 from jarvis.core.logging import get_logger
+from jarvis.devices import protocol
 
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.external_agents")
@@ -30,13 +31,11 @@ logger = get_logger("jarvis.api.mobile.external_agents")
 #: `owner/repo`, strictly: it becomes a path segment of a GitHub API call.
 _REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-#: The laptop's refusals — the ones it answers before running anything.
-_LAPTOP_REFUSALS = ("grant_required", "workspace_not_approved", "rejected_command", "invalid_cwd")
-
 
 def _laptop_refusal(result: dict) -> Optional[str]:
-    """What the laptop said when it refused to run a command, else None."""
-    if result.get("error_type") in _LAPTOP_REFUSALS:
+    """What the laptop said when it refused to run a command, else None — one
+    of the typed refusals it answers before running anything."""
+    if result.get("error_type") in protocol.LAPTOP_REFUSALS:
         return result.get("error") or "The laptop refused this command."
     return None
 

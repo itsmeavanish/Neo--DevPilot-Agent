@@ -17,6 +17,7 @@ from .models import (
     GitHubTokenRequest,
     GitHubTokenResponse,
 )
+from jarvis.devices import protocol
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
 from jarvis.auth.github_token_store import (
@@ -55,13 +56,12 @@ async def get_github_auth_status(workspace_root: str | None = None):
         agent = agents[0]
         cwd = (workspace_root or "").strip() or None
         res = await reg.send_argv_to_agent(agent.device_id, ["gh", "auth", "token"], cwd=cwd, timeout=10)
-        if res.get("error_type") == "grant_required":
+        if res.get("error_type") in protocol.LAPTOP_REFUSALS:
+            # Not granted, no approved folder, or no cwd at all: the laptop has
+            # already said exactly what to do about it, for that laptop.
             return GitHubAuthStatus(
                 authenticated=False,
-                message=(
-                    "The GitHub CLI on the paired laptop is not granted. On that laptop run: "
-                    "python jarvis_agent.py --grant github_cli"
-                ),
+                message=res.get("error") or "The paired laptop refused to run gh.",
                 has_token=False,
             )
         if res.get("success") and res.get("stdout"):

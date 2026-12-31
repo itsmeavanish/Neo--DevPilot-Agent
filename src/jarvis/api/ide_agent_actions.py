@@ -103,7 +103,11 @@ def parse_agent_intent(intent: str) -> Optional[dict[str, Any]]:
                 return None
             decision, parsed = assess_agent_command(f"git {sub}", "windows")
             if not decision.allowed or parsed is None:
-                return _spec([], refused=decision.reason or "Command not allowed")
+                # Nothing here can run (a refused spec drops its argv); the step
+                # is only what the summary names as refused.
+                return _spec(
+                    [(["git", *sub.split()], None)], refused=decision.reason or "Command not allowed",
+                )
             steps.append((list(parsed.argv), None))
 
     # The command policy has the last word over every step.

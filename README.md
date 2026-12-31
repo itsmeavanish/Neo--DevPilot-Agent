@@ -69,7 +69,9 @@ laptop, with the agent's own Python:
 :: Approve a folder: the phone's Files, IDE and coding runs work inside it.
 "%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --allow "C:\path\to\project"
 
-:: Allow the phone's Terminal, which runs shell commands as typed.
+:: Allow the phone's manual terminal. The app's Terminal, its Git screen and
+:: "Open in VS Code / Cursor" all send shell commands as typed, and each
+:: needs this grant; until it is given they are refused with this command.
 "%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --grant manual_terminal
 ```
 

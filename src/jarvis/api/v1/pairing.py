@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Depends, WebSocket, WebSocketDisco
 from dataclasses import dataclass, field
 
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
+from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT
 from jarvis.devices import protocol
 from jarvis.devices.agent_registry import get_agent_registry, normalize_agent_device_id
 from jarvis.devices.protocol import clamp_timeout
@@ -321,7 +322,7 @@ async def execute_on_device(
     result = await registry.send_command_to_agent(
         device_id,
         request.command,
-        clamp_timeout(request.timeout, 60),
+        clamp_timeout(request.timeout, DEFAULT_COMMAND_TIMEOUT),
         cwd=request.cwd,
     )
     audit_log(
@@ -429,7 +430,7 @@ async def phone_websocket(websocket: WebSocket, phone_id: str):
                 result = await registry.send_command_to_agent(
                     device_id,
                     command,
-                    clamp_timeout(data.get("timeout"), 60),
+                    clamp_timeout(data.get("timeout"), DEFAULT_COMMAND_TIMEOUT),
                     cwd=data.get("cwd"),
                 )
                 audit_log(

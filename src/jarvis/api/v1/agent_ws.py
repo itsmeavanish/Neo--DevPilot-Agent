@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocketDisconnect, WebS
 from pydantic import BaseModel, Field
 
 from jarvis.api.middleware.auth import verify_api_key, websocket_rejection_reason
+from jarvis.core.constants import DEFAULT_COMMAND_TIMEOUT
 from jarvis.devices import device_credentials, protocol
 from jarvis.devices.agent_registry import get_agent_registry
 from jarvis.core.logging import get_logger
@@ -283,7 +284,7 @@ async def execute_on_agent(device_id: str, request: dict):
     registry = get_agent_registry()
 
     command = request.get("command")
-    timeout = protocol.clamp_timeout(request.get("timeout"), 60)
+    timeout = protocol.clamp_timeout(request.get("timeout"), DEFAULT_COMMAND_TIMEOUT)
     cwd = request.get("cwd")
 
     if not command or not isinstance(command, str):

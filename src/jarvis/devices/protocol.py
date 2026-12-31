@@ -19,7 +19,11 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-from jarvis.core.constants import MAX_COMMAND_TIMEOUT, MIN_COMMAND_TIMEOUT
+from jarvis.core.constants import (
+    MAX_COMMAND_TIMEOUT,
+    MAX_STDIN_CHARS,
+    MIN_COMMAND_TIMEOUT,
+)
 
 #: Protocol this Backend speaks. `register` negotiates the version; only the
 #: versions in SUPPORTED_PROTOCOL_VERSIONS are accepted, and the denial is
@@ -54,8 +58,8 @@ MAX_CAPABILITIES = 64
 _CAPABILITY_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 #: A `cwd` is a path the laptop will have to resolve; bound it like the rest.
 _CWD_MAX_CHARS = 4096
-#: Bounds on a command's `stdin` (free text for an allow-listed program).
-_STDIN_MAX_CHARS = 256_000
+# Bounds on a command's `stdin` (free text for an allow-listed program) live
+# with the other command bounds, in `jarvis.core.constants`.
 
 #: Which channel a command travels on. The Laptop Agent enforces a different
 #: policy per channel, and refuses a command that does not say.
@@ -132,6 +136,12 @@ REJECTED_COMMAND = "rejected_command"        # the command policy said no
 #: the action (`jarvis_agent.py --allow` / `--grant`).
 WORKSPACE_NOT_APPROVED = "workspace_not_approved"
 GRANT_REQUIRED = "grant_required"
+#: The refusals the Laptop Agent answers before it runs anything. Each comes
+#: with an `error` written for the laptop user — the exact command to run, on
+#: that laptop — so a sender relays it as it came instead of rewording it.
+LAPTOP_REFUSALS: frozenset[str] = frozenset({
+    WORKSPACE_NOT_APPROVED, GRANT_REQUIRED, REJECTED_COMMAND, INVALID_CWD,
+})
 #: The connection a waiter was talking to is gone: superseded by a newer
 #: registration of the same device, or disconnected.
 AGENT_REPLACED = "agent_replaced"
@@ -198,9 +208,9 @@ def stdin_error(stdin: object) -> dict | None:
     None when it may be sent (including `None` itself: nothing to feed)."""
     if stdin is None:
         return None
-    if not isinstance(stdin, str) or "\x00" in stdin or len(stdin) > _STDIN_MAX_CHARS:
+    if not isinstance(stdin, str) or "\x00" in stdin or len(stdin) > MAX_STDIN_CHARS:
         return failure(
-            INVALID_REQUEST, f"stdin must be text of at most {_STDIN_MAX_CHARS} characters, without NUL",
+            INVALID_REQUEST, f"stdin must be text of at most {MAX_STDIN_CHARS} characters, without NUL",
         )
     return None
 
@@ -419,6 +429,7 @@ __all__ = [
     "REJECTED_COMMAND",
     "WORKSPACE_NOT_APPROVED",
     "GRANT_REQUIRED",
+    "LAPTOP_REFUSALS",
     "AGENT_REPLACED",
     "AGENT_DISCONNECTED",
     "ORIGIN_AGENT",
