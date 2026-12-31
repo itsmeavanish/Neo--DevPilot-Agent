@@ -472,6 +472,65 @@ def _redact_urls(text):
     return _URL.sub(lambda m: _redact_url(m.group(0)), str(text))
 
 
+# ── What a secret looks like outside a URL ───────────────────────────────────
+# A value assigned to a credential-bearing name (`GITHUB_TOKEN=…`,
+# `password: …`), passed to such a flag (`--token …`), carried in an
+# authorization header or as a bearer token, or a token of a shape known by
+# its prefix. Anchored by those and never by length: a commit SHA or a long
+# hex id must stay readable, or the audit stops saying what ran.
+_SECRET_NAMES = "|".join(_CREDENTIAL_PARAM_SUFFIXES)
+_SECRET_ASSIGNED = re.compile(
+    r"(?i)(?P<name>[\w.-]*(?:" + _SECRET_NAMES + r"))(?P<sep>\s*[=:]\s*)(?P<value>[^\s\"'&;|]+)"
+)
+_SECRET_FLAG_SHAPE = r"--?[\w.-]*(?:" + _SECRET_NAMES + r")"
+_SECRET_FLAG_NAME = re.compile(r"(?i)^" + _SECRET_FLAG_SHAPE + r"$")
+_SECRET_FLAG = re.compile(r"(?i)(?P<flag>" + _SECRET_FLAG_SHAPE + r")[ \t]+(?P<value>[^\s\"'&;|]+)")
+_AUTH_HEADER = re.compile(
+    r"(?i)\b(?P<name>authorization|proxy-authorization|(?:x-)?api-key|cookie|set-cookie)"
+    r"(?P<sep>\s*:\s*)(?:(?:bearer|basic)\s+)?(?P<value>\"[^\"]*\"|'[^']*'|[^\s\"']+)"
+)
+_BEARER = re.compile(r"(?i)\b(?P<scheme>bearer|basic)\s+(?P<value>[A-Za-z0-9._~+/=-]{8,})")
+_TOKEN_SHAPE = re.compile(
+    r"\b(?:"
+    r"gh[pousr]_[A-Za-z0-9]{16,}"                 # GitHub
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-(?:ant-)?[A-Za-z0-9_-]{16,}"           # OpenAI, Anthropic
+    r"|AKIA[0-9A-Z]{16}"                         # AWS access key id
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"             # Slack
+    r"|AIza[0-9A-Za-z_-]{30,}"                   # Google
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"   # a JWT
+    r")\b"
+)
+
+
+def _redact_text(text) -> str:
+    """Everything this agent writes about a command — the console line and
+    the audit row — goes through here. Over-masking is the safe side
+    (`monkey=1` is masked, as it already was in a URL)."""
+    text = _redact_urls(text)
+    text = _AUTH_HEADER.sub(lambda m: m.group("name") + m.group("sep") + "[REDACTED]", text)
+    text = _SECRET_ASSIGNED.sub(lambda m: m.group("name") + m.group("sep") + "[REDACTED]", text)
+    text = _SECRET_FLAG.sub(lambda m: m.group("flag") + " [REDACTED]", text)
+    text = _BEARER.sub(lambda m: m.group("scheme") + " [REDACTED]", text)
+    return _TOKEN_SHAPE.sub("[REDACTED]", text)
+
+
+def _redact_argv(argv) -> list:
+    """An argv with every element masked, and the value after a
+    credential-bearing flag masked with it (the two are separate elements)."""
+    out, mask_next = [], False
+    for item in argv:
+        if mask_next:
+            out.append("[REDACTED]")
+            mask_next = False
+        elif isinstance(item, str) and _SECRET_FLAG_NAME.match(item):
+            out.append(item)
+            mask_next = True
+        else:
+            out.append(_redact_text(item))
+    return out
+
+
 # One predicate drives the whole spawn/kill invariant, so the two halves can
 # never disagree about which platform they are on.
 _ON_WINDOWS = platform.system() == "Windows"
@@ -728,11 +787,12 @@ class JarvisAgent:
     def log(self, msg, level="INFO"):
         # The Admin key is never printed, whatever ends up in a message — a
         # library's exception may repeat the header it rejected. Whatever is
-        # left still goes through the URL sanitiser (#53).
+        # left still goes through the redaction (#53's URL rule, and a
+        # secret outside a URL) — the same one the audit trail goes through.
         if self._api_key:
             msg = str(msg).replace(self._api_key, "<api-key>")
         ts = datetime.now().strftime("%H:%M:%S")
-        print(f"[{ts}] [{level}] {_redact_urls(msg)}")
+        print(f"[{ts}] [{level}] {_redact_text(msg)}")
     async def connect(self):
         self.denied = None
         if self._transport_refused:
@@ -982,20 +1042,31 @@ class JarvisAgent:
                **spec.audit_fields())
 
     def _audit_refusal(self, data: dict, request_id, refusal: Exception) -> None:
+        """A refused command, with what was asked of it — masked like a
+        command that ran (a refused `--token <value>` carries the value)."""
+        argv = data.get("argv")
         _audit(
             "command_refused", origin=data.get("origin") if isinstance(data.get("origin"), str) else None,
             request_id=request_id,
             error_type=getattr(refusal, "error_type", ERR_INVALID_CWD),
-            error=str(refusal)[:500],
-            command=_bounded(data.get("command")), argv=data.get("argv") if isinstance(data.get("argv"), list) else None,
+            error=_redact_text(str(refusal))[:500],
+            command=_redact_text(_bounded(data.get("command")) or "") or None,
+            argv=_redact_argv(argv[:32]) if isinstance(argv, list) else None,
             cwd=_bounded(data.get("cwd")),
         )
+
+    def _audit_refused_path(self, operation: str, request_id, raw, failure) -> None:
+        """Every refusal is written: `command_refused` for a command, this for
+        a file operation — which one, the typed reason, the path asked for."""
+        _audit("file_refused", operation=operation, request_id=request_id,
+               error_type=failure[0], path=_redact_text(_bounded(raw) or ""))
 
     async def _reply_directory_list(self, data: dict, request_id: str | None):
         raw = (data.get("path") or "").strip()
         show_hidden = bool(data.get("show_hidden", False))
         path, failure = resolve_in_approved_root(raw)
         if failure:
+            self._audit_refused_path("directory_list", request_id, raw, failure)
             await self._send(_reply_failure(
                 "directory_listing", request_id, failure[0], failure[1],
                 path=_bounded(raw), files=[], count=0,
@@ -1059,6 +1130,7 @@ class JarvisAgent:
         max_lines = max(1, min(max_lines, 50_000))
         path, failure = resolve_in_approved_root(raw)
         if failure:
+            self._audit_refused_path("file_read", request_id, raw, failure)
             await self._send(_reply_failure(
                 "file_content", request_id, failure[0], failure[1],
                 path=_bounded(raw), content="", lines=0, language="text", size=0,
@@ -1126,6 +1198,7 @@ class JarvisAgent:
         # inside an approved root, never by a block-list of system folders.
         resolved, failure = resolve_in_approved_root(raw)
         if failure:
+            self._audit_refused_path("file_write", request_id, raw, failure)
             await self._send(_reply_failure(
                 "file_result", request_id, failure[0], failure[1], path=_bounded(raw),
             ))
@@ -1162,6 +1235,7 @@ class JarvisAgent:
         raw = (data.get("path") or "").strip()
         resolved, failure = resolve_in_approved_root(raw)
         if failure:
+            self._audit_refused_path("project_info", request_id, raw, failure)
             await self._send(_reply_failure(
                 "project_info_result", request_id, failure[0], failure[1], path=_bounded(raw),
             ))
@@ -1245,6 +1319,7 @@ class JarvisAgent:
         search_path = (data.get("path") or "").strip()
         resolved, failure = resolve_in_approved_root(search_path)
         if failure:
+            self._audit_refused_path("file_search", request_id, search_path, failure)
             await self._send(_reply_failure(
                 "search_result", request_id, failure[0], failure[1],
                 results=[], total_matches=0,
@@ -1265,6 +1340,7 @@ class JarvisAgent:
                 case_sensitive=case_sensitive, file_pattern=file_pattern,
             )
             if unavailable:
+                self._audit_refused_path("file_search", request_id, str(path), unavailable)
                 await self._send(_reply_failure(
                     "search_result", request_id, unavailable[0], unavailable[1],
                     results=[], total_matches=0,
@@ -2067,13 +2143,18 @@ class _Command:
         return self.stdin.encode("utf-8") if self.stdin is not None else None
 
     def summary(self) -> str:
-        text = " ".join(self.argv) if self.argv is not None else (self.command or "")
+        """The console line: what runs, with its secrets already masked."""
+        text = " ".join(_redact_argv(self.argv)) if self.argv is not None else _redact_text(self.command or "")
         return text[:80] + ("..." if len(text) > 80 else "")
 
     def audit_fields(self) -> dict:
+        """What the audit trail records. Masked on the way in — the trail says
+        what ran, never a credential it carried — and masked before it is
+        cut, so a truncated secret is not half of one in the clear. stdin is
+        a length, never the text."""
         if self.argv is not None:
-            return {"argv": self.argv[:32], "stdin_chars": len(self.stdin or "")}
-        return {"command": (self.command or "")[:2000]}
+            return {"argv": _redact_argv(self.argv[:32]), "stdin_chars": len(self.stdin or "")}
+        return {"command": _redact_text(self.command or "")[:2000]}
 
 
 def _authorise_command(data: dict) -> _Command:

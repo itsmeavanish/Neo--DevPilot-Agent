@@ -85,8 +85,9 @@ run no command. On the laptop, with the agent's own Python:
 `--list-roots` shows what is approved; `--disallow <dir>` and `--revoke <name>`
 take it back. The Claude Code and GitHub CLIs each need their own grant:
 `--grant claude_code`, `--grant github_cli`. Every command the laptop runs,
-and every refusal, is written to `%USERPROFILE%\.jarvis\audit.log` with its
-origin (`agent` or `human`).
+and every refusal — of a command or of a file operation — is written to
+`%USERPROFILE%\.jarvis\audit.log`: commands with their origin (`agent` or
+`human`), and any credential in them masked.
 
 **Upgrading from an agent before `run_code`:** `python`, `node`, `npm`,
 `pip`, `docker`, the test runners and the rest of that family used to run on

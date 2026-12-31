@@ -986,6 +986,113 @@ class TestAuditTrail:
         assert row["event"] == "probe" and row["origin"] == "human"
         assert laptop.mod.AUDIT_FILE.parent == laptop.tmp_path / ".jarvis"
 
+    async def test_every_refused_file_operation_is_written_too(self, laptop):
+        """I. The README says every refusal is written; the five file
+        handlers' refusals wrote nothing."""
+        outside = laptop.tmp_path / "outside"
+        outside.mkdir()
+
+        def rows():
+            return laptop.audit() if laptop.mod.AUDIT_FILE.exists() else []
+
+        for msg_type, fields in (
+            ("file_read", {"path": str(outside / "a.txt")}),
+            ("file_write", {"path": str(outside / "a.txt"), "content": "x"}),
+            ("directory_list", {"path": str(outside)}),
+            ("project_info", {"path": str(outside)}),
+            ("file_search", {"path": str(outside), "query": "q"}),
+        ):
+            before = len(rows())
+            reply = await laptop.ask(msg_type, **fields)
+            assert reply["error_type"] == "workspace_not_approved", (msg_type, reply)
+            written = rows()[before:]
+            assert [row["event"] for row in written] == ["file_refused"], (msg_type, written)
+            assert written[0]["operation"] == msg_type, written
+            assert written[0]["error_type"] == "workspace_not_approved", written
+            assert outside.name in written[0]["path"], written
+
+
+@pytest.fixture()
+def no_spawn(laptop, monkeypatch):
+    """The command is authorised and audited, then never started."""
+    async def never(spec):
+        raise RuntimeError("this test starts no process")
+
+    monkeypatch.setattr(laptop.agent, "_spawn", never)
+    return laptop
+
+
+class TestTheAuditTrailHoldsNoSecret:
+    """G. `curl https://u:<pw>@h/x` printed `[REDACTED]` on the console and
+    the password went into `~/.jarvis/audit.log`; `set GITHUB_TOKEN=…`
+    likewise. Judged against the file's bytes."""
+
+    def _rows(self, laptop, event: str) -> list:
+        return [row for row in laptop.audit() if row["event"] == event]
+
+    async def test_a_url_password_never_reaches_the_file(self, laptop, no_spawn, capsys):
+        laptop.cli("--grant", "manual_terminal")
+
+        await laptop.ask("execute", origin="human", command=(
+            "curl https://deploy:SUPER-SECRET-PW@repo.example/x?token=SECRET-TOKEN&v=2"
+        ))
+
+        data = laptop.mod.AUDIT_FILE.read_bytes()
+        assert b"SUPER-SECRET-PW" not in data and b"SECRET-TOKEN" not in data
+        (row,) = self._rows(laptop, "command")
+        assert row["command"] == "curl https://deploy:[REDACTED]@repo.example/x?token=[REDACTED]&v=2"
+        # The console line, as before.
+        assert "SUPER-SECRET-PW" not in capsys.readouterr().out
+
+    async def test_an_assigned_secret_never_reaches_the_file(self, laptop, no_spawn, capsys):
+        laptop.cli("--grant", "manual_terminal")
+
+        await laptop.ask("execute", origin="human", command="set GITHUB_TOKEN=ghp_0123456789abcdefghijklmnopqrstuv")
+
+        data = laptop.mod.AUDIT_FILE.read_bytes()
+        assert b"ghp_0123456789" not in data
+        (row,) = self._rows(laptop, "command")
+        assert row["command"] == "set GITHUB_TOKEN=[REDACTED]"
+        assert "ghp_0123456789" not in capsys.readouterr().out
+
+    async def test_a_secret_in_argv_in_a_header_or_in_a_refusal_is_masked(self, laptop, approved_work, no_spawn):
+        await laptop.ask("execute", **_agent_frame(
+            ["git", "remote", "add", "origin", "https://u:ARGV-SECRET@h/r.git"], cwd=approved_work,
+        ))
+        await laptop.ask("execute", **_agent_frame(
+            ["curl", "-H", "Authorization: Bearer HEADER-SECRET-0123456789"], cwd=approved_work,
+        ))
+        laptop.cli("--revoke", "run_code")
+        await laptop.ask("execute", **_agent_frame(
+            ["python", "setup.py", "--password", "REFUSED-SECRET"], cwd=approved_work,
+        ))
+
+        data = laptop.mod.AUDIT_FILE.read_bytes()
+        for secret in (b"ARGV-SECRET", b"HEADER-SECRET-0123456789", b"REFUSED-SECRET"):
+            assert secret not in data, secret
+        first, second, refused = (self._rows(laptop, "command") + self._rows(laptop, "command_refused"))[:3]
+        assert first["argv"][-1] == "https://u:[REDACTED]@h/r.git"
+        assert second["argv"] == ["curl", "-H", "Authorization: [REDACTED]"]
+        assert refused["argv"] == ["python", "setup.py", "--password", "[REDACTED]"]
+
+    def test_what_is_no_secret_stays_readable(self, laptop):
+        """A commit SHA, a long hex id, a path, an ordinary word: the audit is
+        only useful if it still says what ran."""
+        redact = laptop.mod._redact_text
+        sha = "3f2a9c1e7b8d4056a1c9e2f7b3d8051a4c6e9f21"
+        text = f"git commit -m 'fix the keys and the author' {sha} 0123456789abcdef0123456789abcdef C:\\work\\tokenize.py"
+
+        assert redact(text) == text
+
+    async def test_stdin_is_never_in_the_audit_even_masked(self, laptop, approved_work):
+        laptop.cli("--revoke", "run_code")
+        await laptop.ask("execute", **_agent_frame(
+            ["python", "x.py"], cwd=approved_work, stdin="prompt with a password hunter2 and https://u:pw@h",
+        ))
+
+        assert b"hunter2" not in laptop.mod.AUDIT_FILE.read_bytes()
+        assert b"prompt with" not in laptop.mod.AUDIT_FILE.read_bytes()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The grant set: a message type is handled only while it is granted
