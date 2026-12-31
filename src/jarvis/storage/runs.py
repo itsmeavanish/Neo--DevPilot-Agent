@@ -27,7 +27,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from jarvis.core.identifiers import normalize_device_id
 from jarvis.security.redact import redact_obj
@@ -43,6 +43,7 @@ __all__ = [
     "AgentPath",
     "ApprovalDecision",
     "EventType",
+    "FinishedStatus",
     "Run",
     "RunApproval",
     "RunEvent",
@@ -52,26 +53,29 @@ __all__ = [
     "UnknownRunError",
 ]
 
-#: The two coding-run paths (CONTEXT.md, "Agent path"). Jules is dispatch-only.
-AGENT_PATHS = ("react", "claude")
-AgentPath = Literal["react", "claude"]
+# Each vocabulary below is written once, as a Literal; the tuple beside it is
+# what a runtime check reads, derived from it (`get_args`).
 
-RUN_STATUSES = ("pending", "running", "completed", "failed")
-#: A run that will not change again — until #35 resumes one.
-FINISHED_STATUSES = ("completed", "failed")
+#: The two coding-run paths (CONTEXT.md, "Agent path"). Jules is dispatch-only.
+AgentPath = Literal["react", "claude"]
+AGENT_PATHS = get_args(AgentPath)
+
+#: One way: pending → running → completed | failed. A finished run does not
+#: change again — until #35 resumes one.
 RunStatus = Literal["pending", "running", "completed", "failed"]
+RUN_STATUSES = get_args(RunStatus)
+FinishedStatus = Literal["completed", "failed"]
+FINISHED_STATUSES = get_args(FinishedStatus)
 
 #: The event vocabulary. Small on purpose, and shared with the Claude path
 #: (#36): a `step` is anything the agent said (reasoning, an answer, a phase).
-EVENT_TYPES = (
-    "step", "tool_call", "tool_result", "proposal", "approval", "test_run", "receipt", "status",
-)
 EventType = Literal[
     "step", "tool_call", "tool_result", "proposal", "approval", "test_run", "receipt", "status",
 ]
+EVENT_TYPES = get_args(EventType)
 
-APPROVAL_DECISIONS = ("approved", "rejected")
 ApprovalDecision = Literal["approved", "rejected"]
+APPROVAL_DECISIONS = get_args(ApprovalDecision)
 
 
 class UnknownRunError(LookupError):
@@ -297,9 +301,7 @@ class RunRepository:
                 _append_event(conn, run_id, "status", {"status": "running"}, at)
         return changed == 1
 
-    def finish(
-        self, run_id: str, status: Literal["completed", "failed"], *, now: datetime | None = None
-    ) -> bool:
+    def finish(self, run_id: str, status: FinishedStatus, *, now: datetime | None = None) -> bool:
         """
         End a `running` run as `status`, stamp `finished_at`, and log it.
         False — and nothing written — if the run was not running: never

@@ -31,7 +31,7 @@ from jarvis.core.exceptions import (
     AgentError,
 )
 from jarvis.storage.database import default_database
-from jarvis.storage.runs import Run, RunRepository
+from jarvis.storage.runs import FinishedStatus, Run, RunRepository
 
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.agent_stream")
@@ -146,7 +146,7 @@ class _StepLog:
             )
         self._finish("failed")
 
-    def _finish(self, status: str) -> None:
+    def _finish(self, status: FinishedStatus) -> None:
         self._runs.finish(self._run_id, status)
 
 
@@ -224,7 +224,7 @@ async def agent_stream(request: AgentStreamRequest):
                         yield steps.frame({"type": "error", "content": f"Run {run.id} is no longer waiting to start."})
                         yield "data: [DONE]\n\n"
                         return
-                    yield sse_frame({"type": "run", "run_id": run.id, "run": steps.record()})
+                    yield steps.frame({"type": "run", "run_id": run.id, "run": steps.record()})
 
                 sid = get_or_create_session(request.session_id)
                 yield steps.frame({"type": "session", "session_id": sid})

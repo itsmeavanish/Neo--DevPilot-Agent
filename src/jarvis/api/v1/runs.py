@@ -18,14 +18,14 @@ from __future__ import annotations
 import base64
 import binascii
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from jarvis.storage.columns import decode_timestamp, encode_timestamp
 from jarvis.storage.database import default_database
-from jarvis.storage.runs import Run, RunRepository
+from jarvis.storage.runs import AgentPath, Run, RunRepository
 
 router = APIRouter()
 
@@ -37,7 +37,7 @@ class RunCreateRequest(BaseModel):
     workspace: str = Field(min_length=1, max_length=1024)
     intent: str = Field(min_length=1, max_length=4000)
     base_revision: Optional[str] = Field(default=None, max_length=128)
-    agent_path: Literal["react", "claude"] = "react"
+    agent_path: AgentPath = "react"
     provider: Optional[str] = Field(default=None, max_length=100)
     model: Optional[str] = Field(default=None, max_length=200)
 
