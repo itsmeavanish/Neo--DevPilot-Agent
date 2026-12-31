@@ -91,6 +91,12 @@ REQUEST_TYPES: frozenset[str] = frozenset({
     "telemetry_request",
 })
 
+#: The request types that run a command on the laptop. They are never sent
+#: through `AgentRegistry.send_agent_request`: a command frame is built by
+#: `_command_frame`, the one place the command policy runs, so no argv can
+#: reach a laptop unassessed.
+COMMAND_TYPES: frozenset[str] = frozenset({"execute", "execute_stream"})
+
 #: The Backend cannot tell whether such an agent is alive without this one,
 #: so every agent must declare it to register.
 REQUIRED_CAPABILITIES: frozenset[str] = frozenset({"ping"})

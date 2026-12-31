@@ -404,6 +404,47 @@ class TestRegistryCapabilityGate:
         assert "_offline" not in result
 
 
+class TestCommandsHaveOneBuilder:
+    """`send_agent_request` is public and takes any payload, so it is also a
+    way around the command policy — unless it refuses command frames. Only
+    `_command_frame` builds those: it is where every argv is assessed."""
+
+    @pytest.mark.parametrize("message_type", ["execute", "execute_stream"])
+    @pytest.mark.parametrize("origin", ["human", "agent", None])
+    async def test_a_command_frame_cannot_bypass_the_command_policy(self, message_type, origin):
+        reg, ws = await _registered("CAP00012", capabilities=("ping", "execute", "execute_stream"))
+        payload = {"type": message_type, "command": "powershell -c whoami"}
+        if origin is not None:
+            payload["origin"] = origin
+
+        # A short wait: were the frame to go out, this fails in a second
+        # instead of after the execute timeout.
+        result = await reg.send_agent_request("CAP00012", payload, wait_timeout=1)
+
+        assert result["success"] is False
+        assert result["error_type"] == "invalid_request"
+        assert ws.sent == []
+        assert reg.get_agent("CAP00012").pending_responses == {}
+
+    async def test_a_frame_carrying_both_channels_is_refused_not_guessed(self):
+        """argv AND command: no channel wins by silence."""
+        reg, _ = await _registered("CAP00013", capabilities=("ping", "execute"))
+
+        frame, refusal = reg._command_frame(
+            reg.get_agent("CAP00013"), "execute", argv=["git", "status"], command="whoami",
+        )
+
+        assert frame is None
+        assert refusal["error_type"] == "invalid_request"
+        assert "not both" in refusal["error"]
+
+    async def test_every_other_request_type_still_goes_through(self):
+        """The refusal names two types, nothing more."""
+        reg, ws = await _registered("CAP00014", capabilities=("ping", "file_read"))
+        await reg.send_agent_request("CAP00014", {"type": "file_read", "path": "x"}, wait_timeout=0.01)
+        assert [m["type"] for m in ws.sent] == ["file_read"]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # `cwd` on execute / execute_stream
 # ─────────────────────────────────────────────────────────────────────────────

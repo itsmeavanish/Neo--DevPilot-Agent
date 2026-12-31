@@ -489,7 +489,37 @@ class AgentRegistry:
         Send a typed WebSocket message to an agent and wait for the matching response.
 
         payload must include \"type\". request_id is assigned here — do not pass it.
+
+        Never a command: `execute` and `execute_stream` are built by
+        `_command_frame`, where the command policy runs (see
+        `send_argv_to_agent` / `send_command_to_agent`).
         """
+        msg_type = payload.get("type")
+        if isinstance(msg_type, str) and msg_type in protocol.COMMAND_TYPES:
+            # Refused before any lookup, so the answer never depends on the
+            # laptop's state. A command frame handed here would reach it
+            # unassessed — this is the way around the command policy.
+            logger.warning(
+                "Refused a '%s' frame handed to send_agent_request: command frames "
+                "are built only by _command_frame", msg_type,
+            )
+            return protocol.failure(
+                protocol.INVALID_REQUEST,
+                f"a '{msg_type}' frame is built by the command channel "
+                "(send_argv_to_agent / send_command_to_agent), where the command "
+                "policy runs; it cannot be sent as a raw payload",
+            )
+        return await self._dispatch_request(device_id, payload, wait_timeout)
+
+    async def _dispatch_request(
+        self,
+        device_id: str,
+        payload: dict,
+        wait_timeout: Optional[int] = None,
+    ) -> dict:
+        """Send one judged request and wait for its matching response — the
+        body of `send_agent_request`. `_send_execute` comes here directly,
+        with a frame `_command_frame` built; nothing else sends a command."""
         agent = self.get_agent(device_id)
         if not agent:
             return protocol.failure(protocol.AGENT_NOT_FOUND, f"Agent {device_id} not found", _offline=True)
@@ -504,12 +534,8 @@ class AgentRegistry:
         if refusal:
             return refusal
 
-        msg_type = payload.get("type")
         if wait_timeout is None:
-            if msg_type == "execute":
-                wait_timeout = int(payload.get("timeout", 60)) + 10
-            else:
-                wait_timeout = 120
+            wait_timeout = 120
 
         try:
             req_id = str(uuid.uuid4())[:12]
@@ -596,7 +622,15 @@ class AgentRegistry:
         can reach a laptop. (The laptop applies the same rules again, plus
         what only it knows: its approved roots and its grants.) The manual
         terminal is the user's own line and travels as typed.
+
+        `argv` and `command` name two different channels; a call that hands
+        over both is refused — neither wins by being checked first.
         """
+        if argv is not None and command is not None:
+            return None, protocol.failure(
+                protocol.INVALID_REQUEST,
+                "a command frame carries either argv (agent) or command (human), not both",
+            )
         if argv is not None:
             if not isinstance(argv, (list, tuple)):
                 return None, protocol.failure(
@@ -668,7 +702,7 @@ class AgentRegistry:
         if refusal:
             return _no_process_result(refusal)
         self._log_command(device_id, frame)
-        response = await self.send_agent_request(
+        response = await self._dispatch_request(
             device_id, {**frame, "timeout": timeout}, wait_timeout=timeout + 10,
         )
         return self._execute_result(response)

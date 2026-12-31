@@ -363,9 +363,12 @@ class TestEveryFrameIsSignedAndSequenced:
         reg, agent, ws = await _registered()
 
         assert await reg.ping_agent("SIGN001")
-        await reg.send_agent_request(
-            "SIGN001", {"type": "execute", "command": "echo hi"}, wait_timeout=0.01
-        )
+        # The command channel — the only way an `execute` is sent. Nothing
+        # answers it here; it is cancelled once its frame is on the wire.
+        pending = asyncio.ensure_future(reg.send_command_to_agent("SIGN001", "echo hi", timeout=5))
+        while len(ws.frames) < 2:
+            await asyncio.sleep(0)
+        pending.cancel()
         await reg.send_agent_request("SIGN001", {"type": "file_read", "path": "x"}, wait_timeout=0.01)
 
         types_and_seqs = [(f["type"], f["seq"]) for f in ws.wire()]
