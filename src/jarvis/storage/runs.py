@@ -48,6 +48,7 @@ __all__ = [
     "FinishedStatus",
     "Run",
     "RunApproval",
+    "RunEndedError",
     "RunEvent",
     "RunReceipt",
     "RunRepository",
@@ -91,6 +92,11 @@ FAILED: FinishedStatus = "failed"
 
 class UnknownRunError(LookupError):
     """A write named a run that is not there — never created, or pruned."""
+
+
+class RunEndedError(ValueError):
+    """A write named a run whose log is closed: it ended as `completed` or
+    `failed`, and nothing lands in a log after its terminal status."""
 
 
 @dataclass(frozen=True)
@@ -360,18 +366,19 @@ class RunRepository:
         stamp = encode_timestamp(at)
         with self._db.transaction() as conn:
             _require_run(conn, run_id)
-            changed = conn.execute(
-                """
-                UPDATE runs SET status = ?, finished_at = ?, updated_at = ?
-                 WHERE id = ? AND status = 'running'
-                """,
+            live = conn.execute(
+                "SELECT 1 FROM runs WHERE id = ? AND status = 'running'", (run_id,)
+            ).fetchone()
+            if live is None:
+                return False
+            if note is not None:  # still `running`: the log is open for it
+                _append_event(conn, run_id, "step", {"kind": "error", "content": note}, at)
+            conn.execute(
+                "UPDATE runs SET status = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (FAILED, stamp, stamp, run_id),
-            ).rowcount
-            if changed:
-                if note is not None:
-                    _append_event(conn, run_id, "step", {"kind": "error", "content": note}, at)
-                _append_event(conn, run_id, "status", {"status": FAILED, "reason": reason}, at)
-        return changed == 1
+            )
+            _append_event(conn, run_id, "status", {"status": FAILED, "reason": reason}, at)
+        return True
 
     def fail_interrupted(self, *, now: datetime | None = None) -> int:
         """
@@ -457,7 +464,7 @@ class RunRepository:
             raise ValueError(f"event payload must be an object, got {type(payload).__name__}")
         at = _instant(now)
         with self._db.transaction() as conn:
-            _require_run(conn, run_id)
+            _require_open(conn, run_id)
             event = _append_event(conn, run_id, event_type, payload, at)
             _touch(conn, run_id, at)
         return event
@@ -520,7 +527,7 @@ class RunRepository:
             }
         )
         with self._db.transaction() as conn:
-            _require_run(conn, run_id)
+            _require_open(conn, run_id)
             conn.execute(
                 """
                 INSERT INTO run_receipts (id, run_id, command, cwd, exit_code, duration_ms, recorded_at)
@@ -591,7 +598,7 @@ class RunRepository:
             }
         )
         with self._db.transaction() as conn:
-            _require_run(conn, run_id)
+            _require_open(conn, run_id)
             conn.execute(
                 """
                 INSERT INTO run_approvals (id, run_id, base_revision, patch_hash, decision, decided_by, decided_at)
@@ -709,6 +716,20 @@ def _require_run(conn, run_id: str) -> None:
     known = conn.execute("SELECT 1 FROM runs WHERE id = ?", (run_id,)).fetchone()
     if known is None:
         raise UnknownRunError(f"No such run: {run_id!r}")
+
+
+def _require_open(conn, run_id: str) -> None:
+    """
+    Inside a write transaction: refuse one that names no run, or a run whose
+    log is closed. The check sits under the write lock, so a write that was
+    in flight when the run ended — from a thread that outlived its caller —
+    gets here after the ending committed, and is refused.
+    """
+    row = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        raise UnknownRunError(f"No such run: {run_id!r}")
+    if row["status"] in FINISHED_STATUSES:
+        raise RunEndedError(f"Run {run_id!r} ended as {row['status']}; its log is closed")
 
 
 def _append_event(

@@ -582,6 +582,36 @@ class TestAbandoning:
 
         assert runs.get(run.id).status == "running"
 
+    @pytest.mark.parametrize("how_it_ended", ["completed", "failed", "abandoned"])
+    def test_nothing_lands_in_the_log_of_an_ended_run(self, runs, how_it_ended):
+        """The log closes with the run. A write that was already in flight
+        when the run ended — a step whose thread outlived the cancelled
+        stream that was recording it — finds the log closed and is refused."""
+        run = self._running(runs)
+        runs.append_event(run.id, "step", {"n": 1}, now=T0)
+        if how_it_ended == "abandoned":
+            runs.abandon(run.id, reason="stream_closed", now=T0 + MINUTE)
+        else:
+            runs.finish(run.id, how_it_ended, now=T0 + MINUTE)
+        log_before = runs.events(run.id)
+
+        from jarvis.storage.runs import RunEndedError
+
+        with pytest.raises(RunEndedError, match="ended"):
+            runs.append_event(run.id, "step", {"n": 2}, now=T0 + 2 * MINUTE)
+        with pytest.raises(RunEndedError):
+            runs.record_receipt(run.id, command=PYTEST, exit_code=0, duration_ms=1, now=T0 + 2 * MINUTE)
+        with pytest.raises(RunEndedError):
+            runs.record_approval(
+                run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved",
+                decided_by="phone", now=T0 + 2 * MINUTE,
+            )
+
+        assert runs.events(run.id) == log_before
+        assert runs.receipts(run.id) == []
+        assert runs.approvals(run.id) == []
+        assert runs.get(run.id).updated_at == T0 + MINUTE  # untouched, not even the clock
+
     def test_a_finish_that_arrives_while_abandon_is_writing_waits_then_finds_nothing(self, db, runs, monkeypatch):
         """The interleaving, forced: the moment abandoning holds the write
         lock, another writer tries to finish the run as completed. It waits
@@ -798,22 +828,32 @@ class TestRetention:
         assert runs.get(gone.id) is None
         assert runs.get(kept.id) == kept
 
+    def _finished_with_a_log(self, runs, *, created: datetime, ended: datetime):
+        """A completed run that called a tool, was approved and ran a test —
+        written while it was `running`, as the log being open requires."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=created)
+        runs.start(run.id, now=created)
+        at = ended - timedelta(minutes=1)  # every write at the run's own time, not the real clock
+        runs.append_event(run.id, "tool_call", {"tool": "read_file"}, now=at)
+        runs.record_approval(
+            run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved",
+            decided_by="phone", now=at,
+        )
+        runs.record_receipt(run.id, command=PYTEST, exit_code=0, duration_ms=10, now=at)
+        runs.finish(run.id, "completed", now=ended)
+        return runs.get(run.id)
+
     def test_prune_takes_everything_that_hangs_off_the_run(self, tmp_path, runs):
-        old = self._finished(runs, created=NOW - RETENTION - 2 * DAY, ended=NOW - RETENTION - DAY)
-        young = self._finished(runs, created=NOW - DAY, ended=NOW - timedelta(hours=1))
-        for run in (old, young):
-            at = run.finished_at  # every write at the run's own time, not the real clock
-            runs.append_event(run.id, "tool_call", {"tool": "read_file"}, now=at)
-            runs.record_approval(
-                run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved",
-                decided_by="phone", now=at,
-            )
-            runs.record_receipt(run.id, command=PYTEST, exit_code=0, duration_ms=10, now=at)
+        old = self._finished_with_a_log(
+            runs, created=NOW - RETENTION - 2 * DAY, ended=NOW - RETENTION - DAY
+        )
+        young = self._finished_with_a_log(runs, created=NOW - DAY, ended=NOW - timedelta(hours=1))
 
         assert runs.prune(older_than=RETENTION, now=NOW) == 1
 
         # Through the API: the survivor kept all three.
-        assert [e.type for e in runs.events(young.id)] == ["status", "status", "tool_call", "approval", "receipt"]
+        types = [e.type for e in runs.events(young.id)]
+        assert types == ["status", "tool_call", "approval", "receipt", "status"]
         assert len(runs.approvals(young.id)) == 1
         assert len(runs.receipts(young.id)) == 1
         # The pruned run left no orphans behind — readable only here, since
