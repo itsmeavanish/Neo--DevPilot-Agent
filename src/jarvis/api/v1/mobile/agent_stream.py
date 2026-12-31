@@ -14,6 +14,7 @@ frame. Every other frame is the same with or without a run (#30).
 
 import asyncio
 import sqlite3
+import threading
 from typing import Any, AsyncIterator, Literal, NoReturn
 
 from fastapi import APIRouter, HTTPException
@@ -119,6 +120,13 @@ class _StepLog:
     bystander for the rest of the stream, and the frames go on unchanged.
     The run is then ended by the next start (`fail_interrupted`), not by a
     store that is failing.
+
+    Every write happens in a worker thread, which outlives the stream when
+    the stream is cancelled mid-write — so the thread is where a write says
+    what became of it, and a claim that lands on a stream already gone ends
+    the run itself. Between `_started`, set by the thread that lands the
+    claim, and `_gone`, set by `abandon_in_background` before it reads
+    `_started`, a cancel at any instant of the claim finds one of them.
     """
 
     def __init__(self, runs: RunRepository | None, run_id: str | None = None) -> None:
@@ -127,6 +135,7 @@ class _StepLog:
         self._started = False
         self._store_failed = False
         self._last_kind: str | None = None  # `kind` of the last step recorded
+        self._gone = threading.Event()
 
     @classmethod
     def nowhere(cls) -> "_StepLog":
@@ -151,10 +160,13 @@ class _StepLog:
         `claimed` — this stream owns the log. `taken` — another stream does;
         nothing is recorded. `unavailable` — the store refused; nothing is
         recorded, and that is the store's failure, not the run's.
+
+        That this stream owns the log is recorded by the thread that landed
+        the claim, not here: a stream cancelled while the claim was in flight
+        never gets back here.
         """
-        claimed = await self._store(self._runs.start, provider=provider, model=model)
-        self._started = claimed is True
-        if self._started:
+        claimed = await self._store(self._runs.start, provider=provider, model=model, claims_the_run=True)
+        if claimed is True:
             return "claimed"
         return "unavailable" if self._store_failed else "taken"
 
@@ -186,7 +198,13 @@ class _StepLog:
         `await` is allowed from there, so a worker thread takes the one store
         step. This log is a bystander from here on either way, which is what
         makes the `finally`'s own `abandon()` a no-op.
+
+        The stream is marked gone before anything else, so a claim still in
+        flight in its thread finds it — whether or not there is a run to end
+        here. There is nothing to end when the claim has not landed; the
+        thread that lands it ends the run itself.
         """
+        self._gone.set()
         if not self._started:
             return
         note = self._abandon_note()
@@ -202,7 +220,7 @@ class _StepLog:
         except _STORE_REFUSED as e:
             logger.warning("Run %s: could not end it (%s)", self._run_id, e, exc_info=True)
 
-    async def _store(self, operation, *args, **kwargs):
+    async def _store(self, operation, *args, claims_the_run: bool = False, **kwargs):
         """
         One store operation on this run, in a worker thread: the loop the
         phone's other requests share must not wait for the store's lock. Its
@@ -210,12 +228,14 @@ class _StepLog:
         makes this log a bystander: a store that failed is not retried for
         the rest of the stream.
 
+        `claims_the_run` marks the one write that moves the run to `running`.
+
         The thread hands a refusal back as a value rather than raising into
         a future: when the stream is cancelled mid-write nobody awaits that
         future, and an exception in it would only surface as loop noise. For
-        the same reason the thread is where a refusal is logged: the `await`
-        below is not resumed for a stream cancelled while the write was in
-        flight, and a refusal nobody logs is a record that silently stops.
+        the same reason the thread is where a refusal is logged and a claim
+        is recorded: the `await` below is not resumed for a stream that is
+        gone, and what it would say there would go unsaid.
         """
 
         def attempt():
@@ -228,6 +248,12 @@ class _StepLog:
                     exc_info=(type(e), e, e.__traceback__),
                 )
                 return e
+            if claims_the_run and outcome is True:
+                self._started = True  # the run is `running` from this line on
+                if self._gone.is_set():  # ...and its stream was cancelled while it landed
+                    # Nothing is left on the loop to end the run, so this thread does.
+                    self._abandon_unawaited(self._abandon_note())
+                    self._started = False
             return outcome
 
         outcome = await asyncio.to_thread(attempt)

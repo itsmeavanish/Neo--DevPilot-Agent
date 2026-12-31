@@ -729,6 +729,80 @@ class TestTheStoreStaysOffTheEventLoop:
         assert exc_type is RunEndedError  # raised in the thread; carried with its traceback
         assert loop_reports == []  # and nothing of it reached the stream, or the loop
 
+    async def test_a_phone_that_hangs_up_while_the_run_is_being_claimed_still_ends_the_run(
+        self, no_admin_key, fresh_data_dir, leaky_tool, monkeypatch, warnings, loop_reports
+    ):
+        """The claim — the write that makes the run `running` — is in a worker
+        thread when the request is cancelled. The thread outlives the
+        coroutine that awaited it, so the claim lands on a stream that is
+        gone: nobody is left on the loop to end the run, so the thread that
+        landed it does. Held until after the cancel, then let go."""
+        import threading
+
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        run_id = store.create("ab12cd", workspace=WORKSPACE, intent="show the service key").id
+        loop = asyncio.get_running_loop()
+        claim_in_flight = asyncio.Event()
+        let_the_claim_land = threading.Event()
+        real_start = RunRepository.start
+
+        def start_held(self, run_id_, **kwargs):
+            loop.call_soon_threadsafe(claim_in_flight.set)
+            let_the_claim_land.wait(timeout=10)
+            return real_start(self, run_id_, **kwargs)
+
+        monkeypatch.setattr(RunRepository, "start", start_held)
+
+        await _stream_then_hang_up(_request_body(run_id), claim_in_flight)
+        assert store.get(run_id).status == "pending"  # gone, with the claim still in flight
+
+        let_the_claim_land.set()  # the claim lands now, on a stream that no longer exists
+        await _ended_as_failed(store, run_id)
+
+        assert [(e.type, e.payload) for e in store.events(run_id)] == [
+            ("status", {"status": "running"}), *ENDED_BY_THE_HANG_UP,
+        ]
+        assert warnings == []  # nothing was refused: the claim landed and was ended for it
+        await asyncio.sleep(0.05)
+        assert loop_reports == []
+
+    async def test_a_claim_that_landed_unheard_still_ends_the_run(
+        self, no_admin_key, fresh_data_dir, leaky_tool, monkeypatch, warnings, loop_reports
+    ):
+        """The other side of the same instant: the thread has landed the claim
+        and finished, and the stream is cancelled before the loop resumes it
+        to hear the result. The hand-off itself is what is held here, so the
+        run is `running` in the store while nobody on the loop knows it."""
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        run_id = store.create("ab12cd", workspace=WORKSPACE, intent="show the service key").id
+        claim_has_landed = asyncio.Event()
+        real_to_thread = asyncio.to_thread
+
+        async def hold_the_hand_off(func, /, *args, **kwargs):
+            outcome = await real_to_thread(func, *args, **kwargs)
+            if outcome is True:  # the claim: landed in its thread, and not yet delivered
+                claim_has_landed.set()
+                await asyncio.Event().wait()  # never delivered: the phone goes away first
+            return outcome
+
+        monkeypatch.setattr(asyncio, "to_thread", hold_the_hand_off)
+
+        await _stream_then_hang_up(_request_body(run_id), claim_has_landed)
+        assert store.get(run_id).status == "running"  # in the store, with its stream already gone
+
+        await _ended_as_failed(store, run_id)
+
+        assert [(e.type, e.payload) for e in store.events(run_id)] == [
+            ("status", {"status": "running"}), *ENDED_BY_THE_HANG_UP,
+        ]
+        assert warnings == []
+        await asyncio.sleep(0.05)
+        assert loop_reports == []
+
+
+def _request_body(run_id: str) -> dict:
+    return {"message": "show the service key", "max_steps": 4, "run_id": run_id, "pairing_code": DEVICE}
+
 
 #: How a run ends when its stream goes away: a readable note, then the status
 #: with the typed reason — the same whichever thread writes it.
@@ -737,6 +811,46 @@ ENDED_BY_THE_HANG_UP = [
     ("status", {"status": "failed", "reason": "stream_closed"}),
 ]
 
+
+async def _stream_then_hang_up(body: dict, held: asyncio.Event) -> None:
+    """Stream `body` through the raw ASGI app until the test's own hook sets
+    `held` — its write is where it wants it — then cancel the request, as the
+    server does when the phone goes away. Returns once the request is over."""
+    from jarvis.main import app
+
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+        await asyncio.Event().wait()  # never a disconnect: the phone is "there" until cancelled
+
+    async def send(message):
+        pass  # the phone takes everything it is sent
+
+    request = asyncio.create_task(app(_asgi_scope("/project/ai/agent-stream"), receive, send))
+    try:
+        await asyncio.wait_for(held.wait(), timeout=10)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        if not request.done():  # the hook never fired: do not leave the stream running
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+async def _ended_as_failed(store, run_id: str):
+    """The run once a worker thread has ended it — shortly, or never."""
+    for _ in range(200):
+        if store.get(run_id).status == "failed":
+            break
+        await asyncio.sleep(0.01)
+    run = store.get(run_id)
+    assert (run.status, run.finished_at is not None) == ("failed", True)
+    return run
 
 def _asgi_scope(path: str) -> dict:
     """What a server hands the app for a JSON POST (the shape the test client
