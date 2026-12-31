@@ -33,10 +33,12 @@ from jarvis.core.exceptions import (
 )
 from jarvis.storage.database import default_database
 from jarvis.storage.runs import (
+    AgentPath,
     FinishedStatus,
     Run,
     RunEndedError,
     RunRepository,
+    RunStatus,
     UnknownRunError,
 )
 
@@ -243,6 +245,13 @@ def _refuse(status: int, error_type: RunRefusal, error: str) -> NoReturn:
     raise HTTPException(status_code=status, detail={"error_type": error_type, "error": error})
 
 
+#: What a run must be for this stream to record it, by name rather than as a
+#: bare string: the vocabulary is the store's, and a typo in a string simply
+#: never matches.
+PENDING: RunStatus = "pending"
+REACT: AgentPath = "react"
+
+
 def _recordable_run(request: AgentStreamRequest) -> Run:
     """
     The run this request may record into — or an HTTP error before the
@@ -269,12 +278,12 @@ def _recordable_run(request: AgentStreamRequest) -> Run:
             409, "run_device_mismatch",
             f"Run {run.id} belongs to device {run.device_id}, not {device}",
         )
-    if run.agent_path != "react":
+    if run.agent_path != REACT:
         _refuse(
             409, "run_agent_path_mismatch",
             f"Run {run.id} is a {run.agent_path} run; this stream records ReAct runs",
         )
-    if run.status != "pending":
+    if run.status != PENDING:
         _refuse(409, "run_not_pending", f"Run {run.id} is already {run.status}; it is recorded once")
     return run
 
