@@ -18,8 +18,18 @@ from typing import Iterator
 
 import pytest
 
+from jarvis.security.redact import REDACTED, register_secret, unregister_secret
 from jarvis.storage import Database
 from jarvis.storage.runs import RunRepository
+from tests.redaction_fixtures import (
+    FAKE_ROUTER_KEY,
+    OPAQUE,
+    PASSWORD,
+    UNSHAPED_KEY,
+    curl_user,
+    leaky_output,
+    leaky_output_masked,
+)
 
 #: A fixed instant, so "older than the policy" is arithmetic, not a sleep.
 T0 = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
@@ -673,3 +683,110 @@ class TestRetention:
             runs.prune(older_than=not_a_period, now=NOW)
 
         assert len(runs.list_runs()) == 1
+
+
+def _assert_never_on_disk(tmp_path, *secrets: str) -> None:
+    """Read the file, not the API: nothing redacted may exist anywhere on
+    disk in a form that could be replayed — journal pages included."""
+    raw = _store_bytes(tmp_path)
+    for secret in secrets:
+        assert secret.encode() not in raw, f"{secret[:6]}… is on disk"
+
+
+class TestRedactionAtWriteTime:
+    """A Run is the record of what an agent did on a laptop, and tool output
+    quotes credentials. Everything is masked before it is written, as a
+    structure (`redact_obj`) — never by a pattern over serialised JSON."""
+
+    def test_a_tool_result_quoting_credentials_is_masked_in_the_log_and_never_on_disk(
+        self, tmp_path, runs
+    ):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="read the .env")
+
+        event = runs.append_event(run.id, "tool_result", {"tool": "read_file", "result": leaky_output()})
+
+        assert event.payload == {"tool": "read_file", "result": leaky_output_masked()}
+        assert _restarted(tmp_path).events(run.id) == [event]
+        _assert_never_on_disk(
+            tmp_path, FAKE_ROUTER_KEY.removeprefix("freellmapi-"), OPAQUE, PASSWORD
+        )
+
+    def test_the_intent_is_masked_too(self, tmp_path, runs):
+        run = runs.create(
+            "ab12cd", workspace=WORKSPACE, intent=f"call the router with {FAKE_ROUTER_KEY} and retry"
+        )
+
+        assert run.intent == "call the router with freellmapi-[REDACTED] and retry"
+        assert runs.get(run.id).intent == run.intent
+        _assert_never_on_disk(tmp_path, FAKE_ROUTER_KEY.removeprefix("freellmapi-"))
+
+    def test_a_credential_named_argument_is_masked_whole(self, tmp_path, runs):
+        """Whatever it looks like: under a name that says "credential" the
+        value goes, even when no shape would give it away."""
+        unshaped = "0a1b" * 16
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="call the API")
+
+        event = runs.append_event(
+            run.id, "tool_call", {"tool": "http_get", "args": {"url": "https://api.test/v1", "api_key": unshaped}}
+        )
+
+        assert event.payload["args"] == {"url": "https://api.test/v1", "api_key": REDACTED}
+        _assert_never_on_disk(tmp_path, unshaped)
+
+    def test_a_secret_registered_where_it_was_minted_is_masked_wherever_it_shows_up(self, runs):
+        """No shape at all: only the registry knows it (as with a device
+        token or a phone session)."""
+        register_secret(UNSHAPED_KEY)
+        try:
+            run = runs.create("ab12cd", workspace=WORKSPACE, intent="x")
+
+            event = runs.append_event(run.id, "step", {"content": f"authenticated as {UNSHAPED_KEY}"})
+
+            assert event.payload == {"content": f"authenticated as {REDACTED}"}
+        finally:
+            unregister_secret(UNSHAPED_KEY)
+
+    def test_a_receipt_keeps_the_command_and_loses_the_password(self, tmp_path, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="clone the repo")
+
+        receipt = runs.record_receipt(run.id, command=curl_user(f"alice:{PASSWORD}"), exit_code=0, duration_ms=10)
+
+        assert receipt.command == curl_user("alice:[REDACTED]")
+        [as_event] = [e for e in runs.events(run.id) if e.type == "receipt"]
+        assert as_event.payload["command"] == curl_user("alice:[REDACTED]")
+        _assert_never_on_disk(tmp_path, PASSWORD)
+
+    def test_an_error_object_in_a_payload_is_stored_as_its_redacted_text(self, tmp_path, runs):
+        # An object, not its text: json would write str(error) after redaction.
+        error = RuntimeError(f"clone failed: https://alice:{PASSWORD}@h/r.git")
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="clone")
+
+        event = runs.append_event(run.id, "step", {"error": error})
+
+        assert event.payload == {"error": "clone failed: https://alice:[REDACTED]@h/r.git"}
+        _assert_never_on_disk(tmp_path, PASSWORD)
+
+    def test_evidence_stays_readable(self, runs):
+        """#53's other rule: nothing is masked for looking opaque. A commit
+        SHA and a patch hash are what an Approval is bound to."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", base_revision="1f2e3d4c5b6a79880706152433425160718293a4")
+        approval = runs.record_approval(
+            run.id, base_revision="1f2e3d4c5b6a79880706152433425160718293a4",
+            patch_hash=PATCH_HASH, decision="approved", decided_by="phone",
+        )
+
+        assert approval.base_revision == "1f2e3d4c5b6a79880706152433425160718293a4"
+        assert approval.patch_hash == PATCH_HASH
+
+    def test_ordinary_content_is_stored_verbatim(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="summarise")
+
+        event = runs.append_event(
+            run.id,
+            "tool_result",
+            {"output": "line1\nline2 é — \ttab \"quoted\" back\\slash", "token_count": 12, "counts": [1, 2, 3]},
+        )
+
+        assert event.payload == {
+            "output": "line1\nline2 é — \ttab \"quoted\" back\\slash", "token_count": 12, "counts": [1, 2, 3],
+        }
