@@ -2455,6 +2455,13 @@ def allow_root(path: str) -> "tuple[bool, str]":
     normalised = _native_path(path)
     if normalised is None:
         return False, f"Not a usable path on this laptop: {path[:200]}"
+    if not os.path.isdir(normalised):
+        # A folder that does not exist (yet), or a file: approving it would
+        # exit 0 and approve nothing anyone can use.
+        return False, (
+            f"Not a folder on this laptop: {normalised}. "
+            "--allow takes an existing folder (create it first)"
+        )
     config_dir = _normalise_path(str(CONFIG_DIR))
     if config_dir is not None and _inside_config_dir(normalised, config_dir, _fold_lexical):
         return False, _config_dir_message(normalised)
@@ -2526,23 +2533,37 @@ def manage_policy(args: list) -> int:
             "running agent picks the change up on its next request."
         ),
     )
-    parser.add_argument("--allow", metavar="DIR", help="approve a folder: file operations and command working directories inside it are allowed")
-    parser.add_argument("--disallow", metavar="DIR", help="remove a folder from the approved roots")
+    again = " (may be given more than once)"
+    parser.add_argument(
+        "--allow", metavar="DIR", action="append", default=[],
+        help="approve an existing folder: file operations and command working directories inside it "
+             "are allowed. Code needs --grant run_code on top" + again,
+    )
+    parser.add_argument(
+        "--disallow", metavar="DIR", action="append", default=[],
+        help="remove a folder from the approved roots" + again,
+    )
     parser.add_argument("--list-roots", action="store_true", help="print the approved roots")
-    parser.add_argument("--grant", metavar="NAME", help="grant an optional action: " + ", ".join(OPTIONAL_GRANTS))
-    parser.add_argument("--revoke", metavar="NAME", help="revoke an optional action or a message type")
+    parser.add_argument(
+        "--grant", metavar="NAME", action="append", default=[],
+        help="grant an optional action: " + ", ".join(OPTIONAL_GRANTS) + again,
+    )
+    parser.add_argument(
+        "--revoke", metavar="NAME", action="append", default=[],
+        help="revoke an optional action or a message type" + again,
+    )
     opts = parser.parse_args(args)
 
     ok = True
     outcomes = []
-    if opts.allow:
-        outcomes.append(("--allow", allow_root(opts.allow)))
-    if opts.disallow:
-        outcomes.append(("--disallow", disallow_root(opts.disallow)))
-    if opts.grant:
-        outcomes.append(("--grant", grant(opts.grant)))
-    if opts.revoke:
-        outcomes.append(("--revoke", revoke(opts.revoke)))
+    for directory in opts.allow:
+        outcomes.append(("--allow", allow_root(directory)))
+    for directory in opts.disallow:
+        outcomes.append(("--disallow", disallow_root(directory)))
+    for name in opts.grant:
+        outcomes.append(("--grant", grant(name)))
+    for name in opts.revoke:
+        outcomes.append(("--revoke", revoke(name)))
     for flag, (done, message) in outcomes:
         ok = ok and done
         _print_line(("" if done else "FAILED ") + message)

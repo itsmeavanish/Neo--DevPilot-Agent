@@ -80,10 +80,15 @@ run no command. On the laptop, with the agent's own Python:
 :: "Open in VS Code / Cursor" all send shell commands as typed, and each
 :: needs this grant; until it is given they are refused with this command.
 "%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --grant manual_terminal
+
+:: A coding session from the phone, in one line: the project, code, the
+:: terminal and the Claude Code CLI. Every flag may be given more than once.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --allow "C:\path\to\project" --grant run_code --grant manual_terminal --grant claude_code
 ```
 
-`--list-roots` shows what is approved; `--disallow <dir>` and `--revoke <name>`
-take it back. The Claude Code and GitHub CLIs each need their own grant:
+`--allow` takes an existing folder and fails (exit 1) on one that is missing
+or is a file; `--list-roots` shows what is approved; `--disallow <dir>` and
+`--revoke <name>` take it back. The Claude Code and GitHub CLIs each need their own grant:
 `--grant claude_code`, `--grant github_cli`. Every command the laptop runs,
 and every refusal — of a command or of a file operation — is written to
 `%USERPROFILE%\.jarvis\audit.log`: commands with their origin (`agent` or

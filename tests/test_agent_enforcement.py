@@ -1094,6 +1094,66 @@ class TestTheAuditTrailHoldsNoSecret:
         assert b"prompt with" not in laptop.mod.AUDIT_FILE.read_bytes()
 
 
+class TestPolicyFlags:
+    """K. `--allow <missing dir>` and `--allow <a file>` succeeded with exit
+    0, and a flag given twice kept only its last value."""
+
+    @pytest.mark.parametrize("kind", ["missing", "file"])
+    def test_allow_takes_an_existing_folder(self, laptop, capsys, kind):
+        target = laptop.tmp_path / ("no-such-dir" if kind == "missing" else "a-file.txt")
+        if kind == "file":
+            target.write_text("x", encoding="utf-8")
+
+        code = laptop.cli("--allow", str(target))
+
+        assert code == 1, capsys.readouterr().out
+        assert "FAILED" in capsys.readouterr().out
+        assert laptop.mod.load_policy()["roots"] == []
+
+    def test_a_flag_given_twice_applies_twice(self, laptop):
+        first, second = laptop.tmp_path / "first", laptop.tmp_path / "second"
+        first.mkdir()
+        second.mkdir()
+
+        assert laptop.cli("--allow", str(first), "--allow", str(second)) == 0
+        assert laptop.cli("--grant", "run_code", "--grant", "manual_terminal") == 0
+
+        policy = laptop.mod.load_policy()
+        normalised = [laptop.mod._normalise_path(str(p)) for p in (first, second)]
+        assert sorted(policy["roots"]) == sorted(normalised)
+        assert {"run_code", "manual_terminal"} <= set(policy["grants"])
+
+        assert laptop.cli("--disallow", str(first), "--disallow", str(second)) == 0
+        assert laptop.cli("--revoke", "run_code", "--revoke", "manual_terminal") == 0
+        policy = laptop.mod.load_policy()
+        assert policy["roots"] == []
+        assert not {"run_code", "manual_terminal"} & set(policy["grants"])
+
+    def test_one_bad_value_among_good_ones_fails_the_run_but_keeps_the_rest(self, laptop, capsys):
+        good = laptop.tmp_path / "good"
+        good.mkdir()
+
+        code = laptop.cli("--allow", str(good), "--allow", str(laptop.tmp_path / "missing"))
+
+        assert code == 1
+        out = capsys.readouterr().out
+        assert "Approved root added" in out and "FAILED" in out
+        assert laptop.mod.load_policy()["roots"] == [laptop.mod._normalise_path(str(good))]
+
+    def test_one_line_for_a_coding_session(self, laptop):
+        """What the README recommends for the coding use case, on one line."""
+        project = laptop.tmp_path / "project"
+        project.mkdir()
+
+        code = laptop.cli("--allow", str(project), "--grant", "run_code",
+                          "--grant", "manual_terminal", "--grant", "claude_code")
+
+        assert code == 0
+        policy = laptop.mod.load_policy()
+        assert laptop.mod._normalise_path(str(project)) in policy["roots"]
+        assert {"run_code", "manual_terminal", "claude_code"} <= set(policy["grants"])
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # The grant set: a message type is handled only while it is granted
 # ─────────────────────────────────────────────────────────────────────────────
