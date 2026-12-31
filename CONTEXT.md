@@ -94,6 +94,12 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 - **Receipt** — what actually ran on the laptop for a Run: command, cwd, exit status,
   duration.
 - **Undo** — reverting a Run's commit (before push) or removing its worktree.
+- **Run status** — `pending` (opened, nothing recorded yet) → `running` (one
+  stream is recording into it) → `completed` | `failed`. One stream records a
+  Run, and its Event log is written once.
+- **Run retention** — how long a Run is kept after the last thing that happened
+  to it (`JARVIS_RUN_RETENTION_DAYS`, 30 by default), then deleted together with
+  its Events, Approvals and Receipts. A Run still in progress is never pruned.
 
 ## LLM
 
