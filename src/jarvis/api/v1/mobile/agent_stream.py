@@ -212,24 +212,28 @@ class _StepLog:
 
         The thread hands a refusal back as a value rather than raising into
         a future: when the stream is cancelled mid-write nobody awaits that
-        future, and an exception in it would only surface as loop noise.
+        future, and an exception in it would only surface as loop noise. For
+        the same reason the thread is where a refusal is logged: the `await`
+        below is not resumed for a stream cancelled while the write was in
+        flight, and a refusal nobody logs is a record that silently stops.
         """
 
         def attempt():
             try:
-                return operation(self._run_id, *args, **kwargs)
+                outcome = operation(self._run_id, *args, **kwargs)
             except _STORE_REFUSED as e:
+                # Raised in this thread; its traceback travels with the exception.
+                logger.warning(
+                    "Run %s: stopped recording the stream (%s)", self._run_id, e,
+                    exc_info=(type(e), e, e.__traceback__),
+                )
                 return e
+            return outcome
 
         outcome = await asyncio.to_thread(attempt)
         if isinstance(outcome, _STORE_REFUSED):
             self._store_failed = True
             self._started = False
-            # Raised in the thread; its traceback travels with the exception.
-            logger.warning(
-                "Run %s: stopped recording the stream (%s)", self._run_id, outcome,
-                exc_info=(type(outcome), outcome, outcome.__traceback__),
-            )
             return None
         return outcome
 

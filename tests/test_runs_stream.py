@@ -7,13 +7,14 @@ is what it was before.
 Driven with a fake LLM provider and a registered fake tool — no network.
 """
 
+import asyncio
 import json
 from typing import ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
 
-from jarvis.storage import Database, RunRepository
+from jarvis.storage import Database, RunEndedError, RunRepository
 from tests.redaction_fixtures import FAKE_ROUTER_KEY, leaky_output, leaky_output_masked
 from tests.runs_fixtures import WORKSPACE
 
@@ -33,6 +34,25 @@ def client():
 def store(fresh_data_dir) -> RunRepository:
     """The store behind the API: `jarvis.db` in the configured data dir."""
     return RunRepository(Database(fresh_data_dir / "jarvis.db"))
+
+
+@pytest.fixture()
+def warnings(monkeypatch) -> list:
+    """Every warning the endpoint logs, captured before the logger sees it."""
+    import jarvis.api.v1.mobile.agent_stream as endpoint
+
+    logged: list[dict] = []
+    monkeypatch.setattr(endpoint.logger, "warning", lambda *a, **k: logged.append({"args": a, "kwargs": k}))
+    return logged
+
+
+@pytest.fixture()
+async def loop_reports() -> list[dict]:
+    """Anything the loop would otherwise only log — a generator that
+    "ignored GeneratorExit", a task whose exception was never retrieved."""
+    reported: list[dict] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+    return reported
 
 
 class ScriptedProvider:
@@ -442,14 +462,6 @@ class TestTheStoreFailingDoesNotTakeTheStreamDown:
     store stops taking events the phone gets exactly the frames it would have
     got, and the run is left for the next start to end."""
 
-    @pytest.fixture()
-    def warnings(self, monkeypatch) -> list:
-        import jarvis.api.v1.mobile.agent_stream as endpoint
-
-        logged: list[dict] = []
-        monkeypatch.setattr(endpoint.logger, "warning", lambda *a, **k: logged.append({"args": a, "kwargs": k}))
-        return logged
-
     def test_the_store_dies_at_the_second_step(self, client, no_admin_key, fresh_data_dir, store, leaky_tool, monkeypatch, warnings):
         import sqlite3
 
@@ -648,12 +660,14 @@ class TestTheStoreStaysOffTheEventLoop:
         assert reported == []  # closed cleanly: nothing was left for the loop to log
 
     async def test_a_write_in_flight_when_the_phone_went_away_lands_after_the_run_ended(
-        self, no_admin_key, fresh_data_dir, leaky_tool, monkeypatch
+        self, no_admin_key, fresh_data_dir, leaky_tool, monkeypatch, warnings, loop_reports
     ):
         """The step's write is in a worker thread when the request is
         cancelled; the thread outlives the coroutine that awaited it. Forced
         here, not raced: the write is held until the run has been ended, then
-        let go — and finds the log closed."""
+        let go — and finds the log closed. The stream that would have said so
+        is gone, so the thread that was refused says it: a record that stops
+        silently is worse than one that says it stopped."""
         import asyncio
         import threading
 
@@ -702,13 +716,27 @@ class TestTheStoreStaysOffTheEventLoop:
         assert store.get(run_id).status == "failed"
 
         let_the_write_go.set()  # the orphaned write goes ahead — after the run ended
-        await asyncio.sleep(0.1)
+        for _ in range(200):  # and is refused in its own time
+            if warnings:
+                break
+            await asyncio.sleep(0.01)
 
         log = [(e.type, e.payload) for e in store.events(run_id)]
-        assert log[-2:] == [
-            ("step", {"kind": "error", "content": "Stream closed before the run finished"}),
-            ("status", {"status": "failed", "reason": "stream_closed"}),
-        ]
+        assert log[-2:] == ENDED_BY_THE_HANG_UP
+        [warning] = warnings  # said once, by the thread that was refused
+        assert warning["args"][1] == run_id
+        exc_type, exc, _traceback = warning["kwargs"]["exc_info"]
+        assert exc_type is RunEndedError  # raised in the thread; carried with its traceback
+        assert loop_reports == []  # and nothing of it reached the stream, or the loop
+
+
+#: How a run ends when its stream goes away: a readable note, then the status
+#: with the typed reason — the same whichever thread writes it.
+ENDED_BY_THE_HANG_UP = [
+    ("step", {"kind": "error", "content": "Stream closed before the run finished"}),
+    ("status", {"status": "failed", "reason": "stream_closed"}),
+]
+
 
 def _asgi_scope(path: str) -> dict:
     """What a server hands the app for a JSON POST (the shape the test client
