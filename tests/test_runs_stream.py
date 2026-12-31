@@ -331,7 +331,9 @@ class TestTheStoreFailingDoesNotTakeTheStreamDown:
         assert [f["type"] for f in _frames(body)] == HEALTHY
         assert DONE in body
         assert attempts == ["step", "tool_call"]  # gave up after the failure, not one try per step
-        assert len(warnings) == 1 and warnings[0]["kwargs"].get("exc_info") is True
+        [warning] = warnings
+        exc_type, exc, _traceback = warning["kwargs"]["exc_info"]  # raised in the thread; carried back
+        assert exc_type is sqlite3.OperationalError and "database is locked" in str(exc)
         assert _log(store, run_id) == [("status", None), ("step", "thinking")]
         assert store.get(run_id).status == "running"  # the next start ends it; a failing store cannot
 
@@ -375,3 +377,212 @@ class TestTheStoreFailingDoesNotTakeTheStreamDown:
         assert DONE in body
         assert store.get(run_id).status == "pending"  # never claimed
         assert len(warnings) == 1
+
+
+class TestTheStoreStaysOffTheEventLoop:
+    """Every write for a run happens in a worker thread. The loop the phone's
+    other requests share must not wait for the store's lock."""
+
+    def test_the_loop_keeps_ticking_while_the_store_is_locked(self, live_client, fresh_data_dir, leaky_tool):
+        import asyncio
+        import sqlite3
+        import threading
+        import time
+
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        run_id = _open(live_client)
+
+        ticks: list[float] = []
+
+        async def ticker():
+            loop = asyncio.get_running_loop()
+            while True:
+                ticks.append(loop.time())
+                await asyncio.sleep(0.01)
+
+        async def start_ticker():
+            return asyncio.get_running_loop().create_task(ticker())
+
+        # `live_client` is context-managed: its requests run on this one loop.
+        ticking = live_client.portal.call(start_ticker)
+
+        held = threading.Event()
+
+        def hold_the_write_lock():
+            conn = sqlite3.connect(fresh_data_dir / "jarvis.db", timeout=30)
+            conn.execute("BEGIN IMMEDIATE")
+            held.set()
+            time.sleep(1.5)
+            conn.rollback()
+            conn.close()
+
+        threading.Thread(target=hold_the_write_lock).start()
+        assert held.wait(timeout=5)
+
+        try:
+            status, body = _stream(live_client, run_id=run_id)
+        finally:
+            live_client.portal.call(ticking.cancel)
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == HEALTHY
+        assert DONE in body
+        assert store.get(run_id).status == "completed"  # the writes waited for the lock, and landed
+        gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:])]
+        assert len(gaps) > 50  # the ticker ran throughout
+        assert max(gaps) < 0.5  # the lock was held for 1.5 s; a blocked loop would show it
+
+    async def test_a_phone_that_hangs_up_mid_stream_still_ends_the_run(self, no_admin_key, fresh_data_dir, leaky_tool):
+        """Cancelling the request is how the server sees a phone that went
+        away: the generator is abandoned and closed when it is collected. No
+        `await` is reliable from there, so the one store step that ends the
+        run is handed to a worker thread. Where exactly the stream was
+        interrupted is not the point; that the run is ended, and says why,
+        is."""
+        import asyncio
+        import gc
+
+        from jarvis.main import app
+
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+
+        async def hang_up() -> list[tuple[str, dict]]:
+            run_id = store.create("ab12cd", workspace=WORKSPACE, intent="show the service key").id
+            sent_bodies: list[int] = []
+            phone_is_gone = asyncio.Event()
+            delivered = False
+
+            async def receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": json.dumps({
+                        "message": "show the service key", "max_steps": 4, "run_id": run_id,
+                    }).encode(), "more_body": False}
+                await asyncio.Event().wait()  # never a disconnect: the phone is "there" until cancelled
+
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    sent_bodies.append(1)
+                    if len(sent_bodies) == 3:  # after `run` and `session`: the phone goes away
+                        phone_is_gone.set()
+                        await asyncio.Event().wait()  # never answers
+
+            request = asyncio.create_task(app(_asgi_scope("/project/ai/agent-stream"), receive, send))
+            await asyncio.wait_for(phone_is_gone.wait(), timeout=10)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+            # Abandoned, the generator is closed when it is collected — that is
+            # when its `finally` runs, as on a real server.
+            del request
+            gc.collect()
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            for _ in range(200):  # the worker thread lands the abandon shortly after
+                if store.get(run_id).status == "failed":
+                    break
+                await asyncio.sleep(0.01)
+
+            run = store.get(run_id)
+            assert (run.status, run.finished_at is not None) == ("failed", True)
+            return [(e.type, e.payload) for e in store.events(run_id)]
+
+        # Anything the loop would otherwise only log — a generator that
+        # "ignored GeneratorExit", a task whose exception was never retrieved.
+        reported: list[dict] = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+
+        log = await hang_up()
+        assert log[0] == ("status", {"status": "running"})
+        assert log[-2:] == [
+            ("step", {"kind": "error", "content": "Stream closed before the run finished"}),
+            ("status", {"status": "failed", "reason": "stream_closed"}),
+        ]
+
+        gc.collect()  # any task that ended with an error is gone by now
+        await asyncio.sleep(0.1)
+        assert reported == []  # closed cleanly: nothing was left for the loop to log
+
+    async def test_a_write_in_flight_when_the_phone_went_away_lands_after_the_run_ended(
+        self, no_admin_key, fresh_data_dir, leaky_tool, monkeypatch
+    ):
+        """The step's write is in a worker thread when the request is
+        cancelled; the thread outlives the coroutine that awaited it. Forced
+        here, not raced: the write is held until the run has been ended, then
+        let go — and finds the log closed."""
+        import asyncio
+        import threading
+
+        from jarvis.main import app
+
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        run_id = store.create("ab12cd", workspace=WORKSPACE, intent="show the service key").id
+        loop = asyncio.get_running_loop()
+        write_in_flight = asyncio.Event()
+        let_the_write_go = threading.Event()
+        real_append = RunRepository.append_event
+
+        def append_held(self, run_id_, event_type, payload, **kwargs):
+            if event_type == "tool_call" and run_id_ == run_id:
+                loop.call_soon_threadsafe(write_in_flight.set)
+                let_the_write_go.wait(timeout=10)
+            return real_append(self, run_id_, event_type, payload, **kwargs)
+
+        monkeypatch.setattr(RunRepository, "append_event", append_held)
+
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": json.dumps({
+                    "message": "show the service key", "max_steps": 4, "run_id": run_id,
+                }).encode(), "more_body": False}
+            await asyncio.Event().wait()  # never a disconnect: the phone is "there" until cancelled
+
+        async def send(message):
+            pass  # the phone takes everything it is sent
+
+        request = asyncio.create_task(app(_asgi_scope("/project/ai/agent-stream"), receive, send))
+        await asyncio.wait_for(write_in_flight.wait(), timeout=10)  # the tool call's write is now held
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+        for _ in range(200):  # the worker thread lands the abandon
+            if store.get(run_id).status == "failed":
+                break
+            await asyncio.sleep(0.01)
+        assert store.get(run_id).status == "failed"
+
+        let_the_write_go.set()  # the orphaned write goes ahead — after the run ended
+        await asyncio.sleep(0.1)
+
+        log = [(e.type, e.payload) for e in store.events(run_id)]
+        assert log[-2:] == [
+            ("step", {"kind": "error", "content": "Stream closed before the run finished"}),
+            ("status", {"status": "failed", "reason": "stream_closed"}),
+        ]
+
+def _asgi_scope(path: str) -> dict:
+    """What a server hands the app for a JSON POST (the shape the test client
+    builds), without going through a server."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "scheme": "http",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"host", b"testserver")],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+        "extensions": {"http.response.debug": {}},
+    }

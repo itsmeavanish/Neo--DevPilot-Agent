@@ -15,6 +15,7 @@ paths, server-side, once that decision can be authorized.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 from datetime import datetime
@@ -90,7 +91,8 @@ def _before(cursor: Optional[str]) -> tuple[datetime, str] | None:
 async def open_run(request: RunCreateRequest) -> dict:
     """Open a Run: `pending`, bound to the Device and the workspace, until a
     stream records into it (`POST /project/ai/agent-stream` with `run_id`)."""
-    return _runs().create(
+    run = await asyncio.to_thread(
+        _runs().create,
         request.device_id,
         workspace=request.workspace,
         intent=request.intent,
@@ -98,7 +100,8 @@ async def open_run(request: RunCreateRequest) -> dict:
         base_revision=request.base_revision,
         provider=request.provider,
         model=request.model,
-    ).to_dict()
+    )
+    return run.to_dict()
 
 
 @router.get("/runs")
@@ -110,11 +113,13 @@ async def list_runs(
 ) -> dict:
     """Runs, newest first. Filter by Device and/or workspace; page with the
     `next_cursor` of the previous page, until it is null."""
-    runs = _runs().list_runs(
+    before = _before(cursor)
+    runs = await asyncio.to_thread(
+        _runs().list_runs,
         device_id=device_id or None,
         workspace=workspace or None,
         limit=limit + 1,  # one more, to learn whether a page follows
-        before=_before(cursor),
+        before=before,
     )
     page = runs[:limit]
     return {
@@ -131,16 +136,25 @@ async def get_run(
 ) -> dict:
     """Reopen a Run: its record with its events after `after_seq`, and its
     approvals and receipts. Page the log with `next_after_seq`, until null."""
-    runs = _runs()
-    run = runs.get(run_id)
+    run, events, approvals, receipts = await asyncio.to_thread(_detail, run_id, after_seq, limit)
     if run is None:
         raise HTTPException(status_code=404, detail="No such run")
-    events = runs.events(run_id, after_seq=after_seq, limit=limit + 1)
     page = events[:limit]
     return {
         "run": run.to_dict(),
         "events": [event.to_dict() for event in page],
-        "approvals": [approval.to_dict() for approval in runs.approvals(run_id)],
-        "receipts": [receipt.to_dict() for receipt in runs.receipts(run_id)],
+        "approvals": [approval.to_dict() for approval in approvals],
+        "receipts": [receipt.to_dict() for receipt in receipts],
         "next_after_seq": page[-1].seq if len(events) > limit else None,
     }
+
+
+def _detail(run_id: str, after_seq: int, limit: int):
+    """Everything `get_run` answers with, read in one go off the loop."""
+    runs = _runs()
+    return (
+        runs.get(run_id),
+        runs.events(run_id, after_seq=after_seq, limit=limit + 1),  # one more, for `next_after_seq`
+        runs.approvals(run_id),
+        runs.receipts(run_id),
+    )
