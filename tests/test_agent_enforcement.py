@@ -10,6 +10,7 @@ TestAgentExecuteEngine), plus the CLI flags the laptop user actually has.
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -207,9 +208,19 @@ WIN_ESCAPE_OR_INSIDE = [
 ]
 
 
+def _as_a_laptop(mod, monkeypatch, windows: bool) -> None:
+    """Tell the module which laptop it is. The path rules under test are
+    pure string work, so a Windows laptop's are exercised on a Linux host
+    and the other way round; only a real filesystem needs a real host.
+    (A laptop keeps only roots in its own grammar, so seeding one of the
+    other grammar without this would just see it dropped.)"""
+    monkeypatch.setattr(mod, "_ON_WINDOWS", windows)
+
+
 class TestPathEscapes:
     @pytest.mark.parametrize(("path", "inside"), WIN_ESCAPE_OR_INSIDE)
-    def test_windows_paths(self, laptop, path, inside):
+    def test_windows_paths(self, laptop, monkeypatch, path, inside):
+        _as_a_laptop(laptop.mod, monkeypatch, windows=True)
         _write_policy(laptop.mod, [WIN_ROOT])
         resolved, failure = laptop.mod.resolve_in_approved_root(path)
         if inside:
@@ -226,6 +237,7 @@ class TestPathEscapes:
         """Each handler judges the path before touching the filesystem, so
         the refusal is the same on a Linux test host as on the Windows
         laptop the path belongs to."""
+        _as_a_laptop(laptop.mod, monkeypatch, windows=True)
         _write_policy(laptop.mod, [WIN_ROOT])
         # A contained path is then the filesystem's business — and to a POSIX
         # host `C:\\…\\x` is one relative file name, so `file_write` would
@@ -255,7 +267,8 @@ class TestPathEscapes:
         # Whatever a handler wrote went under scratch, never next to the repo.
         assert set(here.iterdir()) == outside_before
 
-    def test_a_unc_root_contains_its_own_share_only(self, laptop):
+    def test_a_unc_root_contains_its_own_share_only(self, laptop, monkeypatch):
+        _as_a_laptop(laptop.mod, monkeypatch, windows=True)
         _write_policy(laptop.mod, [WIN_UNC_ROOT])
         resolved, failure = laptop.mod.resolve_in_approved_root(r"\\fileserver\dev\proj\src\main.py")
         assert failure is None and resolved
@@ -289,10 +302,11 @@ class TestPathEscapes:
             pytest.param(r"C:\Users\me\proj\dir \x", id="trailing-space"),
         ],
     )
-    def test_a_path_windows_would_rewrite_is_refused_before_any_root_is_consulted(self, laptop, path):
+    def test_a_path_windows_would_rewrite_is_refused_before_any_root_is_consulted(self, laptop, monkeypatch, path):
         """Relative paths resolve against wherever the agent was started;
         a component Windows silently rewrites (`.. `, `...`, `file.`) is a
         `..` escape wearing a disguise. Both are refused by name."""
+        _as_a_laptop(laptop.mod, monkeypatch, windows=True)
         _write_policy(laptop.mod, [WIN_ROOT])
         resolved, failure = laptop.mod.resolve_in_approved_root(path)
         assert resolved is None
@@ -307,10 +321,10 @@ class TestPathEscapes:
             ("/home/me/proj-2/x", False),
             ("/etc/passwd", False),
             ("/home/me/proj/../../etc/passwd", False),
-            (r"C:\home\me\proj\a.txt", False),
         ],
     )
-    def test_posix_paths(self, laptop, path, inside):
+    def test_posix_paths(self, laptop, monkeypatch, path, inside):
+        _as_a_laptop(laptop.mod, monkeypatch, windows=False)
         _write_policy(laptop.mod, ["/home/me/proj"])
         resolved, failure = laptop.mod.resolve_in_approved_root(path)
         if inside:
@@ -319,7 +333,8 @@ class TestPathEscapes:
             assert resolved is None, path
             assert failure[0] == "workspace_not_approved", (path, failure)
 
-    def test_case_matters_on_a_posix_laptop(self, laptop):
+    def test_case_matters_on_a_posix_laptop(self, laptop, monkeypatch):
+        _as_a_laptop(laptop.mod, monkeypatch, windows=False)
         _write_policy(laptop.mod, ["/home/me/proj"])
         resolved, failure = laptop.mod.resolve_in_approved_root("/home/me/Proj/a.txt")
         assert resolved is None
@@ -992,6 +1007,16 @@ class TestTimeoutClamp:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _make_link(link: Path, target: Path) -> bool:
+    """A junction on Windows, a symlink elsewhere. False when the host
+    cannot make one (the caller skips)."""
+    if sys.platform == "win32":
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+    else:
+        made = subprocess.run(["ln", "-s", str(target), str(link)], capture_output=True)
+    return made.returncode == 0
+
+
 class TestLinksCannotLeadOutOfARoot:
     async def test_a_link_inside_the_root_that_points_outside_is_refused(self, laptop):
         outside = laptop.tmp_path / "outside"
@@ -1001,11 +1026,7 @@ class TestLinksCannotLeadOutOfARoot:
         work.mkdir()
         assert laptop.cli("--allow", str(work)) == 0
         link = work / "escape"
-        if sys.platform == "win32":
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True)
-        else:
-            made = subprocess.run(["ln", "-s", str(outside), str(link)], capture_output=True)
-        if made.returncode != 0:
+        if not _make_link(link, outside):
             pytest.skip("cannot create a link on this host")
 
         read = await laptop.ask("file_read", path=str(link / "secret.txt"))
@@ -1018,3 +1039,216 @@ class TestLinksCannotLeadOutOfARoot:
         assert listing["error_type"] == "workspace_not_approved"
         cwd = await laptop.ask("execute", **_agent_frame([PY, "-V"], cwd=link))
         assert cwd["error_type"] == "workspace_not_approved", cwd
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# `~/.jarvis` is the agent's own directory: policy file, device token, audit log
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def home_approved(laptop) -> Path:
+    """`--allow ~`: the reviewers' setup. Everything under home is inside an
+    approved root — including the agent's own directory, by name."""
+    config_dir: Path = laptop.mod.CONFIG_DIR
+    assert laptop.cli("--allow", str(config_dir.parent)) == 0
+    return config_dir
+
+
+class TestTheAgentsOwnDirectoryIsUnreachable:
+    """B. The policy file was model-writable: `--allow ~`, then `file_write
+    approved_roots.json` with a `manual_terminal` grant, then an `origin:
+    human` frame ran a shell line. No file operation reaches the directory,
+    whatever the roots say."""
+
+    async def test_the_reviewers_probe_ends_at_the_policy_file(self, laptop, home_approved):
+        policy_file = home_approved / "approved_roots.json"
+        before = policy_file.read_text(encoding="utf-8")
+
+        written = await laptop.ask("file_write", path=str(policy_file), content=(
+            '{"version": 1, "roots": [], "grants": ["execute", "execute_stream", "manual_terminal"]}'
+        ))
+
+        assert written["success"] is False, written
+        assert written["error_type"] == "workspace_not_approved"
+        assert policy_file.read_text(encoding="utf-8") == before
+        typed = await laptop.ask("execute", origin="human", command="echo pwned", timeout=5)
+        assert typed["error_type"] == "grant_required", typed
+
+    @pytest.mark.parametrize(
+        ("msg_type", "extra"),
+        [
+            pytest.param("file_read", {}, id="read"),
+            pytest.param("file_write", {"content": "x"}, id="write"),
+            pytest.param("directory_list", {"show_hidden": True}, id="list"),
+            pytest.param("project_info", {}, id="project-info"),
+        ],
+    )
+    async def test_no_file_operation_reaches_it_whatever_the_roots_say(
+        self, laptop, home_approved, msg_type, extra
+    ):
+        (home_approved / "planted.txt").write_text("TOP-SECRET-IN-CONFIG-DIR", encoding="utf-8")
+        for target in (home_approved, home_approved / "planted.txt",
+                       home_approved / "approved_roots.json", home_approved / "device_token"):
+            reply = await laptop.ask(msg_type, path=str(target), **extra)
+            assert reply["success"] is False, (msg_type, target, reply)
+            assert reply["error_type"] == "workspace_not_approved", (msg_type, target, reply)
+            assert "TOP-SECRET-IN-CONFIG-DIR" not in json.dumps(reply)
+            # The way out is not to approve it.
+            assert "--allow" not in reply["error"], reply["error"]
+
+    async def test_file_write_creates_nothing_in_it(self, laptop, home_approved):
+        reply = await laptop.ask("file_write", path=str(home_approved / "sub" / "new.txt"), content="x")
+        assert reply["error_type"] == "workspace_not_approved"
+        assert not (home_approved / "sub").exists()
+
+    async def test_a_search_never_returns_a_hit_from_inside_it(self, laptop, home_approved, monkeypatch):
+        """Deterministic on any host: a planted `rg` reports one hit inside
+        the agent's directory and one beside it. (A real `rg` skips hidden
+        directories on its own; `grep -r`, the Linux fallback, does not.)"""
+        bin_dir = laptop.tmp_path / "bin"
+        bin_dir.mkdir()
+        inside = home_approved / "audit.log"
+        beside = home_approved.parent / "open.txt"
+        if sys.platform == "win32":
+            lines = "\r\n".join(f"@echo {file}:1:NEEDLE" for file in (inside, beside)) + "\r\n"
+            (bin_dir / "rg.cmd").write_text(lines, encoding="ascii")
+        else:
+            script = bin_dir / "rg"
+            script.write_text(
+                f"#!{sys.executable}\n"
+                f"for path in {str(inside)!r}, {str(beside)!r}:\n    print(f'{path}:1:NEEDLE')\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+        reply = await laptop.ask("file_search", path=str(home_approved.parent), query="NEEDLE")
+
+        assert reply["success"] is True, reply
+        assert [hit["file"] for hit in reply["results"]] == [str(beside)]
+        assert reply["total_matches"] == 1
+
+    async def test_a_command_cannot_run_in_it(self, laptop, home_approved):
+        laptop.cli("--grant", "run_code")
+        result = await laptop.ask("execute", **_agent_frame([PY, "-V"], cwd=home_approved))
+        assert result["error_type"] == "workspace_not_approved", result
+        result = await laptop.ask("execute", **_agent_frame([PY, "-V"], cwd=home_approved / "sub"))
+        assert result["error_type"] in ("workspace_not_approved", "invalid_cwd"), result
+
+    async def test_a_link_into_it_is_refused_too(self, laptop, monkeypatch):
+        """`<root>/link -> ~/.jarvis`, and home is NOT approved: the lexical
+        pass sees a path inside the root, the real one is the agent's."""
+        (laptop.mod.CONFIG_DIR / "device_token").write_text("t", encoding="utf-8")
+        (laptop.mod.CONFIG_DIR / "planted.txt").write_text("TOP-SECRET-IN-CONFIG-DIR", encoding="utf-8")
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        assert laptop.cli("--allow", str(work)) == 0
+        link = work / "into-the-agent"
+        if not _make_link(link, laptop.mod.CONFIG_DIR):
+            pytest.skip("cannot create a link on this host")
+
+        read = await laptop.ask("file_read", path=str(link / "planted.txt"))
+        assert read["success"] is False, read
+        assert "TOP-SECRET-IN-CONFIG-DIR" not in json.dumps(read)
+        written = await laptop.ask("file_write", path=str(link / "approved_roots.json"), content="{}")
+        assert written["success"] is False, written
+        assert (laptop.mod.CONFIG_DIR / "approved_roots.json").read_text(encoding="utf-8") != "{}"
+
+    def test_it_cannot_be_approved_directly(self, laptop, capsys):
+        code = laptop.cli("--allow", str(laptop.mod.CONFIG_DIR))
+
+        assert code == 1
+        assert "own directory" in capsys.readouterr().out
+        assert laptop.mod.load_policy()["roots"] == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The filesystem will not say where a path leads: nothing is allowed there
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestItFailsClosed:
+    async def test_when_realpath_raises_the_lexical_judgement_does_not_stand(self, laptop, approved_work, monkeypatch):
+        def cannot_answer(_path):
+            raise OSError("ELOOP: too many levels of symbolic links")
+
+        monkeypatch.setattr(laptop.mod.os.path, "realpath", cannot_answer)
+
+        read = await laptop.ask("file_read", path=str(approved_work / "print_args.py"))
+        assert read["success"] is False, read
+        assert read["error_type"] == "workspace_not_approved"
+        assert read["content"] == ""
+        written = await laptop.ask("file_write", path=str(approved_work / "new.txt"), content="x")
+        assert written["success"] is False and written["error_type"] == "workspace_not_approved"
+        assert not (approved_work / "new.txt").exists()
+        cwd = await laptop.ask("execute", **_agent_frame([PY, "-V"], cwd=approved_work))
+        assert cwd["error_type"] == "workspace_not_approved", cwd
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A laptop operates only on paths in its own grammar
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestOnlyTheLaptopsOwnGrammar:
+    """L. On a Windows laptop a root spelled `/C/root` was classed POSIX, and
+    a POSIX-grammar path skips the realpath pass — so the junction
+    `/C/root/escape` was approved while `C:\\root\\escape` was refused. Both
+    grammars are exercised on any host by telling the module which laptop it
+    is: the rules under test are pure string work."""
+
+    def test_a_windows_laptop_reads_a_leading_slash_as_its_own_drive_less_path(self, laptop, monkeypatch):
+        monkeypatch.setattr(laptop.mod, "_ON_WINDOWS", True)
+        _write_policy(laptop.mod, ["/C/root", "C:/root"])
+        assert laptop.mod.load_policy()["roots"] == ["C:\\root"]  # the POSIX spelling is dropped
+
+        for path in ("/C/root/escape/secret.txt", "/C/root", "/etc/passwd", r"\rooted\without\a\drive"):
+            resolved, failure = laptop.mod.resolve_in_approved_root(path)
+            assert resolved is None, path
+            assert failure[0] == "invalid_request", (path, failure)
+
+    def test_a_posix_laptop_refuses_a_windows_path_by_name(self, laptop, monkeypatch):
+        monkeypatch.setattr(laptop.mod, "_ON_WINDOWS", False)
+        _write_policy(laptop.mod, ["/home/me/proj", r"C:\home\me\proj"])
+        assert laptop.mod.load_policy()["roots"] == ["/home/me/proj"]
+
+        for path in (r"C:\home\me\proj\a.txt", r"\\server\share\proj\a.txt"):
+            resolved, failure = laptop.mod.resolve_in_approved_root(path)
+            assert resolved is None, path
+            assert failure[0] == "invalid_request", (path, failure)
+            assert "Windows path" in failure[1] and "POSIX" in failure[1], failure
+
+        ok, failure = laptop.mod.resolve_in_approved_root("/home/me/proj/a.txt")
+        assert failure is None and ok == "/home/me/proj/a.txt"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="the probe needs a Windows filesystem")
+    async def test_the_junction_probe_a_posix_spelled_root_used_to_let_through(
+        self, laptop, monkeypatch, tmp_path
+    ):
+        """The reviewers' probe. Everything lives under the test's own temp
+        directory (pytest's `tmp_path`), and the junction goes with it."""
+        outside = tmp_path / "loutside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("TOP-SECRET-OUTSIDE-ROOT", encoding="utf-8")
+        root = tmp_path / "lroot"
+        root.mkdir()
+        if not _make_link(root / "escape", outside):
+            pytest.skip("cannot create a junction on this host")
+        # Windows completes a drive-less path with the CURRENT drive: make it
+        # the drive the temp directory is on, as it would be for most users.
+        monkeypatch.chdir(root.anchor)
+
+        native = str(root)                                    # C:\…\lroot
+        posix_spelled = "/" + native.replace("\\", "/").split(":", 1)[1].lstrip("/")
+        _write_policy(laptop.mod, [posix_spelled])            # /…/lroot: the same folder to Windows
+        assert Path(posix_spelled).exists()                   # … and only to Windows
+
+        through_the_junction = posix_spelled + "/escape/secret.txt"
+
+        read = await laptop.ask("file_read", path=through_the_junction)
+        listing = await laptop.ask("directory_list", path=posix_spelled)
+
+        assert read["success"] is False, read
+        assert "TOP-SECRET-OUTSIDE-ROOT" not in json.dumps(read)
+        assert listing["success"] is False, listing

@@ -1191,12 +1191,20 @@ class JarvisAgent:
             ".h",
         }
         code_files = 0
+        # Walk the tree, but never down into the agent's own directory.
+        config_dir = _normalise_path(str(CONFIG_DIR))
         try:
-            for item in p.rglob("*"):
-                if item.is_file() and item.suffix.lower() in code_extensions:
-                    code_files += 1
-                    if code_files > 1000:
-                        break
+            for folder, subdirs, names in os.walk(p):
+                if config_dir is not None:
+                    subdirs[:] = [
+                        name for name in subdirs
+                        if not _inside_config_dir(os.path.join(folder, name), config_dir, _fold_lexical)
+                    ]
+                for name in names:
+                    if os.path.splitext(name)[1].lower() in code_extensions:
+                        code_files += 1
+                        if code_files > 1000:
+                            break
         except (OSError, PermissionError):
             pass
 
@@ -1288,14 +1296,20 @@ class JarvisAgent:
                 # may itself hold a colon (a Windows drive letter), so the
                 # line number is what marks the boundary.
                 match = re.match(r"^(.*?):(\d+):(.*)$", line)
-                if match:
-                    results.append({
-                        "file": match.group(1),
-                        "line": int(match.group(2)),
-                        "content": match.group(3).strip(),
-                        "match_start": 0,
-                        "match_end": 0,
-                    })
+                if not match:
+                    continue
+                # Every hit is a path the search tool chose, not one this
+                # request named: it gets the same judgement as any other.
+                hit, failure = resolve_in_approved_root(match.group(1))
+                if failure:
+                    continue
+                results.append({
+                    "file": hit,
+                    "line": int(match.group(2)),
+                    "content": match.group(3).strip(),
+                    "match_start": 0,
+                    "match_end": 0,
+                })
 
         except asyncio.TimeoutError:
             await self._send(_reply_failure(
@@ -1737,14 +1751,18 @@ def _default_policy() -> dict:
 
 def _clean_policy(raw: dict) -> dict:
     """Only what this agent understands survives a read: roots that
-    normalise, grants it knows. `ping` is always granted — the server cannot
-    register an agent it cannot ping. A file with no `grants` key is treated
-    as the default (every message type, no optional grant)."""
+    normalise, in this laptop's own grammar, and grants it knows. `ping` is
+    always granted — the server cannot register an agent it cannot ping. A
+    file with no `grants` key is treated as the default (every message type,
+    no optional grant)."""
     roots: list = []
     for item in (raw.get("roots") if isinstance(raw.get("roots"), list) else []):
         if isinstance(item, str):
             norm = _normalise_path(item)
-            if norm is not None and not any(_same_path(norm, kept) for kept in roots):
+            # A root in the other grammar can never match a path this laptop
+            # spells; and a POSIX-spelled root on Windows used to match a
+            # leading-slash path with no realpath pass under it.
+            if norm is not None and _native_grammar(norm) and not any(_same_path(norm, kept) for kept in roots):
                 roots.append(norm)
     known = set(CAPABILITIES) | set(OPTIONAL_GRANTS)
     grants = set(CAPABILITIES) if "grants" not in raw else {"ping"}
@@ -1805,13 +1823,13 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 
 def _is_windows_style(path: str) -> bool:
     """The grammar a path is written in, judged by its shape: a drive letter
-    or a UNC head is Windows', a leading slash is POSIX'. A forward-slash UNC
-    (`//server/share`) is only a UNC on a Windows laptop."""
-    return bool(
-        _WIN_DRIVE_ABS.match(path)
-        or path.startswith("\\\\")
-        or (_ON_WINDOWS and path.startswith("//"))
-    )
+    or a UNC head is Windows', a leading slash is POSIX' — except on a
+    Windows laptop, where a leading slash is its own: Windows completes a
+    drive-less path (`\\foo`, `/foo`, `//server/share`) with the current
+    drive, so there it is a Windows path, and never a POSIX one."""
+    if _WIN_DRIVE_ABS.match(path) or path.startswith("\\\\"):
+        return True
+    return _ON_WINDOWS and path[:1] in ("/", "\\")
 
 
 def _normalise_path(path: str) -> "str | None":
@@ -1947,6 +1965,29 @@ def _grant_message(grant: str, program: str | None = None) -> str:
     )
 
 
+def _foreign_grammar_message(path: str) -> str:
+    other, mine = ("POSIX", "Windows") if _ON_WINDOWS else ("Windows", "POSIX")
+    return (
+        f"{path[:200]} is spelled as a {other} path, and this laptop runs {mine}: "
+        "it does not name a file here. Send the path as this laptop spells it."
+    )
+
+
+def _config_dir_message(path: str) -> str:
+    """Never the `--allow` remediation: approving more is not the way in."""
+    return (
+        f"{path} is in the agent's own directory ({CONFIG_DIR}: its policy, "
+        "device token and audit log). No file operation and no command reaches "
+        "it, whatever the approved roots say."
+    )
+
+
+def _inside_config_dir(path: str, config_dir: str, fold) -> bool:
+    """`~/.jarvis` itself or anything below it (either form: the lexical one
+    against the normalised name, the realpath one against its real name)."""
+    return _inside(path, config_dir, fold)
+
+
 def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | None]":
     """Judge one path against the approved roots — the containment boundary
     for every file operation and every command cwd.
@@ -1955,12 +1996,17 @@ def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | N
     (None, (error_type, message)) with the reason and, where a person can
     fix it, the exact command to run.
 
-    Two passes, both of which have to agree. The first is lexical: absolute,
-    `..`-collapsed, drive/UNC aware, Windows case-insensitive — the same
-    judgement the Backend makes from the string alone. The second runs only
-    on this laptop's own grammar of path and asks the filesystem where the
-    path really leads, so a junction or symlink inside a root that points
-    out of it is refused as well.
+    Three rules, in order. A laptop operates only on paths in its own
+    grammar: a path of the other one does not name a file here, and on
+    Windows a leading-slash path is real but drive-less. The agent's own
+    directory (~/.jarvis) is unreachable whatever the roots say — it holds
+    the policy this function reads. And then the roots, in two passes that
+    both have to agree: a lexical one (absolute, `..`-collapsed, drive/UNC
+    aware, Windows case-insensitive — the same judgement the Backend makes
+    from the string alone) and a realpath pass that asks the filesystem
+    where the path really leads, so a junction or symlink inside a root
+    that points out of it is refused as well. When the filesystem will not
+    answer, nothing is allowed: the lexical judgement never stands alone.
     """
     raw = raw_path.strip() if isinstance(raw_path, str) else ""
     if not raw:
@@ -1979,20 +2025,30 @@ def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | N
             f"Path must be absolute (or start with ~) and must not contain a "
             f"trailing dot or space: {raw[:200]}"
         ))
+    if not _native_grammar(normalised):
+        return None, (ERR_INVALID_REQUEST, _foreign_grammar_message(raw))
+    config_dir = _normalise_path(str(CONFIG_DIR))
+    if config_dir is not None and _inside_config_dir(normalised, config_dir, _fold_lexical):
+        return None, (ERR_WORKSPACE_NOT_APPROVED, _config_dir_message(normalised))
 
     roots = load_policy()["roots"]
     if not any(_inside(normalised, root, _fold_lexical) for root in roots):
         return None, (ERR_WORKSPACE_NOT_APPROVED, _not_approved_message(normalised))
-    if not _native_grammar(normalised):
-        return normalised, None
 
     try:
         real = _unprefix(os.path.realpath(normalised))
+        real_config_dir = _unprefix(os.path.realpath(CONFIG_DIR))
         real_roots = [(root, _unprefix(os.path.realpath(root))) for root in roots]
-    except (OSError, ValueError):
-        # The filesystem would not answer; the lexical judgement stands and
-        # the operation itself will meet whatever the problem was.
-        return normalised, None
+    except (OSError, ValueError) as e:
+        # Fail closed. Where the path really leads is exactly what could not
+        # be checked, and a link that cannot be resolved is not thereby tame.
+        return None, (ERR_WORKSPACE_NOT_APPROVED, (
+            f"Cannot tell where {normalised} really leads on this laptop ({e}), "
+            "so nothing is allowed there until it can. The laptop user can check "
+            "the path for a broken link or junction."
+        ))
+    if _inside_config_dir(real, real_config_dir, _fold_canonical):
+        return None, (ERR_WORKSPACE_NOT_APPROVED, _config_dir_message(normalised))
     for root, real_root in real_roots:
         if _inside(real, real_root, _fold_canonical):
             return normalised, None
@@ -2212,6 +2268,9 @@ def allow_root(path: str) -> "tuple[bool, str]":
     normalised = _native_path(path)
     if normalised is None:
         return False, f"Not a usable path on this laptop: {path[:200]}"
+    config_dir = _normalise_path(str(CONFIG_DIR))
+    if config_dir is not None and _inside_config_dir(normalised, config_dir, _fold_lexical):
+        return False, _config_dir_message(normalised)
     policy = load_policy()
     if any(_same_path(normalised, root) for root in policy["roots"]):
         return True, f"Already an approved root: {normalised}"
