@@ -561,8 +561,8 @@ What matters when resuming, per area:
 
 Finished after a usage-limit cut-off: the first agent's seven commits, its WIP refactor
 (kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
-a merge of `main` (#53/#54/#55) and the protocol-4 sequence rule. **Suite on the branch:
-976 passed / 0 failed** (`main`: 747).
+a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule. **Suite on the branch:
+983 passed / 0 failed** (`main` after #61: 752).
 
 **Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
 The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
@@ -630,8 +630,9 @@ them — pre-existing policy, not changed here); argv arguments are not root-con
 laptop until the app passes one.
 
 #### Open / paused
-- **Awaiting the owner's review: PR #56** (#25 + #57) — ready for review, CI green, NOT
-  merged. It is a protocol break on purpose: once deployed, every older agent is refused at
+- **Awaiting the owner's review: PR #56** (#25 + #57) — ready for review, NOT
+  merged (check its CI status before relying on it). It is a protocol break on
+  purpose: once deployed, every older agent is refused at
   `register` and told to update. Deploy the Backend first, then replace
   `agent-installer/jarvis_agent.py` on each laptop and restart the agent. An `http://`
   server URL to any non-loopback host is refused (#55) — `JARVIS_SERVER` must be `https://`.
