@@ -1136,23 +1136,24 @@ class TestRetentionSweep:
     async def test_a_failing_sweep_does_not_stop_the_next_one(self):
         from jarvis.storage.run_retention import retention_loop
 
-        outcomes = iter([RuntimeError("database is locked"), 0, 0])
-        swept = []
+        attempts: list[int] = []  # one entry per sweep, in order; never runs out
 
         async def sweep():
-            outcome = next(outcomes)
-            if isinstance(outcome, Exception):
-                raise outcome
-            swept.append(outcome)
+            attempts.append(len(attempts) + 1)
+            if len(attempts) == 1:
+                raise RuntimeError("database is locked")
+            return 0
 
         task = asyncio.create_task(retention_loop(interval=timedelta(0), sweep=sweep))
         try:
-            for _ in range(20):
+            for _ in range(200):
+                if len(attempts) >= 3:
+                    break
                 await asyncio.sleep(0)
         finally:
             task.cancel()
 
-        assert len(swept) == 2  # the error was logged and the loop went on
+        assert len(attempts) >= 3  # the error was logged and the loop went on
 
     def test_starting_the_app_prunes_what_is_old_by_the_real_clock(self, boot_app, fresh_data_dir):
         from jarvis.storage.columns import utcnow
