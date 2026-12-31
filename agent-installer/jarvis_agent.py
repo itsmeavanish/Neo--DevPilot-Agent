@@ -263,9 +263,13 @@ def _verify_inbound(frame, shared_secret: str, last_seq: int, now=None):
     for the same reasons. Unsigned, then bad signature, then sequence, then
     clock: only a frame the server really signed can be called clock skew, so
     a forger never draws the typed reply; and a captured frame replayed later
-    is named a replay by its sequence, however old it is. A signed frame with
-    no `seq` is from a Backend that predates sequencing and is accepted —
-    protocol 3 kept it that way.
+    is named a replay by its sequence, however old it is.
+
+    A signed frame is a sequenced one, always (protocol 4, #57): one with no
+    `seq` is refused like a replay, and unconditionally — this gate consults
+    the frame, the secret and the counter, nothing else. The Backend numbers
+    every frame it sends, so a frame without one can only come from a Backend
+    that predates the protocol, and `register` refuses those first.
     """
     if not isinstance(frame, dict):
         return None, ("unreadable", None)
@@ -273,12 +277,9 @@ def _verify_inbound(frame, shared_secret: str, last_seq: int, now=None):
         return None, ("unsigned", None)
     if not _hmac_signature_genuine(frame, shared_secret):
         return None, ("bad_signature", None)
-    if "seq" in frame:
-        seq = frame["seq"]
-        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= last_seq:
-            return None, ("bad_sequence", None)
-    else:
-        seq = None
+    seq = frame.get("seq")  # absent and null are the same refusal
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq <= last_seq:
+        return None, ("bad_sequence", None)
     offset = int(frame["_hmac_timestamp"]) - (time.time() if now is None else now)
     if abs(offset) > _HMAC_TOLERANCE_SECONDS:
         return None, ("clock_skew", offset)
@@ -1319,10 +1320,10 @@ class JarvisAgent:
     async def handle_message(self, msg):
         # ── Gate (#24 transport) ──────────────────────────────────────────
         # Nothing below runs for a frame that is not signed with this
-        # session's secret, that replays an older sequence number, or whose
-        # clock skew makes it unverifiable; and no request id runs twice.
-        # The gate runs before the first await, so concurrent handler tasks
-        # still judge frames in arrival order.
+        # session's secret, that replays an older sequence number or carries
+        # none at all (#57), or whose clock skew makes it unverifiable; and no
+        # request id runs twice. The gate runs before the first await, so
+        # concurrent handler tasks still judge frames in arrival order.
         try:
             frame = json.loads(msg)
         except ValueError:
@@ -1334,8 +1335,7 @@ class JarvisAgent:
             except Exception as e:
                 self.log(f"Error: {e}", "ERROR")
             return
-        if seq is not None:
-            self._inbound_seq = seq
+        self._inbound_seq = seq  # an accepted frame always carries a number
         data = frame
         if data.get("type") == "error":
             # The server's typed error about the connection itself (clock
@@ -1418,8 +1418,10 @@ class JarvisAgent:
         genuine, so the server is told why the request it carries did not
         run — it fails that request at once instead of timing out. An
         unsigned or tampered frame that asks for something is answered
-        `unauthorized`, the way a wrong session token used to be; a replay
-        gets nothing, so the original request is not answered twice.
+        `unauthorized`, the way a wrong session token used to be; a replay —
+        or a signed frame with no sequence, which protocol 4 refuses the same
+        way (#57) — gets nothing, so the original request is not answered
+        twice. Only a frame's type is ever logged here, never its payload.
         """
         reason, offset = refusal
         count = self._rejected.get(reason, 0) + 1
@@ -1441,6 +1443,9 @@ class JarvisAgent:
                     "sync the clock (Windows: w32tm /resync).",
                     clock_offset_seconds=seconds,
                 ))
+        elif reason == "bad_sequence" and "seq" not in frame:
+            self.log(f"Refused a signed frame with no sequence number from the server ({kind}); "
+                     f"protocol 4 requires one [{count} this session]", "WARN")
         elif reason == "bad_sequence":
             self.log(f"Refused a replayed or out-of-order frame from the server ({kind}) "
                      f"[{count} this session]", "WARN")

@@ -13,6 +13,7 @@ Seams (pre-agreed in the ticket):
 
 import asyncio
 import json
+import logging
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -29,12 +30,27 @@ from tests.wire import SigningPeer, next_frame, signed
 # (see tests/redaction_fixtures.py).
 SECRET = "a-per-" + "session-secret-0f0f0f0f"
 
+
+@pytest.fixture
+def gate_logs(caplog):
+    """What the registry's logger says. jarvis loggers own a handler and never
+    propagate, so caplog sees nothing unless propagation is switched on for
+    this one for the duration of a test."""
+    logger = logging.getLogger("jarvis.devices.agent_registry")
+    saved = logger.propagate
+    logger.propagate = True
+    yield caplog
+    logger.propagate = saved
+
 # ─────────────────────────────────────────────────────────────────────────────
 # hmac_auth: sign, verify, sequence
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _signed(payload: dict, seq=None, *, secret: str = SECRET, timestamp: int | None = None) -> dict:
+def _signed(payload: dict, seq: int, *, secret: str = SECRET, timestamp: int | None = None) -> dict:
+    """A frame exactly as the Backend's own signer builds it — `seq` is
+    required here as it is there. A frame without one is `tests.wire.signed`
+    with `seq=None`."""
     return hmac_auth.sign_message(payload, secret, seq=seq, timestamp=timestamp)
 
 
@@ -56,14 +72,14 @@ class TestSignAndVerify:
 
     def test_verify_message_round_trips_and_names_why_a_frame_failed(self):
         """The plain helper: genuine and fresh, or a reason."""
-        frame = _signed({"type": "ping"})
+        frame = _signed({"type": "ping"}, seq=1)
         assert hmac_auth.verify_message(frame, SECRET) == (True, None)
 
         tampered = {**frame, "type": "execute"}
         valid, reason = hmac_auth.verify_message(tampered, SECRET)
         assert valid is False and reason == "signature_mismatch"
 
-        old = _signed({"type": "ping"}, timestamp=int(time.time()) - 5 * 60)
+        old = _signed({"type": "ping"}, seq=1, timestamp=int(time.time()) - 5 * 60)
         assert hmac_auth.verify_message(old, SECRET) == (False, "timestamp_expired")
 
         unsigned = {"type": "ping"}
@@ -179,24 +195,70 @@ class TestSequenceIsMonotonic:
 
     @pytest.mark.parametrize("seq", ["2", 2.0, True, None], ids=["str", "float", "bool", "null"])
     def test_a_sequence_that_is_not_an_integer_is_refused(self, seq):
-        # Built into the payload, so the key is on the wire with each bad type
-        # (`seq=None` as an argument would mean "no sequence", an older agent).
-        frame = hmac_auth.sign_message({"type": "pong", "seq": seq}, SECRET)
+        # Genuinely signed — a peer that holds the secret and numbers its frame
+        # wrongly — so the refusal names the sequence, not the signature.
+        # (`None` puts a null on the wire; no key at all is the case below.)
+        frame = signed(SECRET, seq, "pong")
 
         verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=1)
 
         assert isinstance(verdict, hmac_auth.FrameRejected)
         assert verdict.reason == hmac_auth.BAD_SEQUENCE
 
-    def test_a_signed_frame_with_no_sequence_is_accepted_for_an_older_agent(self):
-        """The agent shipped with #21 signs but does not sequence. Protocol
-        stays 3, so its frames are authenticated by signature and timestamp
-        alone — `seq` is None to say they were not sequenced."""
-        frame = _signed({"type": "pong"})
+
+class TestASequenceIsRequired:
+    """Protocol 4 (#57): every signed frame is sequenced, with no transition
+    and no setting. The acceptance #55 kept for an agent that predates
+    sequencing is gone — nothing that speaks protocol 4 sends such a frame."""
+
+    def test_a_signed_frame_with_no_sequence_is_refused_as_a_bad_sequence(self):
+        """Genuine — signed with this session's secret — and still refused: it
+        is what a peer that predates sequencing sends. Named a sequence fault,
+        never a signature fault."""
+        frame = signed(SECRET, None, "pong")
 
         verdict = hmac_auth.verify_frame(frame, SECRET, last_seq=41)
 
-        assert verdict == hmac_auth.FrameAccepted(frame, None)
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+        assert "no seq" in verdict.detail
+        assert verdict.message is frame
+
+    def test_the_backend_cannot_sign_a_frame_without_a_sequence(self):
+        """The one way a frame leaves this Backend refuses to number it with
+        anything but an integer: no caller can build the frame the gate
+        refuses, not by accident and not by omission."""
+        with pytest.raises(TypeError):
+            hmac_auth.sign_message({"type": "pong"}, SECRET)  # no seq at all
+        for seq in (None, "2", 2.0, True):
+            with pytest.raises(TypeError):
+                hmac_auth.sign_message({"type": "pong"}, SECRET, seq=seq)
+
+    def test_the_sequence_given_by_the_caller_is_the_one_that_is_signed(self):
+        """The registry's counter is the authority: a payload that arrives
+        carrying a `seq` of its own leaves numbered by the counter."""
+        frame = hmac_auth.sign_message({"type": "pong", "seq": 99}, SECRET, seq=1)
+
+        assert frame["seq"] == 1
+        assert isinstance(hmac_auth.verify_frame(frame, SECRET, last_seq=0), hmac_auth.FrameAccepted)
+
+    def test_lenient_mode_still_refuses_a_signed_frame_with_no_sequence(self):
+        """`hmac_strict` off waives the signature, never the sequence rule: a
+        frame that IS signed and carries no `seq` is refused all the same."""
+        verdict = hmac_auth.verify_frame(
+            signed(SECRET, None, "pong"), SECRET, last_seq=0, require_signature=False
+        )
+
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+
+    def test_a_correctly_sequenced_stream_passes(self):
+        """The other half of the rule: what protocol 4 sends is accepted, each
+        frame judged against the one before it."""
+        for seq in (1, 2, 3):
+            frame = signed(SECRET, seq, "pong")
+
+            assert hmac_auth.verify_frame(frame, SECRET, last_seq=seq - 1) == hmac_auth.FrameAccepted(frame, seq)
 
 
 class TestClockSkewIsTyped:
@@ -553,16 +615,33 @@ class TestInboundGate:
         assert verdict.reason == hmac_auth.UNREADABLE
         assert agent.rejected_frames == {"unreadable": 1}
 
-    async def test_an_agent_that_predates_sequencing_is_still_heard(self):
-        """Protocol stays 3: the agent shipped with #21 signs but does not
-        sequence, and it must keep working until it is updated."""
+    async def test_a_signed_frame_with_no_sequence_is_dropped_and_counted(self, gate_logs):
+        """Dropped like a replay, counted under `bad_sequence`, and logged by
+        its type and the reason — never its payload. The counter does not
+        move, so the next real frame is judged exactly as it would have been."""
         reg, agent, _ = await _registered()
+        gate_logs.clear()
+        frame = signed(agent.hmac_secret, None, "execute", command="echo the-payload", request_id="r")
 
-        verdict = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, None, "pong")))
+        verdict = await reg.verify_inbound(agent, json.dumps(frame))
 
-        assert isinstance(verdict, hmac_auth.FrameAccepted) and verdict.seq is None
+        assert isinstance(verdict, hmac_auth.FrameRejected)
+        assert verdict.reason == hmac_auth.BAD_SEQUENCE
+        assert agent.rejected_frames == {"bad_sequence": 1}
         assert agent.inbound_seq == 0
-        assert agent.rejected_frames == {}
+        out = gate_logs.text
+        assert "bad_sequence" in out and "execute" in out and "no seq" in out
+        assert "the-payload" not in out
+
+    async def test_a_seq_less_frame_does_not_push_the_counter(self, gate_logs):
+        """What follows a refused seq-less frame is judged on its own number."""
+        reg, agent, _ = await _registered()
+        await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, None, "pong")))
+
+        real = await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, 1, "pong")))
+
+        assert isinstance(real, hmac_auth.FrameAccepted) and real.seq == 1
+        assert agent.rejected_frames == {"bad_sequence": 1}
 
 
 class TestLenientModeIsOptIn:
@@ -1118,6 +1197,60 @@ class TestTheAgentsGate:
         # The forged frame is answered unauthorized; the real one, seq 1, still
         # passes — the counter never moved to 5000.
         assert [f["type"] for f in agent.ws.sent] == ["error", "pong"]
+
+    async def test_a_signed_frame_with_no_sequence_is_refused_and_never_runs(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Protocol 4 has no seq-less transition on the laptop either (#57):
+        the Backend always numbers its frames. This one is genuine — signed
+        with this session's secret — and still refused, unconditionally: the
+        gate consults the frame, the secret and the counter, nothing else.
+        Nothing runs; the reason is logged by type and never by payload; it is
+        counted; and nothing is sent back, exactly as for a replay."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+        marker = tmp_path / "ran.txt"
+        seq_less = json.dumps(signed(
+            AGENT_SECRET, None, "execute", origin="human",
+            command=_append_line(marker, mod), request_id="r",
+        ))
+
+        await agent.handle_message(seq_less)
+
+        assert _lines(marker) == 0
+        assert agent.ws.sent == []
+        assert agent._rejected == {"bad_sequence": 1}
+        out = capsys.readouterr().out
+        assert "no sequence" in out and "(execute)" in out
+        assert str(marker) not in out
+
+    async def test_the_next_numbered_frame_still_passes_after_a_seq_less_one(self, tmp_path, monkeypatch):
+        """A refused seq-less frame leaves the counter where it was, so the
+        Backend's real next frame — seq 1 — is accepted as usual."""
+        mod, agent, server = await _connected(tmp_path, monkeypatch)
+
+        await agent.handle_message(json.dumps(signed(AGENT_SECRET, None, "ping", request_id="p")))
+        await agent.handle_message(server.text("ping", request_id="p"))
+
+        assert [f["type"] for f in agent.ws.sent] == ["pong"]
+        assert agent._inbound_seq == 1
+
+    @pytest.mark.parametrize(
+        "seq", [None, "1", 1.0, True, 0, -1, 1],
+        ids=["absent", "str", "float", "bool", "zero", "negative", "replayed"],
+    )
+    def test_the_agents_verifier_refuses_every_sequence_but_the_next_one(self, tmp_path, monkeypatch, seq):
+        """The gate as a pure function, over everything a peer can put in
+        `seq`: nothing but an integer that advances past the last one is
+        accepted. (`1` is judged against a last seq of 1 — a replay of itself.)"""
+        mod = load_agent_module(tmp_path, monkeypatch)
+        last = 1 if seq == 1 else 0
+
+        assert mod._verify_inbound(signed(AGENT_SECRET, seq, "ping"), AGENT_SECRET, last) == (
+            None, ("bad_sequence", None),
+        )
+        assert mod._verify_inbound(signed(AGENT_SECRET, last + 1, "ping"), AGENT_SECRET, last) == (
+            last + 1, None,
+        )
 
     async def test_a_clock_skewed_command_is_refused_with_a_typed_reply(self, tmp_path, monkeypatch, capsys):
         """The server's clock and this laptop's differ by ten minutes: the

@@ -9,14 +9,19 @@ order (see `verify_frame`):
   1. it is signed at all                        — else ``unsigned``
   2. the signature is this session's, for this
      exact frame (``seq`` included)             — else ``bad_signature``
-  3. its ``seq`` is an integer that follows the
-     last one accepted                          — else ``bad_sequence``
+  3. it carries a ``seq`` that is an integer
+     and follows the last one accepted          — else ``bad_sequence``
   4. its timestamp is inside the window         — else ``clock_skew``
 
 The order is the security property. Only a frame the peer really signed can be
 reported as clock skew, so a forger can never draw the typed reply out of the
 receiver; and a captured frame replayed later is named a replay by its
 sequence, whatever its age.
+
+Protocol 4 made the sequence unconditional (#57): a signed frame with no `seq`
+is refused as ``bad_sequence``, with no setting that allows it. Both sides
+always number what they send, so such a frame can only come from a peer that
+predates the protocol — and `register` refuses those before a session exists.
 
 The Laptop Agent (`agent-installer/jarvis_agent.py`) cannot import this module
 and carries its own copy; `tests/test_message_signing.py` runs each side's
@@ -48,7 +53,7 @@ SEQUENCE_FIELD = "seq"
 UNREADABLE = "unreadable"        # not a JSON object at all
 UNSIGNED = "unsigned"            # not signed with both HMAC fields
 BAD_SIGNATURE = "bad_signature"  # not signed with this session's secret
-BAD_SEQUENCE = "bad_sequence"    # replayed, out of order, or not an integer
+BAD_SEQUENCE = "bad_sequence"    # missing, replayed, out of order, or not an integer
 CLOCK_SKEW = "clock_skew"        # genuine, but outside the timestamp window
 
 
@@ -61,23 +66,25 @@ def sign_message(
     payload: dict,
     shared_secret: str,
     *,
-    seq: Optional[int] = None,
+    seq: int,
     timestamp: Optional[int] = None,
 ) -> dict:
     """
     Sign a frame with HMAC-SHA256.
 
-    Adds `_hmac_timestamp` and `_hmac_signature`, and `seq` when one is given.
-    The sequence is signed with the rest, so a replay cannot be renumbered.
-    `seq=None` produces the frame an agent that predates sequencing sends:
-    signed, with no sequence. Nothing in this Backend sends such a frame.
+    Adds `seq`, `_hmac_timestamp` and `_hmac_signature`. The sequence is
+    signed with the rest, so a replay cannot be renumbered. `seq` is required
+    and has to be an integer: every frame this Backend sends is numbered, so
+    there is no way to build the frame the gate refuses for lacking one (#57).
+    A `seq` already inside `payload` is replaced — the caller's counter is the
+    authority.
 
     `timestamp` is seconds since the epoch; it defaults to now and exists so a
     test can stamp a frame.
     """
-    frame = dict(payload)
-    if seq is not None:
-        frame[SEQUENCE_FIELD] = seq
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        raise TypeError(f"a frame's seq must be an integer, not {type(seq).__name__}")
+    frame = {**payload, SEQUENCE_FIELD: seq}
     timestamp_str = str(int(time.time() if timestamp is None else timestamp))
     signature = hmac.new(
         shared_secret.encode(),
@@ -107,8 +114,9 @@ def verify_message(
 
 @dataclass(frozen=True)
 class FrameAccepted:
-    """A frame that passed the gate. `seq` is its sequence number, or None for
-    a signed frame that carried none (an agent that predates sequencing)."""
+    """A frame that passed the gate. `seq` is its sequence number. It is None
+    only in the lenient mode (`hmac_strict` off) for an unsigned frame that
+    carried none: a signed frame without one is refused."""
     message: dict
     seq: Optional[int]
 
@@ -146,7 +154,8 @@ def verify_frame(
 
     `require_signature=False` is the lenient mode (`hmac_strict` off): an
     unsigned frame is taken as given, the way frames were before signing. A
-    frame that is signed and wrong is still refused.
+    frame that is signed and wrong is still refused, and so is a signed frame
+    with no sequence — that rule has no lenient mode.
     """
     if not isinstance(frame, dict):
         return FrameRejected(UNREADABLE, "frame is not a JSON object")
@@ -160,14 +169,17 @@ def verify_frame(
     if not genuine:
         return FrameRejected(BAD_SIGNATURE, why, message=frame)
 
-    if SEQUENCE_FIELD in frame:
-        seq = frame[SEQUENCE_FIELD]
-        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= last_seq:
-            return FrameRejected(
-                BAD_SEQUENCE, f"seq {str(seq)[:40]!r} does not follow {last_seq}", message=frame
-            )
-    else:
-        seq = None
+    # A signed frame is a sequenced one, always (#57). The missing key is
+    # named apart from a bad value so the log says which it was.
+    if SEQUENCE_FIELD not in frame:
+        return FrameRejected(
+            BAD_SEQUENCE, "a signed frame with no seq; protocol 4 requires one", message=frame
+        )
+    seq = frame[SEQUENCE_FIELD]
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq <= last_seq:
+        return FrameRejected(
+            BAD_SEQUENCE, f"seq {str(seq)[:40]!r} does not follow {last_seq}", message=frame
+        )
 
     offset = _clock_offset(frame, now)
     if abs(offset) > tolerance:
