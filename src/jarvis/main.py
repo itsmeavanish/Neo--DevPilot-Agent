@@ -46,6 +46,13 @@ async def lifespan(app: FastAPI):
     logger.info(f"Persistent store ready at {default_database().path} "
                 f"({len(applied)} migration(s) applied)")
 
+    # A run still `running` was being recorded by a process that no longer
+    # exists. End it now, saying why, before anything reads it as live.
+    from jarvis.storage.runs import RunRepository
+    interrupted = RunRepository(default_database()).fail_interrupted()
+    if interrupted:
+        logger.warning(f"Ended {interrupted} run(s) still marked running by a previous process")
+
     # Initialize tools
     from jarvis.tools.registry import load_builtin_tools
     load_builtin_tools()
@@ -74,10 +81,15 @@ async def lifespan(app: FastAPI):
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
+    # Run retention: what the policy says is old is pruned now, and daily.
+    from jarvis.storage.run_retention import retention_loop
+    retention_task = asyncio.create_task(retention_loop())
+
     yield
 
     # Shutdown
     heartbeat_task.cancel()
+    retention_task.cancel()
     logger.info("Shutting down JARVIS")
 
 

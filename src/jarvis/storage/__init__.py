@@ -1,10 +1,13 @@
 """
 Persistent store: one SQLite database under the data dir.
 
-Durable security state — enrolled device credentials, phone sessions — lives
-in ``jarvis.db`` beside the chat DB, created and versioned by an ordered,
-idempotent migration runner (`migrations`). Secrets are stored as SHA-256
-hashes, never plaintext; a test reads the raw file to keep it that way.
+Durable security state — enrolled device credentials, phone sessions — and
+the record of every coding run live in ``jarvis.db`` beside the chat DB,
+created and versioned by an ordered, idempotent migration runner
+(`migrations`). Secrets are stored as SHA-256 hashes, never plaintext; a
+test reads the raw file to keep it that way. What a run writes is redacted
+before it is written (`runs`), and the retention policy for runs is
+`run_retention`.
 
 On the Render free tier the disk is ephemeral: the file survives restarts but
 not redeploys, exactly like the JSON files it replaces. That is a property of
@@ -24,6 +27,26 @@ from jarvis.storage.phone_sessions import (
     PhoneSession,
     PhoneSessionRepository,
 )
+from jarvis.storage.run_retention import (
+    RUN_RETENTION_INTERVAL,
+    prune_runs,
+    retention_loop,
+    retention_period,
+)
+from jarvis.storage.runs import (
+    AGENT_PATHS,
+    APPROVAL_DECISIONS,
+    EVENT_TYPES,
+    FINISHED_STATUSES,
+    RUN_STATUSES,
+    Run,
+    RunApproval,
+    RunEndedError,
+    RunEvent,
+    RunReceipt,
+    RunRepository,
+    UnknownRunError,
+)
 
 __all__ = [
     "Database",
@@ -35,8 +58,24 @@ __all__ = [
     "run_migrations",
     "DeviceAlreadyEnrolledError",
     "DeviceCredentialRepository",
+    "hash_token",
     "IssuedPhoneSession",
     "PhoneSession",
     "PhoneSessionRepository",
-    "hash_token",
+    "AGENT_PATHS",
+    "APPROVAL_DECISIONS",
+    "EVENT_TYPES",
+    "FINISHED_STATUSES",
+    "RUN_STATUSES",
+    "Run",
+    "RunApproval",
+    "RunEvent",
+    "RunEndedError",
+    "RunReceipt",
+    "RunRepository",
+    "UnknownRunError",
+    "RUN_RETENTION_INTERVAL",
+    "prune_runs",
+    "retention_loop",
+    "retention_period",
 ]
