@@ -14,14 +14,14 @@ import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Iterator
 
 import pytest
 
 from jarvis.security.redact import REDACTED, register_secret, unregister_secret
 from jarvis.storage import Database
-from jarvis.storage.runs import RunRepository
+from jarvis.storage.runs import EVENT_TYPES, RunEvent, RunRepository
 from tests.redaction_fixtures import (
     FAKE_ROUTER_KEY,
     OPAQUE,
@@ -31,11 +31,17 @@ from tests.redaction_fixtures import (
     leaky_output,
     leaky_output_masked,
 )
-
-#: A fixed instant, so "older than the policy" is arithmetic, not a sleep.
-T0 = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
-DAY = timedelta(days=1)
-WORKSPACE = r"C:\Users\me\proj"
+from tests.runs_fixtures import (
+    DAY,
+    NOW,
+    OTHER_WORKSPACE,
+    PATCH_HASH,
+    PYTEST,
+    RETENTION,
+    REVISION,
+    T0,
+    WORKSPACE,
+)
 
 
 @pytest.fixture()
@@ -128,6 +134,22 @@ def _append(runs, run_id: str, kinds, *, start=T0):
 class TestEventLog:
     KINDS = ["status", "tool_call", "tool_result", "step"]
 
+    @pytest.mark.parametrize("event_type", EVENT_TYPES)
+    def test_every_event_in_the_vocabulary_can_be_recorded(self, runs, event_type):
+        """Exactly the eight the ticket names, shared with the Claude path
+        (#36) — including the ones nothing produces yet."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        recorded = runs.append_event(run.id, event_type, {"n": 1})
+
+        assert recorded.type == event_type
+        assert [e.type for e in runs.events(run.id)] == [event_type]
+
+    def test_the_vocabulary_is_the_one_the_ticket_named(self):
+        assert EVENT_TYPES == (
+            "step", "tool_call", "tool_result", "proposal", "approval", "test_run", "receipt", "status",
+        )
+
     def test_events_come_back_in_the_order_they_were_recorded(self, runs):
         run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
 
@@ -192,13 +214,25 @@ class TestEventLog:
             runs.append_event("no-such-run", "step", {})
 
     def test_an_event_that_is_not_json_still_lands(self, runs):
-        """Tool output is anything: bytes, a datetime, a nested object."""
+        """Tool output is anything: bytes, a datetime, a nested object. What
+        the append hands back is the event as it will be read back."""
         run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix")
 
-        runs.append_event(run.id, "tool_result", {"output": b"\xff\xfe", "at": T0, "deep": {"x": [1.5, True]}})
+        recorded = runs.append_event(
+            run.id, "tool_result",
+            {"output": b"\xff\xfe", "at": T0, "deep": {"x": [1.5, True]}, "pair": (1, 2)},
+            now=T0,
+        )
 
-        [event] = runs.events(run.id)
-        assert event.payload == {"output": "b'\\xff\\xfe'", "at": "2026-12-30 09:00:00+00:00", "deep": {"x": [1.5, True]}}
+        assert recorded == RunEvent(
+            run_id=run.id, seq=1, type="tool_result",
+            payload={
+                "output": "b'\\xff\\xfe'", "at": "2026-12-30 09:00:00+00:00",
+                "deep": {"x": [1.5, True]}, "pair": [1, 2],  # a tuple is a list once stored
+            },
+            created_at=T0,
+        )
+        assert runs.events(run.id) == [recorded]
 
     def test_appending_an_event_touches_the_run(self, runs):
         run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=T0)
@@ -228,9 +262,6 @@ class TestEventLog:
         for writer in range(writers):
             mine = [e.payload["n"] for e in events if e.payload["writer"] == writer]
             assert mine == list(range(each))
-
-
-PYTEST = "python -m pytest tests/ -q"
 
 
 class TestReceipts:
@@ -302,11 +333,6 @@ class TestReceipts:
             runs.record_receipt("no-such-run", command=PYTEST, exit_code=0, duration_ms=10)
 
         assert runs.events("no-such-run") == []
-
-
-#: SHA-256 of a proposal patch. A hash is evidence, not a credential.
-PATCH_HASH = "7c1f" * 16
-REVISION = "3a1f9c2"
 
 
 def _bound() -> dict:
@@ -492,7 +518,6 @@ class TestStatus:
             runs.finish("no-such-run", "completed")
 
 
-OTHER_WORKSPACE = r"C:\Users\me\other"
 MINUTE = timedelta(minutes=1)
 
 
@@ -572,10 +597,6 @@ class TestListingRuns:
         _seed(runs)
 
         assert runs.list_runs(limit=0) == []
-
-
-RETENTION = timedelta(days=30)
-NOW = T0 + timedelta(days=100)  # "today", well after anything seeded below
 
 
 class TestRetention:

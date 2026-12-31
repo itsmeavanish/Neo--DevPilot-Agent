@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from jarvis.storage import Database, RunRepository
 from tests.redaction_fixtures import FAKE_ROUTER_KEY, leaky_output, leaky_output_masked
-from tests.test_runs import WORKSPACE
+from tests.runs_fixtures import WORKSPACE
 
 DEVICE = "AB12CD"
 DONE = "data: [DONE]\n\n"

@@ -21,10 +21,9 @@ from fastapi.testclient import TestClient
 
 from jarvis.storage import Database, RunRepository
 from tests.redaction_fixtures import FAKE_ROUTER_KEY, leaky_output, leaky_output_masked
-from tests.test_runs import NOW, PATCH_HASH, PYTEST, REVISION, T0, WORKSPACE
+from tests.runs_fixtures import NOW, OTHER_WORKSPACE, PATCH_HASH, PYTEST, REVISION, T0, WORKSPACE
 
 DEVICE = "AB12CD"
-OTHER_WORKSPACE = r"C:\Users\me\other"
 MINUTE = timedelta(minutes=1)
 RECORD_KEYS = {
     "id", "device_id", "workspace", "intent", "agent_path", "base_revision",

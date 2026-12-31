@@ -107,7 +107,7 @@ class Run:
             "status": self.status,
             "created_at": encode_timestamp(self.created_at),
             "updated_at": encode_timestamp(self.updated_at),
-            "finished_at": encode_timestamp(self.finished_at) if self.finished_at else None,
+            "finished_at": encode_timestamp(self.finished_at) if self.finished_at is not None else None,
         }
 
 
@@ -176,12 +176,6 @@ class RunEvent:
             "created_at": encode_timestamp(self.created_at),
         }
 
-
-#: Column order, shared by the insert and the record it reads back.
-_COLUMNS = (
-    "id", "device_id", "workspace", "intent", "agent_path", "base_revision", "provider", "model",
-    "status", "created_at", "updated_at", "finished_at",
-)
 
 _SELECT_RUN = """
 SELECT id, device_id, workspace, intent, agent_path, base_revision, provider, model,
@@ -254,9 +248,10 @@ class RunRepository:
                 """
                 INSERT INTO runs (id, device_id, workspace, intent, agent_path, base_revision,
                                   provider, model, status, created_at, updated_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (:id, :device_id, :workspace, :intent, :agent_path, :base_revision,
+                        :provider, :model, :status, :created_at, :updated_at, :finished_at)
                 """,
-                tuple(row[key] for key in _COLUMNS),
+                row,
             )
         return _run(row)  # the record as stored, redaction included
 
@@ -386,11 +381,9 @@ class RunRepository:
         at = _instant(now)
         with self._db.transaction() as conn:
             _require_run(conn, run_id)
-            seq = _append_event(conn, run_id, event_type, payload, at)
+            event = _append_event(conn, run_id, event_type, payload, at)
             _touch(conn, run_id, at)
-        return RunEvent(
-            run_id=run_id, seq=seq, type=event_type, payload=redact_obj(payload), created_at=at
-        )
+        return event
 
     def events(
         self, run_id: str, *, after_seq: int = 0, limit: int = 100
@@ -590,7 +583,7 @@ def _run(row) -> Run:
         status=row["status"],
         created_at=decode_timestamp(row["created_at"]),
         updated_at=decode_timestamp(row["updated_at"]),
-        finished_at=decode_timestamp(row["finished_at"]) if row["finished_at"] else None,
+        finished_at=decode_timestamp(row["finished_at"]) if row["finished_at"] is not None else None,
     )
 
 
@@ -641,20 +634,26 @@ def _require_run(conn, run_id: str) -> None:
         raise UnknownRunError(f"No such run: {run_id!r}")
 
 
-def _append_event(conn, run_id: str, event_type: str, payload: dict[str, Any], at: datetime) -> int:
+def _append_event(
+    conn, run_id: str, event_type: str, payload: dict[str, Any], at: datetime
+) -> RunEvent:
     """
-    The next event of a run, on an open write transaction. The write lock is
-    held from BEGIN IMMEDIATE, so this read-then-write is one atomic step:
-    concurrent writers queue behind each other and never take the same number.
+    The next event of a run, on an open write transaction; returns it as it
+    will be read back. The write lock is held from BEGIN IMMEDIATE, so this
+    read-then-write is one atomic step: concurrent writers queue behind each
+    other and never take the same number.
     """
+    text = _dump(payload)
     seq = conn.execute(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?", (run_id,)
     ).fetchone()[0]
     conn.execute(
         "INSERT INTO run_events (run_id, seq, type, payload, created_at) VALUES (?, ?, ?, ?, ?)",
-        (run_id, seq, event_type, _dump(payload), encode_timestamp(at)),
+        (run_id, seq, event_type, text, encode_timestamp(at)),
     )
-    return seq
+    return RunEvent(
+        run_id=run_id, seq=seq, type=event_type, payload=json.loads(text), created_at=at
+    )
 
 
 def _touch(conn, run_id: str, at: datetime) -> None:
