@@ -35,11 +35,13 @@ from jarvis.storage.columns import as_utc, decode_timestamp, encode_timestamp, u
 from jarvis.storage.database import Database
 
 __all__ = [
+    "ABANDON_REASONS",
     "AGENT_PATHS",
     "APPROVAL_DECISIONS",
     "EVENT_TYPES",
     "FINISHED_STATUSES",
     "RUN_STATUSES",
+    "AbandonReason",
     "AgentPath",
     "ApprovalDecision",
     "EventType",
@@ -76,6 +78,15 @@ EVENT_TYPES = get_args(EventType)
 
 ApprovalDecision = Literal["approved", "rejected"]
 APPROVAL_DECISIONS = get_args(ApprovalDecision)
+
+#: Why a run ended `failed` without its stream saying so: the stream was cut
+#: off (`stream_closed`), or the process recording it is gone
+#: (`process_restarted`). The `status` event carries it as `reason`.
+AbandonReason = Literal["stream_closed", "process_restarted"]
+ABANDON_REASONS = get_args(AbandonReason)
+
+#: The statuses in which a run is over.
+FAILED: FinishedStatus = "failed"
 
 
 class UnknownRunError(LookupError):
@@ -323,6 +334,70 @@ class RunRepository:
             if changed:
                 _append_event(conn, run_id, "status", {"status": status}, at)
         return changed == 1
+
+    def abandon(
+        self,
+        run_id: str,
+        *,
+        reason: AbandonReason,
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """
+        End a `running` run as `failed` — nothing is recording it any more —
+        and log why. `note`, if given, is written first as a `step` the phone
+        user can read.
+
+        One transaction: the conditional update, the note and the `status`
+        event stand or fall together. A `finish` that lands meanwhile finds a
+        run either still to end or already ended — never a log with something
+        after its terminal status. False — and nothing written — if the run
+        was not running.
+        """
+        if reason not in ABANDON_REASONS:
+            raise ValueError(f"reason must be one of {ABANDON_REASONS}, got {reason!r}")
+        at = _instant(now)
+        stamp = encode_timestamp(at)
+        with self._db.transaction() as conn:
+            _require_run(conn, run_id)
+            changed = conn.execute(
+                """
+                UPDATE runs SET status = ?, finished_at = ?, updated_at = ?
+                 WHERE id = ? AND status = 'running'
+                """,
+                (FAILED, stamp, stamp, run_id),
+            ).rowcount
+            if changed:
+                if note is not None:
+                    _append_event(conn, run_id, "step", {"kind": "error", "content": note}, at)
+                _append_event(conn, run_id, "status", {"status": FAILED, "reason": reason}, at)
+        return changed == 1
+
+    def fail_interrupted(self, *, now: datetime | None = None) -> int:
+        """
+        End every run still `running` as `failed`, and return how many.
+
+        For the server's start: a run `running` across a restart was being
+        recorded by a process that no longer exists, and nothing else will
+        ever end it. What a stream does when it sees itself ending is
+        `abandon`.
+        """
+        at = _instant(now)
+        stamp = encode_timestamp(at)
+        with self._db.transaction() as conn:
+            # Inside the write lock: this is the same set the update touches.
+            interrupted = [
+                row[0] for row in conn.execute("SELECT id FROM runs WHERE status = 'running'")
+            ]
+            conn.execute(
+                "UPDATE runs SET status = ?, finished_at = ?, updated_at = ? WHERE status = 'running'",
+                (FAILED, stamp, stamp),
+            )
+            for run_id in interrupted:
+                _append_event(
+                    conn, run_id, "status", {"status": FAILED, "reason": "process_restarted"}, at
+                )
+        return len(interrupted)
 
     def list_runs(
         self,

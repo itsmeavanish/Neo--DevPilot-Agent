@@ -518,6 +518,143 @@ class TestStatus:
             runs.finish("no-such-run", "completed")
 
 
+class TestAbandoning:
+    """A run left `running` with nothing recording it — the stream's `finally`
+    noticed the stream was over. Ending it is ONE step: a `finish` that lands
+    meanwhile finds either a run still to finish or one already ended, never
+    a log with something after its terminal status."""
+
+    NOTE = "Stream closed before the run finished"
+
+    def _running(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=T0)
+        runs.start(run.id, now=T0)
+        return run
+
+    def test_a_running_run_ends_failed_and_the_log_says_why(self, runs):
+        run = self._running(runs)
+
+        assert runs.abandon(run.id, reason="stream_closed", note=self.NOTE, now=T0 + MINUTE) is True
+
+        ended = runs.get(run.id)
+        assert (ended.status, ended.finished_at) == ("failed", T0 + MINUTE)
+        assert [(e.type, e.payload) for e in runs.events(run.id)] == [
+            ("status", {"status": "running"}),
+            ("step", {"kind": "error", "content": self.NOTE}),
+            ("status", {"status": "failed", "reason": "stream_closed"}),
+        ]
+
+    def test_the_note_is_optional_when_the_log_already_says_why(self, runs):
+        run = self._running(runs)
+        runs.append_event(run.id, "step", {"kind": "error", "content": "No AI provider available"}, now=T0)
+
+        assert runs.abandon(run.id, reason="stream_closed", now=T0 + MINUTE) is True
+
+        assert [(e.type, e.payload) for e in runs.events(run.id)][-2:] == [
+            ("step", {"kind": "error", "content": "No AI provider available"}),
+            ("status", {"status": "failed", "reason": "stream_closed"}),
+        ]
+
+    @pytest.mark.parametrize("how_it_was_left", ["pending", "completed", "failed"])
+    def test_a_run_that_is_not_running_is_left_exactly_as_it_is(self, runs, how_it_was_left):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=T0)
+        if how_it_was_left != "pending":
+            runs.start(run.id, now=T0)
+            runs.finish(run.id, how_it_was_left, now=T0 + MINUTE)
+        before, log_before = runs.get(run.id), runs.events(run.id)
+
+        assert runs.abandon(run.id, reason="stream_closed", note=self.NOTE, now=T0 + 2 * MINUTE) is False
+
+        assert runs.get(run.id) == before
+        assert runs.events(run.id) == log_before  # nothing lands after a terminal status
+
+    def test_abandoning_an_unknown_run_is_refused(self, runs):
+        from jarvis.storage.runs import UnknownRunError
+
+        with pytest.raises(UnknownRunError):
+            runs.abandon("no-such-run", reason="stream_closed")
+
+    def test_a_reason_outside_the_vocabulary_is_refused(self, runs):
+        run = self._running(runs)
+
+        with pytest.raises(ValueError, match="reason"):
+            runs.abandon(run.id, reason="because")
+
+        assert runs.get(run.id).status == "running"
+
+    def test_a_finish_that_arrives_while_abandon_is_writing_waits_then_finds_nothing(self, db, runs, monkeypatch):
+        """The interleaving, forced: the moment abandoning holds the write
+        lock, another writer tries to finish the run as completed. It waits
+        for the lock, and by then there is nothing left to finish."""
+        import threading
+
+        run = self._running(runs)
+        real_transaction = db.transaction
+        main_thread = threading.current_thread()
+        finish_results: list[bool] = []
+
+        @contextmanager
+        def transaction_raced_by_a_finish():
+            if threading.current_thread() is not main_thread:  # the competing writer: a plain transaction
+                with real_transaction() as conn:
+                    yield conn
+                return
+            waiter = threading.Thread(
+                target=lambda: finish_results.append(runs.finish(run.id, "completed"))
+            )
+            try:
+                with real_transaction() as conn:  # abandoning's transaction, lock held from here
+                    waiter.start()
+                    yield conn
+            finally:
+                # After the commit, when the lock is free and the waiter can finish.
+                waiter.join(timeout=10)
+
+        monkeypatch.setattr(db, "transaction", transaction_raced_by_a_finish)
+
+        assert runs.abandon(run.id, reason="stream_closed", note=self.NOTE, now=T0 + MINUTE) is True
+
+        assert finish_results == [False]
+        assert [e.type for e in runs.events(run.id)] == ["status", "step", "status"]
+        assert runs.get(run.id).status == "failed"
+
+
+class TestInterruptedByRestart:
+    """`abandon` only runs when the stream's `finally` does. A process that
+    died mid-stream leaves its run `running` with no recorder anywhere; the
+    next start ends it, saying why."""
+
+    def _left(self, runs, how: str):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent=how, now=NOW - DAY)
+        if how != "pending":
+            runs.start(run.id, now=NOW - DAY)
+            if how != "running":
+                runs.finish(run.id, how, now=NOW - DAY)
+        return runs.get(run.id)
+
+    def test_what_was_running_when_the_process_died_is_failed(self, runs):
+        running = self._left(runs, "running")
+        others = {how: self._left(runs, how) for how in ("pending", "completed", "failed")}
+        logs_before = {how: runs.events(run.id) for how, run in others.items()}
+
+        assert runs.fail_interrupted(now=NOW) == 1
+
+        ended = runs.get(running.id)
+        assert (ended.status, ended.finished_at) == ("failed", NOW)
+        assert (runs.events(running.id)[-1].type, runs.events(running.id)[-1].payload) == (
+            "status", {"status": "failed", "reason": "process_restarted"},
+        )
+        for how, snapshot in others.items():
+            assert runs.get(snapshot.id) == snapshot  # a finished run is untouched, so is a waiting one
+            assert runs.events(snapshot.id) == logs_before[how]
+
+    def test_the_second_start_finds_nothing_left_to_do(self, runs):
+        self._left(runs, "running")
+
+        assert runs.fail_interrupted(now=NOW) == 1
+        assert runs.fail_interrupted(now=NOW + MINUTE) == 0
+
+
 MINUTE = timedelta(minutes=1)
 
 
@@ -956,3 +1093,25 @@ class TestRetentionSweep:
 
         assert store.get(old.id) is None
         assert store.get(young.id) == young
+
+    def test_starting_the_app_ends_what_was_running_when_the_last_process_died(self, boot_app, fresh_data_dir):
+        """Seeded in the file the app will open: a run mid-stream when the
+        process died, beside one that finished and one never started."""
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        crashed = store.create("ab12cd", workspace=WORKSPACE, intent="crashed")
+        store.start(crashed.id)
+        done = store.create("ab12cd", workspace=WORKSPACE, intent="done")
+        store.start(done.id)
+        store.finish(done.id, "completed")
+        done = store.get(done.id)
+        waiting = store.create("ab12cd", workspace=WORKSPACE, intent="waiting")
+
+        with boot_app() as client:
+            client.get("/health")
+
+        ended = store.get(crashed.id)
+        assert ended.status == "failed"
+        last = store.events(crashed.id)[-1]
+        assert (last.type, last.payload) == ("status", {"status": "failed", "reason": "process_restarted"})
+        assert store.get(done.id) == done
+        assert store.get(waiting.id).status == "pending"

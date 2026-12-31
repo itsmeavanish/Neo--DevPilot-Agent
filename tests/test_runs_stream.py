@@ -292,3 +292,86 @@ class TestStreamRecordsIntoTheRun:
         assert run.status == "failed"
         assert run.finished_at is not None
         assert _log(store, run_id) == [("status", None), ("step", "error"), ("status", None)]
+
+
+HEALTHY = ["run", "session", "thinking", "tool_call", "tool_result", "thinking", "token", "done"]
+
+
+class TestTheStoreFailingDoesNotTakeTheStreamDown:
+    """The run is a record of the stream; the stream is the user's. When the
+    store stops taking events the phone gets exactly the frames it would have
+    got, and the run is left for the next start to end."""
+
+    @pytest.fixture()
+    def warnings(self, monkeypatch) -> list:
+        import jarvis.api.v1.mobile.agent_stream as endpoint
+
+        logged: list[dict] = []
+        monkeypatch.setattr(endpoint.logger, "warning", lambda *a, **k: logged.append({"args": a, "kwargs": k}))
+        return logged
+
+    def test_the_store_dies_at_the_second_step(self, client, no_admin_key, fresh_data_dir, store, leaky_tool, monkeypatch, warnings):
+        import sqlite3
+
+        real_append = RunRepository.append_event
+        attempts: list[str] = []
+
+        def append_until_it_dies(self, run_id, event_type, payload, **kwargs):
+            attempts.append(event_type)
+            if len(attempts) == 2:  # the second step: the tool call
+                raise sqlite3.OperationalError("database is locked")
+            return real_append(self, run_id, event_type, payload, **kwargs)
+
+        monkeypatch.setattr(RunRepository, "append_event", append_until_it_dies)
+        run_id = _open(client)
+
+        status, body = _stream(client, run_id=run_id)
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == HEALTHY
+        assert DONE in body
+        assert attempts == ["step", "tool_call"]  # gave up after the failure, not one try per step
+        assert len(warnings) == 1 and warnings[0]["kwargs"].get("exc_info") is True
+        assert _log(store, run_id) == [("status", None), ("step", "thinking")]
+        assert store.get(run_id).status == "running"  # the next start ends it; a failing store cannot
+
+    def test_a_run_pruned_after_its_last_step(self, client, no_admin_key, fresh_data_dir, store, leaky_tool, monkeypatch, warnings):
+        """Retention deleted the run between its last event and the stream's
+        end: nothing left to finish, nothing left to abandon, nothing raised
+        out of the `finally`."""
+        real_append = RunRepository.append_event
+
+        def append_then_lose_the_run(self, run_id, event_type, payload, **kwargs):
+            event = real_append(self, run_id, event_type, payload, **kwargs)
+            if payload.get("kind") == "final_answer":
+                with Database(fresh_data_dir / "jarvis.db").connection() as conn:
+                    conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            return event
+
+        monkeypatch.setattr(RunRepository, "append_event", append_then_lose_the_run)
+        run_id = _open(client)
+
+        status, body = _stream(client, run_id=run_id)
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == HEALTHY
+        assert DONE in body
+        assert store.get(run_id) is None
+        assert len(warnings) == 1  # the finish found nothing; the abandon did not try again
+
+    def test_the_store_dies_on_the_first_write(self, client, no_admin_key, fresh_data_dir, store, leaky_tool, monkeypatch, warnings):
+        import sqlite3
+
+        def start_refused(self, run_id, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(RunRepository, "start", start_refused)
+        run_id = _open(client)
+
+        status, body = _stream(client, run_id=run_id)
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == HEALTHY[1:]  # unrecorded: no `run` frame, the rest as always
+        assert DONE in body
+        assert store.get(run_id).status == "pending"  # never claimed
+        assert len(warnings) == 1

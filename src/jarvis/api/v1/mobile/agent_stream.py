@@ -13,7 +13,8 @@ frame. Every other frame is the same with or without a run (#30).
 """
 
 import asyncio
-from typing import Any, AsyncIterator
+import sqlite3
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -31,7 +32,7 @@ from jarvis.core.exceptions import (
     AgentError,
 )
 from jarvis.storage.database import default_database
-from jarvis.storage.runs import FinishedStatus, Run, RunRepository
+from jarvis.storage.runs import FinishedStatus, Run, RunRepository, UnknownRunError
 
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.agent_stream")
@@ -82,6 +83,10 @@ def _as_event(frame: dict[str, Any]) -> tuple[str, str | None, dict[str, Any]]:
     return event_type, kind, body
 
 
+#: What `_StepLog.start` came back with.
+Claim = Literal["claimed", "taken", "unavailable"]
+
+
 class _StepLog:
     """
     What the stream shows, written into one Run's event log — or nowhere.
@@ -92,14 +97,23 @@ class _StepLog:
     so the stream needs no `if run` at its call sites.
 
     It writes only a run it started. `start` is what claims the run, and a
-    `_StepLog` whose `start` returned False — another stream got there first
-    — records nothing and finishes nothing: the log belongs to whoever won.
+    `_StepLog` whose `start` came back `taken` — another stream got there
+    first — records nothing and finishes nothing: the log belongs to whoever
+    won.
+
+    The stream is the user's; the record is the server's to lose. A store
+    that refuses a write — locked, gone, the run pruned underneath — costs
+    the record, never the stream: one warning is logged, this log becomes a
+    bystander for the rest of the stream, and the frames go on unchanged.
+    The run is then ended by the next start (`fail_interrupted`), not by a
+    store that is failing.
     """
 
     def __init__(self, runs: RunRepository | None, run_id: str | None = None) -> None:
         self._runs = runs
         self._run_id = run_id
         self._started = False
+        self._store_failed = False
         self._last_kind: str | None = None  # `kind` of the last step recorded
 
     @classmethod
@@ -115,39 +129,59 @@ class _StepLog:
         its SSE frame either way."""
         event_type, kind, body = _as_event(payload)
         if event_type is not None and self._started:
-            self._runs.append_event(self._run_id, event_type, body)
-            if kind is not None:
+            if self._store(self._runs.append_event, event_type, body) is not None and kind is not None:
                 self._last_kind = kind
         return sse_frame(payload)
 
-    def start(self, *, provider: str | None, model: str | None) -> bool:
-        """Claim the run: the one atomic step out of `pending`. False if it
-        was no longer waiting, and from then on this log is a bystander."""
-        self._started = self._runs.start(self._run_id, provider=provider, model=model)
-        return self._started
+    def start(self, *, provider: str | None, model: str | None) -> Claim:
+        """Claim the run: the one atomic step out of `pending`.
 
-    def record(self) -> dict[str, Any]:
-        return self._runs.get(self._run_id).to_dict()
+        `claimed` — this stream owns the log. `taken` — another stream does;
+        nothing is recorded. `unavailable` — the store refused; nothing is
+        recorded, and that is the store's failure, not the run's.
+        """
+        claimed = self._store(self._runs.start, provider=provider, model=model)
+        self._started = claimed is True
+        if self._started:
+            return "claimed"
+        return "unavailable" if self._store_failed else "taken"
+
+    def record(self) -> dict[str, Any] | None:
+        """The run as stored, for the `run` frame; None if the store will not
+        say — and then there is nothing to record into."""
+        run = self._store(self._runs.get)
+        if run is None:
+            self._started = False
+            return None
+        return run.to_dict()
 
     def complete(self) -> None:
         """The stream reached its `done` frame: the run ended as it did."""
         if self._started:
-            self._finish("failed" if self._last_kind == "error" else "completed")
+            status: FinishedStatus = "failed" if self._last_kind == "error" else "completed"
+            self._store(self._runs.finish, status)
 
     def abandon(self) -> None:
         """The stream ended without a `done` frame — the loop raised, timed
-        out, or the phone went away. A run left `running` would claim a
-        recorder that no longer exists."""
-        if not self._started or self._runs.get(self._run_id).status != "running":
-            return
-        if self._last_kind != "error":  # an error already in the log says enough
-            self._runs.append_event(
-                self._run_id, "step", {"kind": "error", "content": "Stream closed before the run finished"}
-            )
-        self._finish("failed")
+        out, or the phone went away. One step in the store ends the run and
+        says why, or finds it already ended."""
+        if self._started:
+            note = None if self._last_kind == "error" else "Stream closed before the run finished"
+            self._store(self._runs.abandon, reason="stream_closed", note=note)
 
-    def _finish(self, status: FinishedStatus) -> None:
-        self._runs.finish(self._run_id, status)
+    def _store(self, operation, *args, **kwargs):
+        """
+        One store operation on this run. Its result — or None when the store
+        refused it, which is logged once and makes this log a bystander: a
+        store that failed is not retried for the rest of the stream.
+        """
+        try:
+            return operation(self._run_id, *args, **kwargs)
+        except (sqlite3.Error, UnknownRunError) as e:
+            self._store_failed = True
+            self._started = False
+            logger.warning("Run %s: stopped recording the stream (%s)", self._run_id, e, exc_info=True)
+            return None
 
 
 def _recordable_run(request: AgentStreamRequest) -> Run:
@@ -220,11 +254,15 @@ async def agent_stream(request: AgentStreamRequest):
                 route = router.route(request.message, has_code_context=False)
 
                 if run is not None:
-                    if not steps.start(provider=route.provider, model=request.model or route.model):
+                    claim = steps.start(provider=route.provider, model=request.model or route.model)
+                    if claim == "taken":
                         yield steps.frame({"type": "error", "content": f"Run {run.id} is no longer waiting to start."})
                         yield "data: [DONE]\n\n"
                         return
-                    yield steps.frame({"type": "run", "run_id": run.id, "run": steps.record()})
+                    if claim == "claimed":  # `unavailable`: the stream goes on, unrecorded
+                        record = steps.record()
+                        if record is not None:
+                            yield steps.frame({"type": "run", "run_id": run.id, "run": record})
 
                 sid = get_or_create_session(request.session_id)
                 yield steps.frame({"type": "session", "session_id": sid})
