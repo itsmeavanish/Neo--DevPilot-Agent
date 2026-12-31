@@ -1186,6 +1186,7 @@ AGENT_ERROR_TYPES = {
     "too_large", "io_error", "failed", "invalid_cwd", "rejected_command",
     "timeout", "spawn_failed", "unauthorized", "unsupported_capability",
     "workspace_not_approved", "grant_required",  # the laptop's own refusals (#25)
+    "protected_path",  # git's own directory inside an approved root (#25, #57)
     "clock_skew", "duplicate",  # with signed, sequenced frames (#24)
 }
 

@@ -57,6 +57,7 @@ __all__ = [
     "GIT_CONFIG_REFUSED_SUFFIXES",
     "GIT_REFUSED_PAIRS",
     "GIT_REFUSED_VALUE_PREFIXES",
+    "names_git_internals",
     "assess_agent_command",
     "assess_agent_argv",
     "assess_human_command",
@@ -373,8 +374,51 @@ def assess_agent_argv(
         if reason:
             return CommandDecision(False, "high", reason), None
 
+    # Judged after the program-specific rules, so each reason is its own.
+    if cwd and names_git_internals(cwd):
+        return CommandDecision(False, "high", _git_directory_reason(cwd, is_cwd=True)), None
+    for item in argv[1:]:
+        if names_git_internals(item):
+            return CommandDecision(False, "high", _git_directory_reason(item)), None
+
     risk = "medium" if _looks_mutating(parsed) else "low"
     return CommandDecision(True, risk, None), parsed
+
+
+# ── git's own directory ──────────────────────────────────────────────────────
+# `.git` as a whole path component, at any depth — and the `.git` FILE of a
+# linked work tree. `git` is allow-listed and runs what it finds there, so the
+# laptop refuses every write into it; an argument or a cwd that names it is
+# the other way in (`curl -o .git/hooks/x`), and is judged here from the
+# string alone, so the model learns it without a round trip. The laptop
+# (jarvis_agent.py) carries the same rules; tests run one table through both.
+_GIT_INTERNALS = re.compile(r"(?i)(?:^|[\\/])\.git(?:[\\/]|$)")
+# A short option takes its value attached (`curl -o.git/hooks/x`), where no
+# boundary marks the start of a name — and no bare repository is spelled that way.
+_GIT_TAIL = re.compile(r"(?i)\.git(?:[\\/]|$)")
+
+
+def names_git_internals(argument: object) -> bool:
+    """Does this argument name a path with a `.git` component? Judged on the
+    argument, on what follows `=` in a long option (`--output=<file>`), and
+    with no left boundary on a short one, whose value is attached."""
+    if not isinstance(argument, str):
+        return False
+    if argument.startswith("--"):
+        return _GIT_INTERNALS.search(argument.split("=", 1)[1] if "=" in argument else argument) is not None
+    if argument.startswith("-"):
+        return _GIT_TAIL.search(argument) is not None
+    return _GIT_INTERNALS.search(argument) is not None
+
+
+def _git_directory_reason(named: str, *, is_cwd: bool = False) -> str:
+    what = "A working directory" if is_cwd else "An argument"
+    return (
+        f"Rejected: {what} of an agent-channel command names a path in git's own directory: "
+        f"{named[:80]}. What is written there, git runs — a hook on the next commit, "
+        "for the laptop user as well. The agent changes nothing inside .git; "
+        "git's own commands work with a repository."
+    )
 
 
 # ── git ──────────────────────────────────────────────────────────────────────

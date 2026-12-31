@@ -315,6 +315,55 @@ class TestGitOnTheAgentChannel:
         assert not ({"%", "!"} & posix)
 
 
+# `.git` as a name. `git` is allow-listed and runs what it finds in its own
+# directory — a hook on the next commit — so the laptop refuses every write
+# into it, and an argument that names it is the other way in (`curl -o
+# .git/hooks/x`). One table through the Backend and the laptop alike.
+GIT_NAMES = [
+    pytest.param(".git/config", True, id="relative"),
+    pytest.param("C:\\proj\\.git\\hooks\\pre-commit", True, id="windows"),
+    pytest.param("C:/proj/.git", True, id="the-directory-itself"),
+    pytest.param("sub/.GIT/x", True, id="case-blind"),
+    pytest.param("linked/.git", True, id="the-file-of-a-linked-work-tree"),
+    pytest.param("https://h/repo.git/", False, id="a-url"),
+    pytest.param("C:/repos/project.git", False, id="a-bare-repository-is-named-so"),
+    pytest.param(".gitignore", False, id="a-name-that-starts-like-it"),
+    pytest.param("HEAD:.gitignore", False, id="a-revision-path"),
+    pytest.param("--output=.git/HEAD", True, id="after-an-equals-sign"),
+    pytest.param("--output=.gitignore", False, id="not-any-file-after-one"),
+    pytest.param("-o.git/hooks/x", True, id="attached-to-a-short-option"),
+    pytest.param("-m", False, id="a-flag"),
+]
+
+
+class TestGitDirectoryIsNotNamed:
+    """#57. The Backend judges the name from the string — the laptop judges the
+    path itself — so the model is told at once, with the reason."""
+
+    @pytest.mark.parametrize(("argument", "names_git"), GIT_NAMES)
+    def test_an_argument(self, argument, names_git):
+        decision, parsed = assess_agent_argv(["echo", argument])
+        assert decision.allowed is not names_git, decision.reason
+        assert (parsed is None) is names_git
+        if names_git:
+            assert "git's own directory" in decision.reason
+
+    @pytest.mark.parametrize(
+        ("cwd", "names_git"), [param.values for param in GIT_NAMES if not param.values[0].startswith("-")]
+    )
+    def test_a_working_directory(self, cwd, names_git):
+        decision, parsed = assess_agent_argv(["git", "status"], cwd=cwd)
+        assert decision.allowed is not names_git, decision.reason
+        if names_git:
+            assert "working directory" in decision.reason.lower()
+
+    def test_the_name_is_judged_after_gits_own_rules(self):
+        """Each reason is its own: `git --git-dir .git` is refused as another
+        repository, not as a path."""
+        decision, _ = assess_agent_argv(["git", "--git-dir", ".git", "status"])
+        assert not decision.allowed and "another repository" in decision.reason
+
+
 class TestHumanCommands:
     def test_shell_semantics_allowed(self):
         # The app itself sends these (Frontend/lib/api.ts).

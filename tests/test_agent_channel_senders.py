@@ -149,7 +149,7 @@ class TestClaudeCodeRelay:
         assert laptop.frames == []
 
     @pytest.mark.parametrize(
-        "error_type", ["grant_required", "workspace_not_approved", "rejected_command"],
+        "error_type", ["grant_required", "workspace_not_approved", "rejected_command", "protected_path"],
     )
     async def test_the_laptops_refusal_is_relayed_as_it_came(self, monkeypatch, error_type):
         from jarvis.api.v1.mobile.external_agents import claude_code_stream

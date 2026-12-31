@@ -635,6 +635,9 @@ ERR_UNSUPPORTED_CAPABILITY = "unsupported_capability"
 # has not granted this.
 ERR_WORKSPACE_NOT_APPROVED = "workspace_not_approved"
 ERR_GRANT_REQUIRED = "grant_required"
+# Inside an approved root, and still not the agent's to touch: a path in
+# git's own directory (`.git`), where what it writes, git runs.
+ERR_PROTECTED_PATH = "protected_path"
 # Added with signed, sequenced frames: the server's clock and this laptop's
 # disagree, and a repeated request id whose outcome was not kept.
 ERR_CLOCK_SKEW = "clock_skew"
@@ -687,7 +690,7 @@ class _ExecutableNotFound(Exception):
     """Nothing on this laptop answers to the program the agent channel asked for."""
 
 
-def _working_dir(cwd, required: bool = False) -> "str | None":
+def _working_dir(cwd, required: bool = False, protect_git: bool = False) -> "str | None":
     """The directory a command must run in, or None for the agent's own.
 
     Only this laptop can see its own filesystem and its own approved roots,
@@ -701,15 +704,17 @@ def _working_dir(cwd, required: bool = False) -> "str | None":
 
     `required` is the agent channel: an agent-channel command always runs
     inside an approved root, so a missing cwd is refused rather than run in
-    whatever directory the agent itself was started from. The manual
-    terminal may omit it (the phone app never sends one)."""
+    whatever directory the agent itself was started from. `protect_git` is
+    the agent channel too: a program runs there against relative paths, and
+    git's own directory is not a place it runs in. The manual terminal may
+    omit a cwd (the phone app never sends one) and goes where its user says."""
     if cwd is None or (isinstance(cwd, str) and not cwd.strip()):
         if required:
             raise _Refused(ERR_WORKSPACE_NOT_APPROVED, _cwd_required_message())
         return None
     if not isinstance(cwd, str):
         raise _InvalidCwd("must be a path")
-    resolved, failure = resolve_in_approved_root(cwd)
+    resolved, failure = resolve_in_approved_root(cwd, mutating=protect_git)
     if failure:
         error_type, message = failure
         if error_type == ERR_INVALID_REQUEST:
@@ -1195,8 +1200,9 @@ class JarvisAgent:
             return
 
         # Writes are contained the same way as every other file operation:
-        # inside an approved root, never by a block-list of system folders.
-        resolved, failure = resolve_in_approved_root(raw)
+        # inside an approved root, never by a block-list of system folders —
+        # and never inside git's own directory, which `git` runs from.
+        resolved, failure = resolve_in_approved_root(raw, mutating=True)
         if failure:
             self._audit_refused_path("file_write", request_id, raw, failure)
             await self._send(_reply_failure(
@@ -2052,7 +2058,98 @@ def _inside_config_dir(path: str, config_dir: str, fold) -> bool:
     return _inside(path, config_dir, fold)
 
 
-def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | None]":
+# ── git's own directory ──────────────────────────────────────────────────────
+
+# `.git` as a whole path component, at any depth: `repo\.git`, `sub/.git/config`,
+# and the `.git` FILE a linked work tree keeps. Case-blind on every host: on
+# Windows and macOS a `.GIT` is git's own, and on Linux nothing the agent has
+# to write is named that.
+_GIT_INTERNALS = re.compile(r"(?i)(?:^|[\\/])\.git(?:[\\/]|$)")
+# A short option takes its value attached (`curl -o.git/hooks/x`), where no
+# boundary marks the start of a name — and no bare repository is spelled that way.
+_GIT_TAIL = re.compile(r"(?i)\.git(?:[\\/]|$)")
+# Git's own test of its directory (`is_git_directory`, setup.c): a HEAD, an
+# objects directory and a refs directory. True of every git directory whatever
+# it is called — `git init --separate-git-dir=<dir>` makes one that is not
+# `.git` — and of nothing else a project keeps.
+_GIT_DIR_MARKERS = ("HEAD", "objects", "refs")
+
+
+def _git_directory_message(path: str) -> str:
+    """Never the `--allow` remediation: git's directory is not the agent's
+    inside an approved root either."""
+    return (
+        f"{path[:200]} is in git's own directory, where git finds what it runs — "
+        "a hook on the next commit, an alias, a filter — for the laptop user as well. "
+        "The agent changes nothing there; git's own commands work with a repository."
+    )
+
+
+def _git_config_message(path: str) -> str:
+    return (
+        f"{path[:200]} is git's configuration: a remote URL in it can carry a "
+        "credential, and an alias in it runs a program. The agent does not read it; "
+        "git's own commands (git config --get <name>) answer what a repository is set to."
+    )
+
+
+def _is_git_directory(folder: str) -> bool:
+    """`folder` by its contents. An OSError other than "nothing by that name"
+    is not caught: a folder the filesystem will not speak of is not thereby
+    not git's, and the caller fails closed on it."""
+    try:
+        for name in _GIT_DIR_MARKERS:
+            os.stat(os.path.join(folder, name))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _enclosing_git_directory(folder: str, known: dict) -> "str | None":
+    """The nearest directory at or above `folder` that is a git directory by
+    its contents, or None. `known` remembers the answers within one judgement."""
+    while True:
+        if folder not in known:
+            known[folder] = _is_git_directory(folder)
+        if known[folder]:
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def _git_protection(path: str, real: str, *, mutating: bool) -> "tuple[str, str] | None":
+    """Why a path inside an approved root is still not the agent's, or None.
+
+    Two rules. By name: any path with a `.git` component is git's own — closed
+    to every write, and to a read of `config`, where a remote URL can carry a
+    credential. The `.git` FILE of a linked work tree carries that name, and
+    its target lies under the main repository's `.git`: both fall under the
+    one rule. By contents, to a write: a directory holding git's HEAD, objects
+    and refs is a git directory whatever it is called, and nothing below one
+    is written — a hook there fires just the same.
+    """
+    for spelling in (path, real):
+        if _GIT_INTERNALS.search(spelling):
+            if mutating:
+                return ERR_PROTECTED_PATH, _git_directory_message(path)
+            if os.path.basename(spelling).lower() == "config":
+                return ERR_PROTECTED_PATH, _git_config_message(path)
+    if mutating:
+        try:
+            enclosing = _enclosing_git_directory(os.path.dirname(real), {})
+        except OSError as e:
+            return ERR_PROTECTED_PATH, (
+                f"Cannot tell whether {path[:200]} is inside a git directory on this laptop ({e}), "
+                "so nothing is written there until it can."
+            )
+        if enclosing is not None:
+            return ERR_PROTECTED_PATH, _git_directory_message(path)
+    return None
+
+
+def resolve_in_approved_root(raw_path, *, mutating: bool = False) -> "tuple[str | None, tuple[str, str] | None]":
     """Judge one path against the approved roots — the containment boundary
     for every file operation and every command cwd.
 
@@ -2060,17 +2157,22 @@ def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | N
     (None, (error_type, message)) with the reason and, where a person can
     fix it, the exact command to run.
 
-    Three rules, in order. A laptop operates only on paths in its own
+    Four rules, in order. A laptop operates only on paths in its own
     grammar: a path of the other one does not name a file here, and on
     Windows a leading-slash path is real but drive-less. The agent's own
     directory (~/.jarvis) is unreachable whatever the roots say — it holds
-    the policy this function reads. And then the roots, in two passes that
+    the policy this function reads. Then the roots, in two passes that
     both have to agree: a lexical one (absolute, `..`-collapsed, drive/UNC
     aware, Windows case-insensitive — the same judgement the Backend makes
     from the string alone) and a realpath pass that asks the filesystem
     where the path really leads, so a junction or symlink inside a root
     that points out of it is refused as well. When the filesystem will not
     answer, nothing is allowed: the lexical judgement never stands alone.
+    And inside a root, git's own directory is still not the agent's to
+    change (`_git_protection`).
+
+    `mutating` is a write — and an agent-channel command's cwd, which a
+    program writes against.
     """
     raw = raw_path.strip() if isinstance(raw_path, str) else ""
     if not raw:
@@ -2115,7 +2217,8 @@ def resolve_in_approved_root(raw_path) -> "tuple[str | None, tuple[str, str] | N
         return None, (ERR_WORKSPACE_NOT_APPROVED, _config_dir_message(normalised))
     for root, real_root in real_roots:
         if _inside(real, real_root, _fold_canonical):
-            return normalised, None
+            failure = _git_protection(normalised, real, mutating=mutating)
+            return (normalised, None) if failure is None else (None, failure)
     return None, (ERR_WORKSPACE_NOT_APPROVED, (
         f"{normalised} is inside an approved root by name, but resolves outside it "
         f"on this laptop — a link or junction leads out of the root (it points to {real}). "
@@ -2180,10 +2283,16 @@ def _authorise_command(data: dict) -> _Command:
             ))
         command = _Command(
             origin=ORIGIN_AGENT,
-            cwd=_working_dir(data.get("cwd"), required=True),
+            cwd=_working_dir(data.get("cwd"), required=True, protect_git=True),
             argv=_check_agent_argv(data.get("argv"), current),
             stdin=_check_stdin(data.get("stdin")),
         )
+        # Git's directory is closed to the agent's file operations, and a
+        # program is the other way to write one: judged here, with the cwd
+        # the command runs in.
+        reason = _git_path_refusal(command.argv, command.cwd)
+        if reason:
+            raise _Refused(ERR_PROTECTED_PATH, reason)
         # Resolved here, not at spawn time: a refusal because of what the
         # program turned out to be belongs before anything is logged as run.
         command.program = _resolve_program(command.argv[0])
@@ -2320,6 +2429,44 @@ def _git_refusal(argv: list) -> "str | None":
         return f"'git {subcommand} ...' runs a command of yours on every step. It is not run on the agent channel."
     if any(item.startswith(GIT_REFUSED_VALUE_PREFIXES) for item in args):
         return "An 'ext::' URL is a command: git runs what follows it. Clone, fetch and push a real URL."
+    return None
+
+
+def _names_git_internals(argument: str) -> bool:
+    """Does this argument name a path with a `.git` component? Judged on the
+    argument, on what follows `=` in a long option (`--output=<file>`), and
+    with no left boundary on a short one, whose value is attached."""
+    if argument.startswith("--"):
+        return _GIT_INTERNALS.search(argument.split("=", 1)[1] if "=" in argument else argument) is not None
+    if argument.startswith("-"):
+        return _GIT_TAIL.search(argument) is not None
+    return _GIT_INTERNALS.search(argument) is not None
+
+
+def _git_path_refusal(argv: list, cwd: str) -> "str | None":
+    """Why an agent-channel command names a path in git's directory, or None.
+
+    The agent's file operations are closed to that directory, and a program
+    is the other way into it: `curl -o .git/hooks/x`, `wget -O .git/config`,
+    `git log --output=.git/x`. Every argument is taken as a path — against
+    the cwd when it is relative — because which of them a program opens is
+    the program's own business. The name rule holds on any filesystem; the
+    contents rule needs this one, and fails closed when it will not answer.
+    """
+    known: dict = {}
+    for item in argv[1:]:
+        if _names_git_internals(item):
+            return _git_directory_message(item[:200])
+        if item.startswith("-") and not item.startswith("--"):
+            continue  # a short option's attached value has no boundary to cut at
+        value = item.split("=", 1)[1] if item.startswith("--") and "=" in item else item
+        try:
+            target = os.path.realpath(value if os.path.isabs(value) else os.path.join(cwd or "", value))
+            enclosing = _enclosing_git_directory(os.path.dirname(target), known)
+        except (OSError, ValueError) as e:
+            return f"Cannot tell whether {item[:200]} is inside a git directory on this laptop ({e}), so it is not used."
+        if enclosing is not None:
+            return _git_directory_message(item[:200])
     return None
 
 

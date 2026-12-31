@@ -142,11 +142,14 @@ REJECTED_COMMAND = "rejected_command"        # the command policy said no
 #: the action (`jarvis_agent.py --allow` / `--grant`).
 WORKSPACE_NOT_APPROVED = "workspace_not_approved"
 GRANT_REQUIRED = "grant_required"
+#: Inside an approved root, and still refused: git's own directory (`.git`),
+#: where what the agent writes, git runs. Only the laptop can see it.
+PROTECTED_PATH = "protected_path"
 #: The refusals the Laptop Agent answers before it runs anything. Each comes
 #: with an `error` written for the laptop user — the exact command to run, on
 #: that laptop — so a sender relays it as it came instead of rewording it.
 LAPTOP_REFUSALS: frozenset[str] = frozenset({
-    WORKSPACE_NOT_APPROVED, GRANT_REQUIRED, REJECTED_COMMAND, INVALID_CWD,
+    WORKSPACE_NOT_APPROVED, GRANT_REQUIRED, REJECTED_COMMAND, INVALID_CWD, PROTECTED_PATH,
 })
 
 
@@ -449,6 +452,7 @@ __all__ = [
     "REJECTED_COMMAND",
     "WORKSPACE_NOT_APPROVED",
     "GRANT_REQUIRED",
+    "PROTECTED_PATH",
     "LAPTOP_REFUSALS",
     "AGENT_REPLACED",
     "AGENT_DISCONNECTED",
