@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from jarvis.core.identifiers import normalize_device_id
@@ -556,6 +556,24 @@ class RunRepository:
                 (run_id,),
             ).fetchall()
         return [_approval(row) for row in rows]
+
+    def prune(self, *, older_than: timedelta, now: datetime | None = None) -> int:
+        """
+        Delete every run nothing has happened to for `older_than`, with its
+        events, approvals and receipts, and return how many went.
+
+        The clock is `updated_at` — moved by every event, receipt, approval
+        and status change — so a run still in progress is never pruned, a
+        finished one goes `older_than` after it finished, and one that was
+        abandoned (never started, or its stream died) goes too, whatever its
+        status. Strictly older: a run at exactly the boundary is kept.
+        """
+        if older_than <= timedelta(0):
+            raise ValueError(f"older_than must be a positive period, got {older_than!r}")
+        cutoff = encode_timestamp(_instant(now) - older_than)
+        with self._db.transaction() as conn:
+            # The child tables reference runs with ON DELETE CASCADE.
+            return conn.execute("DELETE FROM runs WHERE updated_at < ?", (cutoff,)).rowcount
 
 
 def _run(row) -> Run:

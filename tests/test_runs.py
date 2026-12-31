@@ -561,3 +561,115 @@ class TestListingRuns:
         _seed(runs)
 
         assert runs.list_runs(limit=0) == []
+
+
+RETENTION = timedelta(days=30)
+NOW = T0 + timedelta(days=100)  # "today", well after anything seeded below
+
+
+class TestRetention:
+    def _finished(self, runs, *, created: datetime, ended: datetime):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=created)
+        runs.start(run.id, now=ended - timedelta(minutes=1))
+        runs.finish(run.id, "completed", now=ended)
+        return runs.get(run.id)  # the run as it ended, not as it was created
+
+    def test_a_run_nobody_has_touched_for_the_policy_period_is_removed(self, runs):
+        old = self._finished(runs, created=NOW - RETENTION - DAY, ended=NOW - RETENTION - DAY)
+        young = self._finished(runs, created=NOW - RETENTION + DAY, ended=NOW - RETENTION + DAY)
+
+        assert runs.prune(older_than=RETENTION, now=NOW) == 1
+
+        assert runs.get(old.id) is None
+        assert runs.get(young.id) == young
+
+    def test_a_finished_run_counts_from_when_it_finished(self, runs):
+        """A run that took eleven days is kept thirty days after it ended,
+        not thirty after it began."""
+        long_run = self._finished(runs, created=NOW - RETENTION - 11 * DAY, ended=NOW - RETENTION + DAY)
+
+        runs.prune(older_than=RETENTION, now=NOW)
+
+        assert runs.get(long_run.id) == long_run
+
+    def test_a_run_still_moving_is_never_pruned(self, runs):
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=NOW - RETENTION - 40 * DAY)
+        runs.start(run.id, now=NOW - timedelta(hours=1))
+        runs.append_event(run.id, "step", {"n": 1}, now=NOW - timedelta(minutes=5))
+
+        runs.prune(older_than=RETENTION, now=NOW)
+
+        survivor = runs.get(run.id)
+        assert survivor.status == "running"  # forty days old, alive an hour ago: kept
+        assert survivor.updated_at == NOW - timedelta(minutes=5)
+        assert len(runs.events(run.id)) == 2
+
+    @pytest.mark.parametrize("how_it_was_left", ["pending", "running"])
+    def test_an_abandoned_run_goes_too_whatever_its_status(self, runs, how_it_was_left):
+        """A run that stopped without finishing — never started, or the
+        stream that was recording it died — must not live forever."""
+        run = runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=NOW - RETENTION - DAY)
+        if how_it_was_left == "running":
+            runs.start(run.id, now=NOW - RETENTION - DAY)
+
+        assert runs.prune(older_than=RETENTION, now=NOW) == 1
+
+        assert runs.get(run.id) is None
+
+    def test_the_boundary_is_strict(self, runs):
+        """Exactly thirty days is still inside the policy; a microsecond
+        past it is not."""
+        kept = self._finished(runs, created=NOW - RETENTION - DAY, ended=NOW - RETENTION)
+        gone = self._finished(
+            runs, created=NOW - RETENTION - DAY, ended=NOW - RETENTION - timedelta(microseconds=1)
+        )
+
+        assert runs.prune(older_than=RETENTION, now=NOW) == 1
+
+        assert runs.get(gone.id) is None
+        assert runs.get(kept.id) == kept
+
+    def test_prune_takes_everything_that_hangs_off_the_run(self, tmp_path, runs):
+        old = self._finished(runs, created=NOW - RETENTION - 2 * DAY, ended=NOW - RETENTION - DAY)
+        young = self._finished(runs, created=NOW - DAY, ended=NOW - timedelta(hours=1))
+        for run in (old, young):
+            at = run.finished_at  # every write at the run's own time, not the real clock
+            runs.append_event(run.id, "tool_call", {"tool": "read_file"}, now=at)
+            runs.record_approval(
+                run.id, base_revision=REVISION, patch_hash=PATCH_HASH, decision="approved",
+                decided_by="phone", now=at,
+            )
+            runs.record_receipt(run.id, command=PYTEST, exit_code=0, duration_ms=10, now=at)
+
+        assert runs.prune(older_than=RETENTION, now=NOW) == 1
+
+        # Through the API: the survivor kept all three.
+        assert [e.type for e in runs.events(young.id)] == ["status", "status", "tool_call", "approval", "receipt"]
+        assert len(runs.approvals(young.id)) == 1
+        assert len(runs.receipts(young.id)) == 1
+        # The pruned run left no orphans behind — readable only here, since
+        # the API has no way to show the children of a run that is gone.
+        with _open_raw(tmp_path) as conn:
+            leftovers = {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (old.id,)).fetchone()[0]
+                for table in ("run_events", "run_approvals", "run_receipts")
+            }
+        assert leftovers == {"run_events": 0, "run_approvals": 0, "run_receipts": 0}
+
+    def test_prune_reports_how_many_and_has_nothing_to_do_the_second_time(self, runs):
+        for days in (31, 32, 33):
+            runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=NOW - days * DAY)
+        runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=NOW - DAY)
+
+        assert runs.prune(older_than=RETENTION, now=NOW) == 3
+        assert runs.prune(older_than=RETENTION, now=NOW) == 0
+        assert len(runs.list_runs()) == 1
+
+    @pytest.mark.parametrize("not_a_period", [timedelta(0), -DAY])
+    def test_a_retention_of_nothing_would_delete_every_run_and_is_refused(self, runs, not_a_period):
+        runs.create("ab12cd", workspace=WORKSPACE, intent="fix", now=NOW - DAY)
+
+        with pytest.raises(ValueError, match="older_than"):
+            runs.prune(older_than=not_a_period, now=NOW)
+
+        assert len(runs.list_runs()) == 1
