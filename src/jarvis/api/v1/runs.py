@@ -131,7 +131,7 @@ async def list_runs(
 @router.get("/runs/{run_id}")
 async def get_run(
     run_id: str,
-    after_seq: int = Query(default=0, ge=0),
+    after_seq: int = Query(default=0, ge=0, le=2**63 - 1),  # what a SQLite INTEGER can hold
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict:
     """Reopen a Run: its record with its events after `after_seq`, and its

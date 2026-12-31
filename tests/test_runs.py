@@ -1061,6 +1061,24 @@ class TestRetentionPolicy:
         with pytest.raises(ValidationError, match="run_retention_days"):
             _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS=days)
 
+    @pytest.mark.parametrize("days", ["36501", "99999999999999999999"])
+    def test_a_policy_no_timedelta_could_hold_is_refused_at_boot_not_at_the_sweep(
+        self, monkeypatch, fresh_data_dir, days
+    ):
+        """It validated, and then the sweep died on the overflow — once a day,
+        for the life of the process."""
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="run_retention_days"):
+            _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS=days)
+
+    def test_the_longest_policy_is_a_hundred_years(self, monkeypatch, fresh_data_dir):
+        from jarvis.storage.run_retention import run_retention
+
+        _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS="36500")
+
+        assert run_retention() == timedelta(days=36500)
+
     def test_the_sweep_prunes_the_configured_store_by_the_configured_policy(
         self, monkeypatch, fresh_data_dir
     ):

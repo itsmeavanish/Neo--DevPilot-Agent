@@ -228,6 +228,25 @@ class TestReopenARun:
         assert body["next_after_seq"] is None
         _aware_utc(body)
 
+    @pytest.mark.parametrize("after_seq", [2**63, 99999999999999999999999999])
+    def test_an_after_seq_too_large_for_the_store_is_refused_before_it_gets_there(self, client, no_admin_key, store, after_seq):
+        """A number SQLite cannot hold reached the query and came back as a
+        500. It is the request that is wrong: 422."""
+        run = store.create("ab12cd", workspace=WORKSPACE, intent="fix")
+
+        response = client.get(f"/api/v1/runs/{run.id}", params={"after_seq": after_seq})
+
+        assert response.status_code == 422
+
+    def test_the_largest_after_seq_the_store_can_hold_is_a_valid_empty_page(self, client, no_admin_key, store):
+        run = store.create("ab12cd", workspace=WORKSPACE, intent="fix")
+        store.append_event(run.id, "step", {"n": 1})
+
+        response = client.get(f"/api/v1/runs/{run.id}", params={"after_seq": 2**63 - 1})
+
+        assert response.status_code == 200
+        assert (response.json()["events"], response.json()["next_after_seq"]) == ([], None)
+
     def test_events_page_by_after_seq(self, client, no_admin_key, store):
         run = store.create("ab12cd", workspace=WORKSPACE, intent="fix")
         for n in range(1, 6):

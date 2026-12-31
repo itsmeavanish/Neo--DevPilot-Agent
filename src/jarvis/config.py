@@ -93,9 +93,11 @@ class Settings(BaseSettings):
     run_retention_days: int = Field(
         default=30,
         ge=1,
+        le=36500,
         description=(
             "How long a Run is kept after nothing last happened to it. Pruned at "
-            "startup and daily. Zero would delete every run and is refused."
+            "startup and daily. Zero would delete every run and is refused; so is "
+            "anything a hundred years or more, which no interval could hold."
         ),
     )
 
