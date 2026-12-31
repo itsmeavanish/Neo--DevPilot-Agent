@@ -563,8 +563,9 @@ Finished after a usage-limit cut-off: the first agent's seven commits, its WIP r
 (kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
 a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule; then a review round
 (below) that closed real bypasses the reviewers reproduced. **Suite on the branch:
-1237 passed / 0 failed on Windows; on a Linux checkout 1233 passed + 4 skipped** (the
-Windows-only junction and findstr probes). `main` after #61: 752.
+1237 passed / 0 failed on Windows; on Linux 1233 passed + 4 skipped** (the Windows-only
+junction and findstr probes) — the same in CI on ubuntu, 3.12 and 3.14, and on a Linux
+checkout in WSL. `main` after #61: 752.
 
 **Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
 The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
@@ -613,7 +614,7 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
 - **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
   the laptop by `--grant github_cli` / `--grant claude_code`.
 - **An approved root alone runs NO code (review round).** Every program that executes code
-  or commands through its arguments — 38 **code runners**: interpreters, package managers,
+  or commands through its arguments — 37 **code runners** (23 programs are data-only): interpreters, package managers,
   build tools, containers, test runners, config-loading tools, and `env` (which runs the
   program it is given) — is `grant_required` until the laptop user grants `run_code`
   (`--allow <dir>` alone lets the model run NO code; `--grant run_code` lets it run code as
