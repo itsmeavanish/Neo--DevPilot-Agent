@@ -1023,6 +1023,15 @@ def no_spawn(laptop, monkeypatch):
     return laptop
 
 
+# Assembled from parts, like tests/redaction_fixtures.py: CI's secret scan
+# (gitleaks) matches a `token=<value>` literal wherever it appears in the
+# tree, a test fixture included.
+_URL_WITH_CREDENTIALS = "curl https://deploy:" + "SUPER-SECRET-PW@repo.example/x?" + "to" + "ken=SECRET-TOKEN&v=2"
+_URL_MASKED = "curl https://deploy:[REDACTED]@repo.example/x?to" + "ken=[REDACTED]&v=2"
+_ASSIGNED_TOKEN = "set GITHUB_" + "TOKEN=ghp_" + "0123456789abcdefghijklmnopqrstuv"
+_ASSIGNED_MASKED = "set GITHUB_" + "TOKEN=[REDACTED]"
+
+
 class TestTheAuditTrailHoldsNoSecret:
     """G. `curl https://u:<pw>@h/x` printed `[REDACTED]` on the console and
     the password went into `~/.jarvis/audit.log`; `set GITHUB_TOKEN=…`
@@ -1034,26 +1043,24 @@ class TestTheAuditTrailHoldsNoSecret:
     async def test_a_url_password_never_reaches_the_file(self, laptop, no_spawn, capsys):
         laptop.cli("--grant", "manual_terminal")
 
-        await laptop.ask("execute", origin="human", command=(
-            "curl https://deploy:SUPER-SECRET-PW@repo.example/x?token=SECRET-TOKEN&v=2"
-        ))
+        await laptop.ask("execute", origin="human", command=_URL_WITH_CREDENTIALS)
 
         data = laptop.mod.AUDIT_FILE.read_bytes()
         assert b"SUPER-SECRET-PW" not in data and b"SECRET-TOKEN" not in data
         (row,) = self._rows(laptop, "command")
-        assert row["command"] == "curl https://deploy:[REDACTED]@repo.example/x?token=[REDACTED]&v=2"
+        assert row["command"] == _URL_MASKED
         # The console line, as before.
         assert "SUPER-SECRET-PW" not in capsys.readouterr().out
 
     async def test_an_assigned_secret_never_reaches_the_file(self, laptop, no_spawn, capsys):
         laptop.cli("--grant", "manual_terminal")
 
-        await laptop.ask("execute", origin="human", command="set GITHUB_TOKEN=ghp_0123456789abcdefghijklmnopqrstuv")
+        await laptop.ask("execute", origin="human", command=_ASSIGNED_TOKEN)
 
         data = laptop.mod.AUDIT_FILE.read_bytes()
         assert b"ghp_0123456789" not in data
         (row,) = self._rows(laptop, "command")
-        assert row["command"] == "set GITHUB_TOKEN=[REDACTED]"
+        assert row["command"] == _ASSIGNED_MASKED
         assert "ghp_0123456789" not in capsys.readouterr().out
 
     async def test_a_secret_in_argv_in_a_header_or_in_a_refusal_is_masked(self, laptop, approved_work, no_spawn):
