@@ -13,7 +13,6 @@ Seams (pre-agreed in the ticket):
 
 import asyncio
 import json
-import logging
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -30,17 +29,6 @@ from tests.wire import SigningPeer, next_frame, signed
 # (see tests/redaction_fixtures.py).
 SECRET = "a-per-" + "session-secret-0f0f0f0f"
 
-
-@pytest.fixture
-def gate_logs(caplog):
-    """What the registry's logger says. jarvis loggers own a handler and never
-    propagate, so caplog sees nothing unless propagation is switched on for
-    this one for the duration of a test."""
-    logger = logging.getLogger("jarvis.devices.agent_registry")
-    saved = logger.propagate
-    logger.propagate = True
-    yield caplog
-    logger.propagate = saved
 
 # ─────────────────────────────────────────────────────────────────────────────
 # hmac_auth: sign, verify, sequence
@@ -615,12 +603,12 @@ class TestInboundGate:
         assert verdict.reason == hmac_auth.UNREADABLE
         assert agent.rejected_frames == {"unreadable": 1}
 
-    async def test_a_signed_frame_with_no_sequence_is_dropped_and_counted(self, gate_logs):
+    async def test_a_signed_frame_with_no_sequence_is_dropped_and_counted(self, jarvis_logs):
         """Dropped like a replay, counted under `bad_sequence`, and logged by
         its type and the reason — never its payload. The counter does not
         move, so the next real frame is judged exactly as it would have been."""
         reg, agent, _ = await _registered()
-        gate_logs.clear()
+        jarvis_logs.clear()
         frame = signed(agent.hmac_secret, None, "execute", command="echo the-payload", request_id="r")
 
         verdict = await reg.verify_inbound(agent, json.dumps(frame))
@@ -629,11 +617,11 @@ class TestInboundGate:
         assert verdict.reason == hmac_auth.BAD_SEQUENCE
         assert agent.rejected_frames == {"bad_sequence": 1}
         assert agent.inbound_seq == 0
-        out = gate_logs.text
+        out = jarvis_logs.text
         assert "bad_sequence" in out and "execute" in out and "no seq" in out
         assert "the-payload" not in out
 
-    async def test_a_seq_less_frame_does_not_push_the_counter(self, gate_logs):
+    async def test_a_seq_less_frame_does_not_push_the_counter(self, jarvis_logs):
         """What follows a refused seq-less frame is judged on its own number."""
         reg, agent, _ = await _registered()
         await reg.verify_inbound(agent, json.dumps(signed(agent.hmac_secret, None, "pong")))

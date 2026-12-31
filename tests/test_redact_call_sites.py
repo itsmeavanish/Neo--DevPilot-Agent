@@ -38,23 +38,7 @@ from tests.wire import SigningPeer
 #: 6 hex chars, as `secrets.token_hex(3).upper()` mints them. A Device id.
 DEVICE = "E69B43"
 
-
-@pytest.fixture
-def jarvis_logs(caplog):
-    """jarvis loggers own a handler and never propagate, so caplog sees nothing
-    unless propagation is switched on for them for the duration of a test —
-    on the `jarvis` parent too, which setup_logging() also detaches."""
-    loggers = [
-        logger
-        for name, logger in logging.Logger.manager.loggerDict.items()
-        if name.startswith("jarvis") and isinstance(logger, logging.Logger)
-    ]
-    saved = [(logger, logger.propagate) for logger in loggers]
-    for logger, _propagate in saved:
-        logger.propagate = True
-    yield caplog
-    for logger, propagate in saved:
-        logger.propagate = propagate
+# `jarvis_logs` lives in conftest.py, shared with the signed-frames suite.
 
 
 @pytest.fixture

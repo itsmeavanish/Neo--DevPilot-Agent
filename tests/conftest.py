@@ -2,6 +2,7 @@
 Pytest configuration and fixtures for JARVIS tests.
 """
 
+import logging
 import os
 import sys
 import tempfile
@@ -132,3 +133,39 @@ def isolated_home(fresh_data_dir, monkeypatch):
     get_settings.cache_clear()
     yield runtime_file
     get_settings.cache_clear()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Log capture for the suites that assert on jarvis log lines
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def jarvis_logs(caplog):
+    """Every jarvis logger's records, for the duration of one test.
+
+    A jarvis logger is detached from the root the first time its module is
+    imported — `get_logger` gives it its own handler and `propagate = False` —
+    and the app's startup detaches the `jarvis` parent too. So propagation is
+    switched on for the whole chain here, and put back afterwards.
+
+    The modules whose log lines the suites assert on are imported BEFORE that:
+    a logger first created by an import inside a test body would detach itself
+    after this fixture had run, and caplog would then see nothing whenever the
+    test was run on its own — it passed only when an earlier test happened to
+    have imported the module first. Import a new module here when a test starts
+    asserting on its log lines."""
+    import jarvis.api.v1.pairing  # noqa: F401
+    import jarvis.devices.agent_registry  # noqa: F401
+
+    loggers = [
+        logger
+        for name, logger in logging.Logger.manager.loggerDict.items()
+        if name.startswith("jarvis") and isinstance(logger, logging.Logger)
+    ]
+    saved = [(logger, logger.propagate) for logger in loggers]
+    for logger, _propagate in saved:
+        logger.propagate = True
+    yield caplog
+    for logger, propagate in saved:
+        logger.propagate = propagate
