@@ -562,10 +562,11 @@ What matters when resuming, per area:
 Finished after a usage-limit cut-off: the first agent's seven commits, its WIP refactor
 (kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
 a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule; then a review round
-(below) that closed real bypasses the reviewers reproduced. **Suite on the branch:
-1237 passed / 0 failed on Windows; on Linux 1233 passed + 4 skipped** (the Windows-only
-junction and findstr probes) — the same in CI on ubuntu, 3.12 and 3.14, and on a Linux
-checkout in WSL. `main` after #61: 752.
+(below) that closed real bypasses the reviewers reproduced, a micro-round that closed the
+`.git` gap, and a merge of `main` again (#63). **Suite on the branch: 1620 passed / 0
+failed on Windows; on Linux 1615 passed + 5 skipped** (the Windows-only junction, findstr
+and PATHEXT probes) — on a real Linux checkout in WSL (the venv is built from
+`requirements-dev.lock`; `/tmp` does not survive a reboot, so expect to rebuild it).
 
 **Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
 The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
@@ -788,6 +789,11 @@ app passes one. Output capture is unbounded; `curl`/`wget` can exfiltrate;
   trail is masked. `hmac_strict` defaults ON; with it OFF the Backend still accepts an
   unsigned frame from the laptop, and such a frame carries no `seq` and skips the sequence
   check (the laptop has no lenient mode). `--allow` requires an existing folder.
+  **Micro-round:** the agent writes nothing inside `.git` (`protected_path`, and
+  `.git/config` is not read), `git config` only reads, and `git init --template`,
+  `find -exec`, `curl -K`, `code --install-extension` and their kin are refused
+  (`rejected_command`); on Windows `code` and `npm` resolve to their `.cmd` shims
+  at last (the bare POSIX shim was resolved first and could not run).
 - Not started: #26 cancel, #27 pairing, #28 session-authz, #29 installer, #30 runs,
   #31 worktree, #32 app-session, #33 web-session, #34 approval, #35 resume, #36 claude-path,
   #37 repair, #38 release-ci, #39 deploy-verify, #40 release, #41 rename.
