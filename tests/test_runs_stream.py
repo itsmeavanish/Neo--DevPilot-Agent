@@ -297,6 +297,71 @@ class TestStreamRecordsIntoTheRun:
 HEALTHY = ["run", "session", "thinking", "tool_call", "tool_result", "thinking", "token", "done"]
 
 
+class TestTheFramesWithoutARunAreWhatTheyWere:
+    """The permanent pin. A `run_id` adds a frame in front; it must not
+    touch what the phone got before. This is the sequence of a scripted
+    turn, whole, with only what legitimately varies normalised."""
+
+    def test_the_exact_frames_of_a_scripted_turn(self, client, no_admin_key, fresh_data_dir, leaky_tool):
+        import copy
+
+        status, body = _stream(client)
+
+        assert status == 200
+        frames = _frames(body)
+        assert [(f["type"], tuple(sorted(f))) for f in frames] == [
+            ("session", ("session_id", "type")),
+            ("thinking", ("content", "step", "type")),
+            ("tool_call", ("args", "step", "tool", "type")),
+            ("tool_result", ("duration_ms", "result", "step", "tool", "type")),
+            ("thinking", ("content", "step", "type")),
+            ("token", ("content", "type")),
+            ("done", ("content", "type", "usage")),
+        ]
+
+        normalised = copy.deepcopy(frames)
+        normalised[0]["session_id"] = "<session id>"
+        normalised[3]["duration_ms"] = "<ms>"
+        normalised[3]["result"]["metadata"]["timestamp"] = "<when>"
+        assert normalised == [
+            {"type": "session", "session_id": "<session id>"},
+            {"type": "thinking", "content": "Reasoning about step 1...", "step": 1},
+            {"type": "tool_call", "tool": "run_test_tool", "args": {"path": "README.md"}, "step": 1},
+            {
+                "type": "tool_result", "tool": "run_test_tool", "step": 1, "duration_ms": "<ms>",
+                "result": {
+                    "status": "success", "output": leaky_output_masked(), "error": None,
+                    "metadata": {"timestamp": "<when>"},
+                },
+            },
+            {"type": "thinking", "content": "Reasoning about step 2...", "step": 2},
+            {"type": "token", "content": "Done."},
+            {"type": "done", "content": "Done.", "usage": {
+                "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            }},
+        ]
+
+    def test_if_routing_ever_raised_the_stream_would_still_open_with_session(
+        self, client, no_admin_key, fresh_data_dir, leaky_tool, monkeypatch
+    ):
+        """Routing is pure today. Were it to raise, the phone must see what
+        it saw before a `run_id` existed: `session`, then `error`."""
+        import jarvis.llm.router as llm_router
+
+        class BrokenRouter:
+            def route(self, message, has_code_context=False):
+                raise RuntimeError("no tier for this")
+
+        monkeypatch.setattr(llm_router, "get_model_router", lambda: BrokenRouter())
+
+        status, body = _stream(client)
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == ["session", "error"]
+        assert DONE in body
+        assert "no tier for this" in body
+
+
 def _refusal(response) -> tuple[int, str]:
     """`(status, error_type)` of a request the endpoint refused before any
     stream started — a typed reason, in the shape the store's errors use."""

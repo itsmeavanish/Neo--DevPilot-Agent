@@ -324,10 +324,12 @@ async def agent_stream(request: AgentStreamRequest):
                 request.max_steps, settings.agent_step_timeout
             )
             async with asyncio.timeout(budget):
-                router = get_model_router()
-                route = router.route(request.message, has_code_context=False)
-
+                route = None
                 if run is not None:
+                    # Only the run path needs the route before the first frame: the `run`
+                    # frame opens the stream, and it names what drives the run. The shared
+                    # path keeps the order it had — the route after the session frame.
+                    route = get_model_router().route(request.message, has_code_context=False)
                     claim = await steps.start(provider=route.provider, model=request.model or route.model)
                     if claim == "taken":
                         yield await steps.frame({"type": "error", "content": f"Run {run.id} is no longer waiting to start."})
@@ -342,6 +344,10 @@ async def agent_stream(request: AgentStreamRequest):
                 yield await steps.frame({"type": "session", "session_id": sid})
 
                 history = get_session_history(sid, limit=20) if request.session_id else []
+
+                if route is None:
+                    router = get_model_router()
+                    route = router.route(request.message, has_code_context=False)
 
                 # A model the phone picked wins over the tier's default.
                 llm = await get_streaming_llm_client(
