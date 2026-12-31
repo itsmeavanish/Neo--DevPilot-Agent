@@ -561,8 +561,10 @@ What matters when resuming, per area:
 
 Finished after a usage-limit cut-off: the first agent's seven commits, its WIP refactor
 (kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
-a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule. **Suite on the branch:
-989 passed / 0 failed** (`main` after #61: 752).
+a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule; then a review round
+(below) that closed real bypasses the reviewers reproduced. **Suite on the branch:
+1237 passed / 0 failed on Windows; on a Linux checkout 1233 passed + 4 skipped** (the
+Windows-only junction and findstr probes). `main` after #61: 752.
 
 **Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
 The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
@@ -573,26 +575,41 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
 - **Every command names its origin.** `origin: "agent"` carries `argv` (optional `cwd`,
   `stdin`); `origin: "human"` carries `command` (the phone's manual terminal line). The
   laptop refuses a frame that mixes them or omits the origin (`invalid_request`).
-- **Agent channel on the laptop:** argv, no shell (`shutil.which` → `create_subprocess_exec`),
-  after a mirror of the Backend's allow-list / denied interpreters / metachar sets
-  (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). `cd`/`echo`/
-  `dir`/`type` are cmd builtins on Windows and are NOT executables → `spawn_failed`; use the
-  file tools. An agent-channel command needs a cwd inside an approved root.
+- **Agent channel on the laptop:** argv, no shell (`_resolve_program`, over absolute PATH
+  entries only, → `create_subprocess_exec`), after a mirror of the Backend's allow-list /
+  grant-gated set / denied interpreters / metachar sets / git rules
+  (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). A program is
+  matched by its **bare name only** — an `argv[0]` holding `/`, `\` or `:` is refused (a
+  path inside a root is a file the model wrote). `cd`/`echo`/`dir`/`type` are cmd builtins on
+  Windows and are NOT executables → `spawn_failed`; use the file tools. An agent-channel
+  command needs a cwd inside an approved root. The program is resolved at authorisation, and
+  when it resolved to a `.cmd`/`.bat` shim an argument holding `"` is refused (cmd.exe
+  re-parses the line it hands the shim).
 - **Manual terminal:** shell string as typed, needs `--grant manual_terminal`
   (`grant_required` otherwise), logged `origin: human` in `~/.jarvis/audit.log`.
-- **Containment** (`resolve_in_approved_root`): lexical pass (shared grammar with
-  `tools/builtin/paired_path.py`: drive/UNC by shape, `..`-collapsed, Windows
-  case-insensitive, trailing-dot/space and `.. `-style components refused) AND a realpath
-  pass on the laptop (junction/symlink out of a root → `workspace_not_approved`). Every
-  file op and every cwd goes through it. The system-prefix write block-list is gone.
+- **Containment** (`resolve_in_approved_root`): lexical pass (drive/UNC by shape,
+  `..`-collapsed, Windows case-insensitive with an ASCII-only fold, trailing-dot/space and
+  `.. `-style components refused) AND a realpath pass on the laptop (junction/symlink out of
+  a root → `workspace_not_approved`). Every file op, every search hit and every cwd goes
+  through it. Review round: a laptop operates only on paths in **its own grammar** (on
+  Windows a leading-slash path is a drive-less Windows path, refused; a POSIX-spelled root
+  used to skip the realpath pass), `~/.jarvis` is **unreachable** whatever the roots say (the
+  policy file was model-writable through `--allow ~`), and when `realpath` raises nothing is
+  allowed (it used to fail open). The system-prefix write block-list is gone.
 - **Server:** `AgentRegistry._command_frame` builds every command frame (both channels,
   plain and streaming) and is where the command policy meets the wire;
   `send_argv_to_agent` / `stream_argv_to_agent` are the only way onto the agent channel,
-  `send_command_to_agent` / `stream_command_from_agent` the manual terminal only. Every frame
-  leaves through `send_frame` — never a raw `send_text` (the AST guard in
-  `test_message_signing.py` pins one writer per module). Free text goes in `stdin`
-  (Claude's prompt, Jules's issue via `gh api --input -`, IDE commit via `git commit -F -`).
-  `canonicalize_for_shell` is deleted — no canonical string reaches a shell.
+  `send_command_to_agent` / `stream_command_from_agent` the manual terminal only, and the
+  public `send_agent_request` **refuses** `execute` / `execute_stream` (`invalid_request`) —
+  it used to put any frame on the wire, signature included. Every frame leaves through
+  `send_frame` — never a raw socket write (the AST guard in `test_message_signing.py` counts
+  every send method against a per-module allow-list). Free text goes in `stdin` (Claude's
+  prompt, Jules's issue via `gh api --input -`, IDE commit via `git commit -F -`).
+  `canonicalize_for_shell` is deleted — no string ever reaches a shell.
+- **Two gates, one helper each:** `api/manual_terminal.py::manual_terminal_check` (the
+  direct route and both pairing routes; the copies had drifted) and
+  `protocol.laptop_refusal` (every sender that relays what the laptop said).
+  `tests/test_one_gate.py` fails on a second copy.
 - **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
   the laptop by `--grant github_cli` / `--grant claude_code`.
 - **An approved root alone runs NO code (review round).** Every program that executes code
@@ -604,7 +621,21 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
   `CODE_RUNNERS` in `command_policy.py` is the single list; a pin fails if a program in the
   base list is neither data-only nor a runner, and if a runner has no test row.
 - **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
-  agent `_clamp_timeout`).
+  agent `_clamp_timeout`); the defaults differ (server 60 s, laptop 120 s).
+- **git** refuses the arguments through which it runs a program or goes elsewhere
+  (`-c`, `--config-env`, `-C`, `--git-dir`, `--work-tree`, `--exec-path`, `--upload-pack`,
+  `--receive-pack`; `difftool`/`mergetool`/`filter-branch`; a `config` key starting `alias.`
+  or naming a `*command`/`fsmonitor`/`pager`… setting; `bisect run`, `rebase --exec`; an
+  `ext::` URL). One table (`GIT_*` in `command_policy.py`), mirrored, run through both.
+- **The audit trail holds no secret.** Everything the agent writes about a command — console
+  line, `command` row, `command_refused` row — goes through `_redact_text`: URL credentials,
+  a value assigned to a credential-bearing name or passed to such a flag, an authorization
+  header, a bearer token, a token known by its prefix. Anchored, never by length (a commit
+  SHA stays readable). Every refusal is written, the five file handlers' too (`file_refused`).
+- **file_search** names the query as a pattern (`-e`, then `--` before the path): a bare
+  `--pre=cmd.exe` made ripgrep launch cmd.exe on every file. findstr has no such form and
+  re-parses its command line, so a query it would read as a switch, or that holds `"` or `\`,
+  is refused.
 - **The sequence is required (#57).** Protocol 4 carries signing, the two channels AND this
   rule; nothing was ever deployed, so there was no transition to keep. `verify_frame` and the
   agent's `_verify_inbound` refuse a signed frame with no `seq` as `bad_sequence`,
@@ -616,6 +647,19 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
   that types a shell line sends `origin: "human"` and grants the terminal
   (`mod.main(["--grant", "manual_terminal"])`); a repeated request id is answered from the
   ledger instead of running.
+
+**Review round (after the two-axis review of `a87be17`, 2026-12-31).** Both axes passed with
+fixes; every item was closed test-first and committed as its own green slice. The reviewers
+reproduced each bypass and the pins reproduce them too, end to end: `file_write evil.py` then
+`[python, evil.py]` reading a file outside the root (`run_code`); the policy file written by
+the model through `--allow ~` (own directory unreachable); a planted `<root>\tools\npm.cmd`
+matching the allow-list as `npm` (bare names only); `.\python.exe.CMD` planted where the agent
+was started (PATH entries only); `--pre=cmd.exe` as a search query (ripgrep launched cmd.exe;
+named as a pattern now); a junction reached through a POSIX-spelled root; `realpath` raising
+(let through; fails closed now); passwords in `audit.log`; `send_agent_request` putting a raw
+command frame on the wire; both channels in one frame (argv won by silence); `platform:
+"Windows"` read as POSIX; a `TypeError` on `cwd=123`; two gates with drifted copies; a socket
+guard that saw one method. Suite 989 → 1237.
 
 **Gotchas learned:** `@dataclass` in the agent file needs real (non-string) annotations — the
 test loader imports it under a name absent from `sys.modules`. The app lifespan
@@ -638,13 +682,31 @@ in the current directory. Write host-independent tests (name the platform's set 
 keep a handler's filesystem work under `tmp_path`), and before pushing, run the suite on
 Linux — WSL Ubuntu with the hashed dev lockfile in a throwaway venv works; `git ls-files`
 cannot resolve a Windows-created worktree there, so #61's tree-scanning guards are the one
-expected failure.
+expected failure. **Run the Linux suite on a real Linux checkout instead** (a
+`git clone --no-local --depth 1 -b <branch> file:///mnt/c/<repo>` into WSL's `/tmp`, the
+venv's `bin` on `PATH` — a bare `python` is otherwise not found): then the tree-scanning
+guards run for real too, and they matter, since three more were added this round.
+
+**Lessons from the review round:** a red run can be more real than intended — the pre-fix
+probe for `run_code` actually ran `npm install` and `npx evil` on this machine (they are
+installed here); pick probe arguments that are harmless if the gate is broken. A pin that only
+inspects lines shaped the right way skips the drifted line and passes (the README/installer
+sync pin did); find every candidate first, then judge each. A pin whose outcome depends on
+which tool is installed proves nothing — plant a fake tool that records its argv. A row meant
+to pin git rules must hold no shell syntax, or the metacharacter screen refuses it first. This
+shell (Git Bash via the harness) halves backslashes inside a quoted heredoc: write scratch
+scripts with a file, never a heredoc regex. The tree-scanning helpers see tracked files
+only — stage a new module before trusting a guard that should name it. Several `realpath`
+forms are best checked against the file's bytes (`AUDIT_FILE.read_bytes()`), not a parser.
 
 **Open:** argv arguments are not root-contained (only `cwd` is), so a data-only program can
 still read or write outside the roots (`cat`, `curl -o`, `git clone <dir>`); `GET
 /github/auth/status` has no workspace so its `gh` sync is refused by the laptop until the
-app passes one. (The allow-list admitting `python`/`node` was this list's first item until
-the review round closed it — see `run_code` above.)
+app passes one. `file_write` still reaches `.git/` inside an approved root, so the model can
+plant a hook or an alias in `.git/config` and have a later `git commit` run it — closing that
+(make `.git/` unreachable for file operations, or neutralise hooks on the agent channel) is
+the next item on this list. Output capture is unbounded; `curl`/`wget` can exfiltrate;
+`docker run` mounts are unchecked — filed as follow-ups, not this PR's.
 
 #### Open / paused
 - **Awaiting the owner's review: PR #56** (#25 + #57) — ready for review, NOT
@@ -653,6 +715,13 @@ the review round closed it — see `run_code` above.)
   `register` and told to update. Deploy the Backend first, then replace
   `agent-installer/jarvis_agent.py` on each laptop and restart the agent. An `http://`
   server URL to any non-loopback host is refused (#55) — `JARVIS_SERVER` must be `https://`.
+  **Rollout of the review round:** with `--allow <dir>` alone the model runs NO code — a
+  laptop that relied on `python`/`npm test` over the agent channel needs `--grant run_code`
+  (the policy flags may be given more than once); a program is matched by bare name, so a
+  sender that named it by path is refused now; `~/.jarvis` is unreachable and the audit
+  trail is masked. `hmac_strict` defaults ON; with it OFF the Backend still accepts an
+  unsigned frame from the laptop, and such a frame carries no `seq` and skips the sequence
+  check (the laptop has no lenient mode). `--allow` requires an existing folder.
 - Not started: #26 cancel, #27 pairing, #28 session-authz, #29 installer, #30 runs,
   #31 worktree, #32 app-session, #33 web-session, #34 approval, #35 resume, #36 claude-path,
   #37 repair, #38 release-ci, #39 deploy-verify, #40 release, #41 rename.

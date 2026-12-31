@@ -44,7 +44,9 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 - **Approved root** — a directory the laptop user granted the Laptop Agent permission to
   operate within. The containment boundary for every file operation and command cwd.
   Kept, with the **Grants**, in `~/.jarvis/approved_roots.json`; edited only with
-  `jarvis_agent.py --allow <dir>` / `--disallow <dir>` / `--list-roots`.
+  `jarvis_agent.py --allow <dir>` / `--disallow <dir>` / `--list-roots`. A laptop operates
+  only on paths in its own grammar, and the agent's own directory (`~/.jarvis`) is outside
+  every root, whatever the file says.
 - **Grant** — an action the laptop user allows the Laptop Agent to perform. Every message
   type is granted until revoked (`--revoke file_write`); `manual_terminal`, `run_code`,
   `claude_code` and `github_cli` are granted only on request (`--grant`). Refused with
@@ -86,7 +88,13 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   treat their arguments as data, and **code runners** (interpreters, package managers,
   build tools, containers, test runners, config-loading tools, `env`) that execute code or
   commands through theirs — refused with `grant_required` until the laptop user grants
-  `run_code`.
+  `run_code`. For `git` it also refuses the arguments through which git runs a program or
+  goes to another repository (command-line configuration, `alias.*` and the settings that
+  name one, `bisect run`, `rebase --exec`, an `ext::` URL).
+- **Audit trail** — `~/.jarvis/audit.log` on the laptop: one JSON line for every command
+  run, every command refused and every file operation refused, a command with its origin
+  (`agent` or `human`). It says what ran and never a credential: every value is masked on
+  the way in.
 - **Request id** — the server-minted correlation id on every command. The laptop dedupes
   on it: a repeated id never runs twice; it is answered with the first outcome (or the
   typed error `duplicate` when that outcome was not kept).
