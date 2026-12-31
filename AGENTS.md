@@ -562,7 +562,7 @@ What matters when resuming, per area:
 Finished after a usage-limit cut-off: the first agent's seven commits, its WIP refactor
 (kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
 a merge of `main` (#53/#54/#55/#61) and the protocol-4 sequence rule. **Suite on the branch:
-983 passed / 0 failed** (`main` after #61: 752).
+989 passed / 0 failed** (`main` after #61: 752).
 
 **Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
 The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
@@ -622,7 +622,15 @@ the auto-merged files for symbols the other side removed, and run the whole suit
 committing the merge. Line endings are per-file here (CRLF and LF both committed): edit on
 bytes or with a tool that preserves them. `scripts/smoke_phase0.py` boots the real app —
 run it with HOME/USERPROFILE at a scratch dir (verified 2026-12-31: it writes a 32-byte
-`llm_runtime.json` wherever HOME points).
+`llm_runtime.json` wherever HOME points). **Tests written on this Windows box had only ever
+run here until CI took them to Linux:** three shell-syntax examples were cmd.exe's (`%`, `!`,
+`^`) and ran as plain arguments on POSIX, a remediation path is bare there where it is quoted
+here, and a contained Windows path fed to `file_write` created files *named* `C:\Users\…`
+in the current directory. Write host-independent tests (name the platform's set explicitly;
+keep a handler's filesystem work under `tmp_path`), and before pushing, run the suite on
+Linux — WSL Ubuntu with the hashed dev lockfile in a throwaway venv works; `git ls-files`
+cannot resolve a Windows-created worktree there, so #61's tree-scanning guards are the one
+expected failure.
 
 **Open:** the allow-list still admits `python`/`node` (an LLM can run arbitrary code through
 them — pre-existing policy, not changed here); argv arguments are not root-contained (only
