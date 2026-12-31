@@ -99,7 +99,10 @@ def shell_metacharacters(platform: str) -> frozenset:
 
 
 def _normalize_platform(platform: str) -> str:
-    return "windows" if (platform or "").startswith("win") else "posix"
+    """Agents register the name `platform.system()` gives — `Windows`, in its
+    own case. Judged as spelled, that read as a POSIX laptop and cmd.exe's
+    `% ! ^` went unscreened."""
+    return "windows" if (platform or "").lower().startswith("win") else "posix"
 
 
 # Catastrophic patterns a human should get a typo-guard on (kept from the
@@ -287,6 +290,12 @@ def assess_agent_argv(
         if reason:
             return CommandDecision(False, "high", reason), None
 
+    # Judged before anything reads it: `123` used to raise here, and the
+    # rest went on to the laptop unseen.
+    if cwd is not None and not isinstance(cwd, str):
+        return CommandDecision(
+            False, "high", "cwd must be a path (text), or left out.",
+        ), None
     if cwd:
         hit = sorted(set(cwd) & _platform_metachars(platform))
         if hit:
@@ -303,6 +312,16 @@ def assess_agent_argv(
             False, "critical",
             f"'{base}' runs an interpreter shell and is not allowed for agent "
             "commands. Use the dedicated tools or an allowlisted program.",
+        ), None
+
+    if any(ch in argv[0] for ch in "/\\:"):
+        # The allow-list is keyed on the bare program name. A path names a
+        # file — and a file inside an approved root is one the model wrote
+        # itself. Cut to its basename, `<root>\tools\npm.cmd` passed as `npm`.
+        return CommandDecision(
+            False, "high",
+            f"The allow-list matches a bare program name, and '{argv[0][:80]}' is a path. "
+            f"Name the program ('{base}') and PATH finds it.",
         ), None
 
     if base not in AGENT_ALLOWED_COMMANDS and base not in LAPTOP_GRANT_GATED:

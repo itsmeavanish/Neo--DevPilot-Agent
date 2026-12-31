@@ -528,6 +528,47 @@ class TestAgentChannel:
         ok = await laptop.ask("execute", **_agent_frame([PY, "print_args.py", "x"], cwd=approved_work))
         assert ok["success"] is True, ok
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param([r"C:\proj\tools\npm.cmd", "install"], id="windows-backslash"),
+            pytest.param(["C:/proj/tools/npm.cmd", "install"], id="windows-forward-slash"),
+            pytest.param(["C:npm.cmd", "install"], id="drive-relative"),
+            pytest.param(["./tools/npm", "install"], id="posix-relative"),
+        ],
+    )
+    async def test_a_program_named_by_path_never_matches_the_allow_list(
+        self, laptop, approved_work, argv
+    ):
+        """The allow-list matches a bare program name; `_base_command` cut a
+        path to its basename, so `<root>\\tools\\npm.cmd` passed as `npm`."""
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["error_type"] == "rejected_command", argv
+        assert "bare" in result["error"].lower()
+
+    async def test_a_file_inside_the_root_named_like_an_allow_listed_program_never_runs(
+        self, laptop, approved_work
+    ):
+        """The reviewers' probe, end to end: `--allow <root>` alone; the model
+        writes `<root>/tools/npm.cmd`; it sends `[<root>/tools/npm.cmd,
+        install]`. Cut to `npm`, that matched the allow-list and ran."""
+        tools = approved_work / "tools"
+        tools.mkdir()
+        marker = tools / "ran.txt"
+        if sys.platform == "win32":
+            (tools / "npm.cmd").write_text('@echo ran> "%~dp0ran.txt"\r\n', encoding="ascii")
+        else:
+            script = tools / "npm.cmd"
+            script.write_text('#!/bin/sh\necho ran > "$(dirname "$0")/ran.txt"\n', encoding="ascii")
+            script.chmod(0o755)
+
+        result = await laptop.ask(
+            "execute", **_agent_frame([str(tools / "npm.cmd"), "install"], cwd=approved_work),
+        )
+
+        assert result["error_type"] == "rejected_command", result
+        assert not marker.exists()
+
     async def test_execute_stream_runs_argv_and_ends_with_one_typed_frame(self, laptop, approved_work):
         _script(approved_work, "lines.py", "for i in range(3):\n    print('line', i)\n")
         frames = await laptop.ask_all("execute_stream", **_agent_frame([PY, "lines.py"], cwd=approved_work))

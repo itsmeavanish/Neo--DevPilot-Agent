@@ -171,6 +171,46 @@ class TestArgvIsJudgedLikeACommandString:
         decision, parsed = assess_agent_argv(argv)
         assert not decision.allowed and parsed is None
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param([r"C:\proj\tools\npm.cmd", "install"], id="windows-backslash"),
+            pytest.param(["C:/proj/tools/npm.cmd", "install"], id="windows-forward-slash"),
+            pytest.param(["C:npm.cmd", "install"], id="drive-relative"),
+            pytest.param([r"\\server\share\tools\gh.exe", "--version"], id="unc"),
+            pytest.param(["./tools/npm", "install"], id="posix-relative"),
+            pytest.param(["/usr/local/bin/gh", "auth", "token"], id="posix-absolute"),
+        ],
+    )
+    def test_a_program_named_by_path_is_refused(self, argv):
+        """The allow-list matches a bare program name. A path names a file —
+        and a file inside an approved root is one the model wrote itself
+        (`<root>\\tools\\npm.cmd` used to be cut to `npm` and allowed)."""
+        decision, parsed = assess_agent_argv(argv)
+        assert not decision.allowed and parsed is None
+        assert "bare" in decision.reason.lower()
+
+    @pytest.mark.parametrize("platform", ["Windows", "WINDOWS", "Win32", "windows"])
+    def test_the_platform_is_judged_case_blind(self, platform):
+        """Real agents register `platform: "Windows"`. Judged as spelled, that
+        read as a POSIX laptop and cmd.exe's `% ! ^` went unscreened."""
+        refused = assess_agent_argv(["echo", "a%b"], platform)
+        assert not refused[0].allowed and "shell syntax" in refused[0].reason
+        assert not assess_agent_argv(["echo", "a!b"], platform)[0].allowed
+        assert not assess_agent_argv(["echo", "a^b"], platform)[0].allowed
+        assert assess_agent_argv(["echo", "$HOME"], platform)[0].allowed
+        assert command_policy.shell_metacharacters(platform) == command_policy.shell_metacharacters("windows")
+
+    @pytest.mark.parametrize(
+        "cwd", [123, 1.5, True, b"C:\\repo", ["C:\\repo"], {"path": "C:\\repo"}, ("C:\\repo",)],
+        ids=["int", "float", "bool", "bytes", "list", "dict", "tuple"],
+    )
+    def test_a_cwd_that_is_not_text_is_refused(self, cwd):
+        """`123` raised a TypeError and the rest went to the laptop unseen."""
+        decision, parsed = assess_agent_argv(["git", "status"], cwd=cwd)
+        assert not decision.allowed and parsed is None
+        assert decision.reason
+
     @pytest.mark.parametrize("program", ["gh", "claude"])
     def test_the_external_agent_clis_pass_here_and_are_gated_on_the_laptop(self, program):
         """The Backend lets `gh` and `claude` through its allow-list; whether

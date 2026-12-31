@@ -2047,7 +2047,10 @@ def _authorise_command(data: dict) -> _Command:
 
 
 def _base_command(name: str) -> str:
-    """`C:\\Tools\\GIT.EXE` -> `git`: the allow-list is keyed on the program."""
+    """`git.EXE` -> `git`: the extension goes, so the interpreter list and the
+    allow-list are keyed on the program. A path gets here only for the
+    interpreter check; the allow-list never sees one (_check_agent_argv
+    refuses it first)."""
     base = re.split(r"[\\/]", name)[-1].lower()
     for ext in (".exe", ".cmd", ".bat", ".ps1"):
         if base.endswith(ext):
@@ -2079,6 +2082,14 @@ def _check_agent_argv(argv, current: frozenset) -> list:
     if base in AGENT_DENIED_INTERPRETERS:
         raise _Refused(ERR_REJECTED_COMMAND, (
             f"Rejected: '{base}' runs an interpreter shell and is not allowed on the agent channel"
+        ))
+    if any(ch in argv[0] for ch in "/\\:"):
+        # The allow-list matches a bare program name. A path names a file —
+        # and a file inside an approved root is one the model wrote itself.
+        # Cut to its basename, `<root>\tools\npm.cmd` passed as `npm`.
+        raise _Refused(ERR_REJECTED_COMMAND, (
+            f"Rejected: the allow-list matches a bare program name, and '{argv[0][:80]}' is a path. "
+            f"Name the program ('{base}') and PATH finds it"
         ))
     if base in AGENT_GRANT_GATED and AGENT_GRANT_GATED[base] not in current:
         raise _Refused(ERR_GRANT_REQUIRED, _grant_message(AGENT_GRANT_GATED[base]))
