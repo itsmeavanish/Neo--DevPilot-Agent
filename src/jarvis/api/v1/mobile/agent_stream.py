@@ -90,11 +90,16 @@ class _StepLog:
     sent, so the log and the stream cannot disagree about what happened.
     Without a run (`nowhere`) every method does nothing but build the frame,
     so the stream needs no `if run` at its call sites.
+
+    It writes only a run it started. `start` is what claims the run, and a
+    `_StepLog` whose `start` returned False — another stream got there first
+    — records nothing and finishes nothing: the log belongs to whoever won.
     """
 
     def __init__(self, runs: RunRepository | None, run_id: str | None = None) -> None:
         self._runs = runs
         self._run_id = run_id
+        self._started = False
         self._last_kind: str | None = None  # `kind` of the last step recorded
 
     @classmethod
@@ -106,31 +111,34 @@ class _StepLog:
         return cls(RunRepository(default_database()), run_id)
 
     def frame(self, payload: dict[str, Any]) -> str:
-        """Record `payload` if it is a step, and return its SSE frame."""
+        """Record `payload` if it is a step of this stream's run, and return
+        its SSE frame either way."""
         event_type, kind, body = _as_event(payload)
-        if event_type is not None and self._runs is not None:
+        if event_type is not None and self._started:
             self._runs.append_event(self._run_id, event_type, body)
             if kind is not None:
                 self._last_kind = kind
         return sse_frame(payload)
 
     def start(self, *, provider: str | None, model: str | None) -> bool:
-        """The one atomic step into `running`. False if the run was no longer
-        waiting — a stream that lost the race must not write into the log."""
-        return self._runs.start(self._run_id, provider=provider, model=model)
+        """Claim the run: the one atomic step out of `pending`. False if it
+        was no longer waiting, and from then on this log is a bystander."""
+        self._started = self._runs.start(self._run_id, provider=provider, model=model)
+        return self._started
 
     def record(self) -> dict[str, Any]:
         return self._runs.get(self._run_id).to_dict()
 
     def complete(self) -> None:
         """The stream reached its `done` frame: the run ended as it did."""
-        self._finish("failed" if self._last_kind == "error" else "completed")
+        if self._started:
+            self._finish("failed" if self._last_kind == "error" else "completed")
 
     def abandon(self) -> None:
         """The stream ended without a `done` frame — the loop raised, timed
         out, or the phone went away. A run left `running` would claim a
         recorder that no longer exists."""
-        if self._runs is None or self._runs.get(self._run_id).status != "running":
+        if not self._started or self._runs.get(self._run_id).status != "running":
             return
         if self._last_kind != "error":  # an error already in the log says enough
             self._runs.append_event(
@@ -139,14 +147,13 @@ class _StepLog:
         self._finish("failed")
 
     def _finish(self, status: str) -> None:
-        if self._runs is not None:
-            self._runs.finish(self._run_id, status)
+        self._runs.finish(self._run_id, status)
 
 
-def _run_to_record(request: AgentStreamRequest) -> Run:
+def _recordable_run(request: AgentStreamRequest) -> Run:
     """
-    The run the stream will record into — or an HTTP error before the stream
-    starts, where it is still an HTTP error and not a frame.
+    The run this request may record into — or an HTTP error before the
+    stream starts, where it is still an HTTP error and not a frame.
 
     Unknown: 404. Already recorded, or being recorded: 409 — a run's log is
     written once, by the stream that started it. For another Device than the
@@ -186,7 +193,7 @@ async def agent_stream(request: AgentStreamRequest):
     if request.max_steps < 1 or request.max_steps > 30:
         raise HTTPException(status_code=400, detail="max_steps must be between 1 and 30")
 
-    run = _run_to_record(request) if request.run_id else None
+    run = _recordable_run(request) if request.run_id else None
 
     async def event_generator() -> AsyncIterator[str]:
         from jarvis.chat.history import get_or_create_session, get_session_history, add_messages

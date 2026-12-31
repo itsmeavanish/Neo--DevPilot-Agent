@@ -202,6 +202,31 @@ class TestStreamRecordsIntoTheRun:
         assert response.status_code == 409
         assert _log(store, run_id) == first_log
 
+    def test_a_stream_that_loses_the_race_records_nothing_into_the_winners_log(
+        self, client, no_admin_key, store, leaky_tool, monkeypatch
+    ):
+        """Between the request's check and its first frame another stream
+        takes the run. The loser must leave the winner's log and status
+        exactly as the winner is making them."""
+        import jarvis.api.v1.mobile.agent_stream as endpoint
+
+        checked = endpoint._recordable_run
+
+        def another_stream_wins_meanwhile(request):
+            run = checked(request)  # the check passes: the run is still pending
+            store.start(run.id)  # …and then it is taken before this stream's first frame
+            return run
+
+        monkeypatch.setattr(endpoint, "_recordable_run", another_stream_wins_meanwhile)
+        run_id = _open(client)
+
+        status, body = _stream(client, run_id=run_id)
+
+        assert status == 200
+        assert [f["type"] for f in _frames(body)] == ["error"]
+        assert store.get(run_id).status == "running"  # the winner's, still being written
+        assert _log(store, run_id) == [("status", None)]  # the winner's `running`, nothing else
+
     def test_a_run_that_belongs_to_another_device_is_refused(self, client, no_admin_key, store, leaky_tool):
         run_id = _open(client)  # DEVICE's run
 
