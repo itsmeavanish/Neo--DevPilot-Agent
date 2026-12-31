@@ -62,12 +62,19 @@ at a different server, pass the URL: `install.bat http://<host>:8000`.
 
 The agent works only inside folders its user has approved, and only for
 actions they have granted. Nothing is approved after install, so the
-phone's first request is refused with the exact command to run. On the
-laptop, with the agent's own Python:
+phone's first file request is refused with the exact command to run; until
+then the laptop answers only `ping` and telemetry, which touch no file and
+run no command. On the laptop, with the agent's own Python:
 
 ```bat
-:: Approve a folder: the phone's Files, IDE and coding runs work inside it.
+:: Approve a folder: the phone's Files and IDE work inside it.
 "%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --allow "C:\path\to\project"
+
+:: Let the model run code there. `--allow <dir>` alone lets the model run
+:: NO code. `--grant run_code` lets it run code as your user — approved
+:: roots confine file operations, not code; the revision-bound approval
+:: flow (#34) is the intended gate.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --grant run_code
 
 :: Allow the phone's manual terminal. The app's Terminal, its Git screen and
 :: "Open in VS Code / Cursor" all send shell commands as typed, and each
@@ -80,6 +87,11 @@ take it back. The Claude Code and GitHub CLIs each need their own grant:
 `--grant claude_code`, `--grant github_cli`. Every command the laptop runs,
 and every refusal, is written to `%USERPROFILE%\.jarvis\audit.log` with its
 origin (`agent` or `human`).
+
+**Upgrading from an agent before `run_code`:** `python`, `node`, `npm`,
+`pip`, `docker`, the test runners and the rest of that family used to run on
+an approved root alone. They are refused with `grant_required` until the
+laptop user runs `--grant run_code`.
 
 ### 2. Run the Phone App
 

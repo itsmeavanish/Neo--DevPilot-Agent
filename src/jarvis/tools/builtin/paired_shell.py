@@ -36,7 +36,10 @@ class RunPairedCommandTool(BaseTool):
         "Execute one command on the paired remote laptop. No shell: chaining "
         "(&, |, ;, &&), pipes and redirection are rejected. The command runs in "
         "the workspace, or in the directory given as `cwd`, or as "
-        "`cd <dir> && <cmd>`. Commands are parsed and allowlisted before execution."
+        "`cd <dir> && <cmd>`. Commands are parsed and allowlisted (by bare "
+        "program name) before execution. A program that runs code (python, "
+        "node, npm, ...) runs only after the laptop user grants `run_code`; "
+        "until then the laptop refuses it with the command that grants it."
     )
     risk_level: ClassVar[RiskLevel] = RiskLevel.HIGH
     timeout: ClassVar[int] = DEFAULT_COMMAND_TIMEOUT
@@ -46,7 +49,7 @@ class RunPairedCommandTool(BaseTool):
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Command to run on the paired laptop, e.g. \"npm test\"",
+                "description": "Command to run on the paired laptop, e.g. \"git status\"",
             },
             "cwd": {
                 "type": "string",

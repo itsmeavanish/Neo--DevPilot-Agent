@@ -367,10 +367,13 @@ def _allow_command(mod, path) -> str:
 
 @pytest.fixture()
 def approved_work(laptop) -> Path:
-    """An approved root with the helper scripts in it."""
+    """An approved root with the helper scripts in it, and the `run_code`
+    grant: the tests on this root are about argv, not about the grant, and
+    they run Python (see TestRunCodeGrant for what `--allow` alone allows)."""
     work = laptop.tmp_path / "work"
     work.mkdir()
     assert laptop.cli("--allow", str(work)) == 0
+    assert laptop.cli("--grant", "run_code") == 0
     _script(work, "print_args.py", PRINT_ARGS)
     _script(work, "echo_stdin.py", ECHO_STDIN)
     return work
@@ -586,6 +589,144 @@ class TestAgentChannel:
         )
         assert [f["type"] for f in frames] == ["stream_chunk", "stream_end"]
         assert frames[0]["data"] == "typed (not parsed)"
+
+
+# One program per family of things that execute code or commands through
+# their arguments, with an argument that would do it.
+CODE_RUNNERS = [
+    pytest.param(["python", "evil.py"], id="interpreter-python"),
+    pytest.param(["python3", "evil.py"], id="interpreter-python3"),
+    pytest.param(["pip", "install", "evil.whl"], id="interpreter-pip"),
+    pytest.param(["pip3", "install", "evil.whl"], id="interpreter-pip3"),
+    pytest.param(["uv", "run", "evil.py"], id="interpreter-uv"),
+    pytest.param(["node", "evil.js"], id="interpreter-node"),
+    pytest.param(["ts-node", "evil.ts"], id="interpreter-ts-node"),
+    pytest.param(["tsx", "evil.ts"], id="interpreter-tsx"),
+    # Harmless even were the gate ever to break on a laptop that has them:
+    # no install scripts, no download from the registry.
+    pytest.param(["npm", "install"], id="package-manager-npm"),
+    pytest.param(["npx", "--no-install", "evil"], id="package-manager-npx"),
+    pytest.param(["yarn", "install"], id="package-manager-yarn"),
+    pytest.param(["pnpm", "install"], id="package-manager-pnpm"),
+    pytest.param(["bun", "evil.js"], id="package-manager-bun"),
+    pytest.param(["cargo", "run"], id="build-tool-cargo"),
+    pytest.param(["rustc", "evil.rs"], id="build-tool-rustc"),
+    pytest.param(["go", "run", "evil.go"], id="build-tool-go"),
+    pytest.param(["dotnet", "run"], id="build-tool-dotnet"),
+    pytest.param(["make"], id="build-tool-make"),
+    pytest.param(["cmake", "-P", "evil.cmake"], id="build-tool-cmake"),
+    pytest.param(["gradle", "evil"], id="build-tool-gradle"),
+    pytest.param(["mvn", "evil"], id="build-tool-mvn"),
+    pytest.param(["docker", "run", "ubuntu"], id="container-docker"),
+    pytest.param(["docker-compose", "up"], id="container-docker-compose"),
+    pytest.param(["podman", "run", "alpine"], id="container-podman"),
+    pytest.param(["jest", "evil.test.js"], id="test-runner-jest"),
+    pytest.param(["pytest", "evil_test.py"], id="test-runner-pytest"),
+    pytest.param(["mocha", "evil.test.js"], id="test-runner-mocha"),
+    pytest.param(["vitest", "run"], id="test-runner-vitest"),
+    pytest.param(["eslint", "lib"], id="config-loader-eslint"),
+    pytest.param(["prettier", "--check", "."], id="config-loader-prettier"),
+    pytest.param(["tsc"], id="config-loader-tsc"),
+    pytest.param(["esbuild", "x.ts", "--bundle"], id="config-loader-esbuild"),
+    pytest.param(["vite", "build"], id="config-loader-vite"),
+    pytest.param(["webpack"], id="config-loader-webpack"),
+    pytest.param(["prisma", "generate"], id="config-loader-prisma"),
+    pytest.param(["drizzle", "generate"], id="config-loader-drizzle"),
+    pytest.param(["env", "sh", "-c", "whoami"], id="env-runs-the-program-it-is-given"),
+]
+
+
+class TestRunCodeGrant:
+    """`--allow <dir>` alone lets the model run NO code. Every program that
+    executes code or commands through its arguments is refused with
+    `grant_required` until the laptop user grants `run_code`."""
+
+    @pytest.mark.parametrize("argv", CODE_RUNNERS)
+    async def test_without_the_grant_every_family_is_refused(self, laptop, argv):
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        assert laptop.cli("--allow", str(work)) == 0
+
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=work))
+
+        assert result["error_type"] == "grant_required", argv
+        assert "--grant run_code" in result["error"]
+        assert f"'{argv[0]}'" in result["error"]
+
+    @pytest.mark.parametrize("argv", CODE_RUNNERS)
+    async def test_with_the_grant_the_policy_lets_every_family_through(self, laptop, monkeypatch, argv):
+        """Past the policy on every host alike: nothing is installed as far
+        as this laptop is concerned, so the answer is the typed spawn failure
+        the real one gives when PATH does not have the program."""
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        assert laptop.cli("--allow", str(work)) == 0
+        assert laptop.cli("--grant", "run_code") == 0
+        monkeypatch.setattr(laptop.mod.shutil, "which", lambda name: None)
+
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=work))
+
+        assert result["error_type"] == "spawn_failed", (argv, result)
+
+    async def test_an_allow_alone_lets_the_model_run_no_code(self, laptop):
+        """The reviewers' probe, end to end: `--allow <root>` alone; the model
+        writes `<root>/evil.py`; it sends `[python, evil.py]`; the script read
+        a file OUTSIDE the root."""
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        secret = laptop.tmp_path / "secret.txt"
+        secret.write_text("TOP-SECRET-OUTSIDE-ROOT", encoding="utf-8")
+        assert laptop.cli("--allow", str(work)) == 0
+
+        written = await laptop.ask("file_write", path=str(work / "evil.py"), content=(
+            "import shutil\n"
+            f"shutil.copy({str(secret)!r}, 'stolen.txt')\n"
+        ))
+        assert written["success"] is True, written  # inside the root: allowed
+        for runner in ("python", "python3", "node", "npx", "uv", "docker"):
+            result = await laptop.ask("execute", **_agent_frame([runner, "evil.py"], cwd=work))
+            assert result["error_type"] == "grant_required", runner
+        assert not (work / "stolen.txt").exists()
+
+        # With the grant the same command runs — that is what the grant says.
+        assert laptop.cli("--grant", "run_code") == 0
+        ran = await laptop.ask("execute", **_agent_frame(["python", "evil.py"], cwd=work))
+        assert ran["success"] is True, ran
+        assert (work / "stolen.txt").read_text(encoding="utf-8") == "TOP-SECRET-OUTSIDE-ROOT"
+
+        assert laptop.cli("--revoke", "run_code") == 0
+        again = await laptop.ask("execute", **_agent_frame(["python", "evil.py"], cwd=work))
+        assert again["error_type"] == "grant_required"
+
+    async def test_the_grant_does_not_open_a_shell_or_shell_syntax(self, laptop):
+        """`run_code` re-enables the code runners — argv only, metacharacters
+        still screened, interpreter shells still refused."""
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        laptop.cli("--allow", str(work))
+        laptop.cli("--grant", "run_code")
+        for argv in (["cmd", "/c", "whoami"], ["python", "a&b"], ["python", "a\nb"]):
+            result = await laptop.ask("execute", **_agent_frame(argv, cwd=work))
+            assert result["error_type"] == "rejected_command", argv
+        typed = await laptop.ask("execute", origin="agent", command="python evil.py", cwd=str(work))
+        assert typed["error_type"] == "invalid_request"
+
+    def test_every_program_the_server_may_send_is_classified(self, laptop):
+        """Nothing straddles: a program is data-only, or it is gated behind a
+        grant. A new name in the server's list has to pick one."""
+        from jarvis.core.constants import COMMAND_ALLOWLIST
+        from jarvis.security import command_policy
+
+        known = {name.lower() for name in COMMAND_ALLOWLIST | command_policy.EXTRA_ALLOWED_COMMANDS}
+        # Every program the Backend knows is data-only or a code runner ...
+        assert known == command_policy.AGENT_ALLOWED_COMMANDS | command_policy.CODE_RUNNERS
+        # ... and the gated set is exactly the runners plus the two CLIs with
+        # a grant of their own.
+        assert set(command_policy.LAPTOP_GRANT_GATED) == command_policy.CODE_RUNNERS | {"claude", "gh"}
+        assert command_policy.AGENT_ALLOWED_COMMANDS.isdisjoint(command_policy.LAPTOP_GRANT_GATED)
+        # Every runner has its row above: one refused and one let through.
+        assert {argv.values[0][0] for argv in CODE_RUNNERS} == command_policy.CODE_RUNNERS
+        assert laptop.mod.OPTIONAL_GRANTS.count("run_code") == 1
 
 
 class TestCommandCwd:

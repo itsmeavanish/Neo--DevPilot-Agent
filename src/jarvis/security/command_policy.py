@@ -47,6 +47,7 @@ logger = get_logger("jarvis.security.command_policy")
 __all__ = [
     "CommandDecision",
     "AgentCommand",
+    "CODE_RUNNERS",
     "AGENT_ALLOWED_COMMANDS",
     "AGENT_DENIED_INTERPRETERS",
     "LAPTOP_GRANT_GATED",
@@ -57,7 +58,7 @@ __all__ = [
 ]
 
 
-# Extra safe commands beyond the base allowlist (single source of truth —
+# Extra safe commands beyond the base list (single source of truth —
 # RunCommandTool imports this set, it no longer keeps its own copy).
 EXTRA_ALLOWED_COMMANDS = {
     "tree", "env", "printenv",
@@ -66,22 +67,49 @@ EXTRA_ALLOWED_COMMANDS = {
     "prisma", "drizzle",
 }
 
+# Every program the Backend knows that executes code or commands through its
+# arguments. An approved root alone lets the model run none of them: a file
+# the model wrote (`file_write evil.py`) becomes a command the moment one of
+# them runs, and no root confines that. The laptop user opts in once, with
+# `jarvis_agent.py --grant run_code`. The laptop carries the same set.
+CODE_RUNNERS = frozenset({
+    # Interpreters, and the tools that install what they import
+    "python", "python3", "pip", "pip3", "uv", "node", "ts-node", "tsx",
+    # Package managers: `npm install` runs the package's install scripts
+    "npm", "npx", "yarn", "pnpm", "bun",
+    # Build tools: a makefile, a manifest or a build script is code
+    "cargo", "rustc", "go", "dotnet", "make", "cmake", "gradle", "mvn",
+    # Containers
+    "docker", "docker-compose", "podman",
+    # Test runners, and tools that load the project's own config as code
+    "jest", "pytest", "mocha", "vitest",
+    "eslint", "prettier", "tsc", "esbuild", "vite", "webpack", "prisma", "drizzle",
+    # Runs whatever program it is given (`env sh -c whoami`)
+    "env",
+})
+
+# Programs an agent-channel command may run with an approved root alone:
+# every one left treats its arguments as data.
 AGENT_ALLOWED_COMMANDS = frozenset(
     c.lower() for c in (COMMAND_ALLOWLIST | EXTRA_ALLOWED_COMMANDS)
-)
+) - CODE_RUNNERS
 
-# Interpreters are deliberately NOT allowlisted for agent commands: a
-# shell for the model is a bypass of this entire policy.
+# Interpreter shells are deliberately NOT in it, grant or no grant: a shell
+# for the model is a bypass of this entire policy.
 AGENT_DENIED_INTERPRETERS = frozenset({
     "powershell", "pwsh", "powershell_ise", "cmd", "bash", "sh", "zsh",
     "fish", "csh", "ksh", "wsl", "wmic", "schtasks", "at",
 })
 
-# Programs this allowlist lets through that run only after the LAPTOP user
-# grants them (`jarvis_agent.py --grant <name>`): an external coding agent,
-# and a CLI that carries the user's GitHub login. The Backend cannot see the
-# grants, so it passes them and the laptop refuses with `grant_required`.
-LAPTOP_GRANT_GATED = {"claude": "claude_code", "gh": "github_cli"}
+# Programs the Backend lets through that run only after the LAPTOP user
+# grants them (`jarvis_agent.py --grant <name>`): the code runners; an
+# external coding agent; a CLI that carries the user's GitHub login. The
+# Backend cannot see the grants, so it passes them and the laptop refuses
+# with `grant_required` and the exact command.
+LAPTOP_GRANT_GATED = (
+    {program: "run_code" for program in CODE_RUNNERS}
+    | {"claude": "claude_code", "gh": "github_cli"}
+)
 
 # Characters that enable injection in cmd.exe or POSIX shells. Quotes are
 # NOT in this set: they are consumed as token delimiters by the parser, and
@@ -271,7 +299,8 @@ def assess_agent_argv(
     agent routes, the IDE quick actions) — the same rules the string form
     ends in, so nothing reaches the agent channel without passing them:
     a non-empty array of non-empty strings, no shell syntax anywhere, no
-    interpreter shell, an allow-listed program (or one the laptop gates).
+    interpreter shell, an allow-listed program named by its bare name, or
+    one the laptop gates behind a grant (the code runners among them).
     """
     platform = _normalize_platform(platform)
     if (
@@ -327,8 +356,9 @@ def assess_agent_argv(
     if base not in AGENT_ALLOWED_COMMANDS and base not in LAPTOP_GRANT_GATED:
         return CommandDecision(
             False, "high",
-            f"Command '{base}' is not in the allowlist. Allowed: "
-            f"{', '.join(sorted(AGENT_ALLOWED_COMMANDS))}",
+            f"Command '{base}' is not in the allowlist. Allowed with an approved root: "
+            f"{', '.join(sorted(AGENT_ALLOWED_COMMANDS))}. Gated by a grant on the laptop: "
+            f"{', '.join(sorted(LAPTOP_GRANT_GATED))}.",
         ), None
 
     risk = "medium" if _looks_mutating(parsed) else "low"

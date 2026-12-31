@@ -46,9 +46,11 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   Kept, with the **Grants**, in `~/.jarvis/approved_roots.json`; edited only with
   `jarvis_agent.py --allow <dir>` / `--disallow <dir>` / `--list-roots`.
 - **Grant** — an action the laptop user allows the Laptop Agent to perform. Every message
-  type is granted until revoked (`--revoke file_write`); `manual_terminal`, `claude_code`
-  and `github_cli` are granted only on request (`--grant`). Refused with `grant_required`
-  and the exact command to run.
+  type is granted until revoked (`--revoke file_write`); `manual_terminal`, `run_code`,
+  `claude_code` and `github_cli` are granted only on request (`--grant`). Refused with
+  `grant_required` and the exact command to run. `--allow <dir>` alone lets the model run
+  NO code. `--grant run_code` lets it run code as your user — approved roots confine file
+  operations, not code; the revision-bound approval flow (#34) is the intended gate.
 
 ## Talking to the laptop
 
@@ -79,7 +81,12 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   issue body) travels in `stdin`, never in the command line. The two channels never mix: a
   shell string on the agent channel, or argv on the manual terminal, is refused.
 - **Command policy** — the allowlist policy for agent-channel commands
-  (`security/command_policy.py`), applied on the server and re-checked on the laptop.
+  (`security/command_policy.py`), applied on the server and re-checked on the laptop. It
+  admits a program by its bare name only, and splits what it admits in two: programs that
+  treat their arguments as data, and **code runners** (interpreters, package managers,
+  build tools, containers, test runners, config-loading tools, `env`) that execute code or
+  commands through theirs — refused with `grant_required` until the laptop user grants
+  `run_code`.
 - **Request id** — the server-minted correlation id on every command. The laptop dedupes
   on it: a repeated id never runs twice; it is answered with the first outcome (or the
   typed error `duplicate` when that outcome was not kept).

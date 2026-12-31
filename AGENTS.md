@@ -595,6 +595,14 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
   `canonicalize_for_shell` is deleted — no canonical string reaches a shell.
 - **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
   the laptop by `--grant github_cli` / `--grant claude_code`.
+- **An approved root alone runs NO code (review round).** Every program that executes code
+  or commands through its arguments — 38 **code runners**: interpreters, package managers,
+  build tools, containers, test runners, config-loading tools, and `env` (which runs the
+  program it is given) — is `grant_required` until the laptop user grants `run_code`
+  (`--allow <dir>` alone lets the model run NO code; `--grant run_code` lets it run code as
+  your user — approved roots confine file operations, not code; #34 is the intended gate).
+  `CODE_RUNNERS` in `command_policy.py` is the single list; a pin fails if a program in the
+  base list is neither data-only nor a runner, and if a runner has no test row.
 - **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
   agent `_clamp_timeout`).
 - **The sequence is required (#57).** Protocol 4 carries signing, the two channels AND this
@@ -632,10 +640,11 @@ Linux — WSL Ubuntu with the hashed dev lockfile in a throwaway venv works; `gi
 cannot resolve a Windows-created worktree there, so #61's tree-scanning guards are the one
 expected failure.
 
-**Open:** the allow-list still admits `python`/`node` (an LLM can run arbitrary code through
-them — pre-existing policy, not changed here); argv arguments are not root-contained (only
-`cwd` is); `GET /github/auth/status` has no workspace so its `gh` sync is refused by the
-laptop until the app passes one.
+**Open:** argv arguments are not root-contained (only `cwd` is), so a data-only program can
+still read or write outside the roots (`cat`, `curl -o`, `git clone <dir>`); `GET
+/github/auth/status` has no workspace so its `gh` sync is refused by the laptop until the
+app passes one. (The allow-list admitting `python`/`node` was this list's first item until
+the review round closed it — see `run_code` above.)
 
 #### Open / paused
 - **Awaiting the owner's review: PR #56** (#25 + #57) — ready for review, NOT

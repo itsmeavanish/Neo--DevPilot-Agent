@@ -103,7 +103,10 @@ MAX_PLAN_STEPS = 20
 MAX_RETRY_ATTEMPTS = 3
 MAX_CONTEXT_TOKENS = 8000
 
-# Allowlisted commands (base set)
+# The programs the agent channel knows (base set). Which of them run with an
+# approved root alone and which need a laptop grant is the command policy's
+# call (security/command_policy.py): half of these execute code or commands
+# through their arguments.
 COMMAND_ALLOWLIST = {
     # Package managers
     "npm", "npx", "yarn", "pnpm", "bun",

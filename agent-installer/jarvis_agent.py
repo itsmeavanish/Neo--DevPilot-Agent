@@ -1657,9 +1657,10 @@ ORIGIN_HUMAN = "human"
 # Grants the laptop user opts into with `--grant`; every message type in
 # CAPABILITIES is granted until it is revoked.
 GRANT_MANUAL_TERMINAL = "manual_terminal"
+GRANT_RUN_CODE = "run_code"
 GRANT_CLAUDE_CODE = "claude_code"
 GRANT_GITHUB_CLI = "github_cli"
-OPTIONAL_GRANTS = (GRANT_MANUAL_TERMINAL, GRANT_CLAUDE_CODE, GRANT_GITHUB_CLI)
+OPTIONAL_GRANTS = (GRANT_MANUAL_TERMINAL, GRANT_RUN_CODE, GRANT_CLAUDE_CODE, GRANT_GITHUB_CLI)
 
 # Command timeouts are clamped here and on the server alike: a request can
 # neither hang the laptop nor be cut off before the phone stops waiting.
@@ -1674,23 +1675,33 @@ MAX_ARGV_ELEMENTS = 128
 # The Backend's command policy (security/command_policy.py), mirrored. The
 # names must stay identical on both sides; tests/test_agent_enforcement.py
 # fails when they drift apart.
+#
+# Programs an agent-channel command may run with an approved root alone:
+# every one of them treats its arguments as data.
 AGENT_ALLOWED_COMMANDS = frozenset("""
-    npm npx yarn pnpm bun pip pip3 python python3 uv cargo rustc go dotnet
-    make cmake gradle mvn git docker docker-compose podman node ts-node tsx
-    cat ls dir pwd cd echo type where which head tail wc find grep
+    git cat ls dir pwd cd echo type where which head tail wc find grep
     ping curl wget code cursor
-    tree env printenv test jest pytest mocha vitest eslint prettier tsc
-    esbuild vite webpack prisma drizzle
+    tree printenv test
 """.split())
 # Interpreter shells: a shell for the model is a bypass of the whole policy.
 AGENT_DENIED_INTERPRETERS = frozenset("""
     powershell pwsh powershell_ise cmd bash sh zsh fish csh ksh wsl wmic
     schtasks at
 """.split())
-# Programs the Backend's allow-list lets through, but which run only after
-# the laptop user grants them: an external coding agent, and a CLI that
-# carries the user's GitHub login.
-AGENT_GRANT_GATED = {"claude": GRANT_CLAUDE_CODE, "gh": GRANT_GITHUB_CLI}
+# Programs that execute code or commands through their arguments. `--allow`
+# alone lets the model run none of them: a file the model wrote
+# (file_write evil.py) becomes a command the moment one of them runs, and
+# an approved root confines file operations, not code. The laptop user opts
+# in once with `--grant run_code`. Two more carry a grant of their own: an
+# external coding agent, and a CLI that carries the user's GitHub login.
+AGENT_GRANT_GATED = {program: GRANT_RUN_CODE for program in """
+    python python3 pip pip3 uv node ts-node tsx
+    npm npx yarn pnpm bun
+    cargo rustc go dotnet make cmake gradle mvn
+    docker docker-compose podman
+    jest pytest mocha vitest eslint prettier tsc esbuild vite webpack prisma drizzle
+    env
+""".split()} | {"claude": GRANT_CLAUDE_CODE, "gh": GRANT_GITHUB_CLI}
 
 # Shell syntax is refused on the agent channel even though no shell runs
 # there: Windows starts npm, code, claude... through .cmd shims, and cmd.exe
@@ -1910,15 +1921,28 @@ def _cwd_required_message() -> str:
     )
 
 
-def _grant_message(grant: str) -> str:
+def _grant_message(grant: str, program: str | None = None) -> str:
+    """Why the laptop refused, and the command that changes it. With
+    `program`, the refusal names the program that met the gate."""
     what = {
-        GRANT_MANUAL_TERMINAL: ("the manual terminal (commands typed on the phone)"),
+        GRANT_MANUAL_TERMINAL: "the manual terminal (commands typed on the phone)",
+        GRANT_RUN_CODE: "running code from the agent channel (python, node, npm, pip, docker, ...)",
         GRANT_CLAUDE_CODE: "the Claude Code CLI",
         GRANT_GITHUB_CLI: "the GitHub CLI (gh)",
     }.get(grant, grant)
+    lead = (
+        f"'{program}' is not granted on this laptop: {what}. "
+        if program else f"Not granted on this laptop: {what}. "
+    )
+    note = (
+        "An approved root confines file operations, not code: with this grant "
+        "the model runs code as the laptop user. "
+        if grant == GRANT_RUN_CODE else ""
+    )
     return (
-        f"Not granted on this laptop: {what}. "
-        "The laptop user has to allow it once, on this laptop:\n\n    "
+        lead
+        + note
+        + "The laptop user has to allow it once, on this laptop:\n\n    "
         + _cli_command("--grant", grant)
     )
 
@@ -2092,10 +2116,11 @@ def _check_agent_argv(argv, current: frozenset) -> list:
             f"Name the program ('{base}') and PATH finds it"
         ))
     if base in AGENT_GRANT_GATED and AGENT_GRANT_GATED[base] not in current:
-        raise _Refused(ERR_GRANT_REQUIRED, _grant_message(AGENT_GRANT_GATED[base]))
+        raise _Refused(ERR_GRANT_REQUIRED, _grant_message(AGENT_GRANT_GATED[base], program=base))
     if base not in AGENT_ALLOWED_COMMANDS and base not in AGENT_GRANT_GATED:
         raise _Refused(ERR_REJECTED_COMMAND, (
-            f"Rejected: '{base}' is not in the agent command allow-list"
+            f"Rejected: '{base}' is not in the agent command allow-list. "
+            "Programs that run code (python, node, npm, ...) are a grant of their own: --grant run_code"
         ))
     return list(argv)
 

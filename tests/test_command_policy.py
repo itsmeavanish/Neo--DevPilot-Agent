@@ -211,13 +211,45 @@ class TestArgvIsJudgedLikeACommandString:
         assert not decision.allowed and parsed is None
         assert decision.reason
 
-    @pytest.mark.parametrize("program", ["gh", "claude"])
-    def test_the_external_agent_clis_pass_here_and_are_gated_on_the_laptop(self, program):
-        """The Backend lets `gh` and `claude` through its allow-list; whether
-        they run is the laptop user's grant (jarvis_agent.py --grant)."""
+    @pytest.mark.parametrize("program", sorted(command_policy.LAPTOP_GRANT_GATED))
+    def test_a_gated_program_passes_here_and_is_gated_on_the_laptop(self, program):
+        """The Backend lets a grant-gated program through its allow-list;
+        whether it runs is the laptop user's grant (jarvis_agent.py --grant).
+        `gh` and `claude` have a grant each; every code runner is `run_code`."""
         decision, parsed = assess_agent_argv([program, "--version"])
         assert decision.allowed and parsed.argv == (program, "--version")
-        assert program in command_policy.LAPTOP_GRANT_GATED
+        assert command_policy.LAPTOP_GRANT_GATED[program]
+
+    def test_every_known_program_is_data_only_or_gated(self):
+        """Nothing straddles, and an approved root alone runs no code: every
+        program that executes code or commands through its arguments is in
+        CODE_RUNNERS, and none of them is in the plain allow-list."""
+        known = {name.lower() for name in command_policy.COMMAND_ALLOWLIST | command_policy.EXTRA_ALLOWED_COMMANDS}
+        # Every program the Backend knows is data-only or a code runner ...
+        assert known == command_policy.AGENT_ALLOWED_COMMANDS | command_policy.CODE_RUNNERS
+        # ... and the gated set is exactly the runners plus the two CLIs with
+        # a grant of their own.
+        assert set(command_policy.LAPTOP_GRANT_GATED) == command_policy.CODE_RUNNERS | {"claude", "gh"}
+        assert command_policy.CODE_RUNNERS == {
+            program for program, grant in command_policy.LAPTOP_GRANT_GATED.items() if grant == "run_code"
+        }
+        assert not command_policy.CODE_RUNNERS & command_policy.AGENT_ALLOWED_COMMANDS
+        # The families the review reproduced, by name.
+        assert {"python", "python3", "pip", "pip3", "uv", "node", "ts-node", "tsx"} <= command_policy.CODE_RUNNERS
+        assert {"npm", "npx", "yarn", "pnpm", "bun"} <= command_policy.CODE_RUNNERS
+        assert {"cargo", "rustc", "go", "dotnet", "make", "cmake", "gradle", "mvn"} <= command_policy.CODE_RUNNERS
+        assert {"docker", "docker-compose", "podman"} <= command_policy.CODE_RUNNERS
+        assert command_policy.LAPTOP_GRANT_GATED["claude"] == "claude_code"
+
+    def test_an_allow_alone_runs_no_code_on_the_server_too(self):
+        """`python evil.py`, `npm install`, `docker run`: the string form ends
+        in the same gated decision as the argv form."""
+        for command in ["python evil.py", "npm install", "docker run ubuntu", "env sh -c whoami"]:
+            decision, parsed = assess_agent_command(command)
+            assert decision.allowed and parsed.base_command in command_policy.LAPTOP_GRANT_GATED, command
+        for command in ["echo hi", "git status", "cat a.txt"]:
+            decision, parsed = assess_agent_command(command)
+            assert decision.allowed and parsed.base_command in command_policy.AGENT_ALLOWED_COMMANDS, command
 
     def test_the_denied_interpreters_and_shell_syntax_are_exported_for_the_laptop_to_mirror(self):
         assert "powershell" in command_policy.AGENT_DENIED_INTERPRETERS
