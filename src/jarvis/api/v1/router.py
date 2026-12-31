@@ -9,7 +9,7 @@ from fastapi import APIRouter
 from jarvis.api.v1 import (
     agent, chat, tools, system, memory,
     ide, observability,
-    agent_ws, pairing,
+    agent_ws, pairing, runs,
 )
 from jarvis.api.v1.autonomous import mission_router, router as autonomous_router
 
@@ -23,6 +23,7 @@ router.include_router(system.router, prefix="/system", tags=["System"])
 router.include_router(memory.router, prefix="/memory", tags=["Memory"])
 router.include_router(ide.router, prefix="/ide", tags=["IDE"])
 router.include_router(observability.router, prefix="/observability", tags=["Observability"])
+router.include_router(runs.router, tags=["Runs"])
 
 # New routers for remote agents and phone pairing
 router.include_router(agent_ws.router)
