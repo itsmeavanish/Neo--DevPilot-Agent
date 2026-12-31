@@ -479,3 +479,85 @@ class TestStatus:
             runs.start("no-such-run")
         with pytest.raises(UnknownRunError):
             runs.finish("no-such-run", "completed")
+
+
+OTHER_WORKSPACE = r"C:\Users\me\other"
+MINUTE = timedelta(minutes=1)
+
+
+def _seed(runs) -> tuple:
+    """Four runs: two devices, two workspaces, a minute apart."""
+    return (
+        runs.create("ab12cd", workspace=WORKSPACE, intent="first", now=T0),
+        runs.create("ab12cd", workspace=WORKSPACE, intent="second", now=T0 + MINUTE),
+        runs.create("ef34gh", workspace=WORKSPACE, intent="other device", now=T0 + 2 * MINUTE),
+        runs.create("ab12cd", workspace=OTHER_WORKSPACE, intent="other workspace", now=T0 + 3 * MINUTE),
+    )
+
+
+def _ids(runs_list) -> list[str]:
+    return [run.id for run in runs_list]
+
+
+class TestListingRuns:
+    def test_a_devices_runs_newest_first(self, runs):
+        first, second, other_device, other_workspace = _seed(runs)
+
+        listed = runs.list_runs(device_id="ab12cd")
+
+        assert _ids(listed) == [other_workspace.id, second.id, first.id]
+        assert listed[0] == other_workspace  # whole records, not just ids
+
+    def test_a_workspaces_runs_newest_first_whatever_the_device(self, runs):
+        first, second, other_device, other_workspace = _seed(runs)
+
+        assert _ids(runs.list_runs(workspace=WORKSPACE)) == [other_device.id, second.id, first.id]
+
+    def test_a_devices_runs_in_one_workspace(self, runs):
+        first, second, other_device, other_workspace = _seed(runs)
+
+        assert _ids(runs.list_runs(device_id="ab12cd", workspace=WORKSPACE)) == [second.id, first.id]
+
+    def test_everything_newest_first_when_unfiltered(self, runs):
+        seeded = _seed(runs)
+
+        assert _ids(runs.list_runs()) == _ids(reversed(seeded))
+
+    def test_a_page_ends_exactly_where_the_next_begins(self, runs):
+        _seed(runs)
+
+        newest = runs.list_runs(device_id="ab12cd", limit=1)
+        middle = runs.list_runs(device_id="ab12cd", limit=1, before=(newest[0].created_at, newest[0].id))
+        oldest = runs.list_runs(device_id="ab12cd", limit=1, before=(middle[0].created_at, middle[0].id))
+        beyond = runs.list_runs(device_id="ab12cd", limit=1, before=(oldest[0].created_at, oldest[0].id))
+
+        assert [len(page) for page in (newest, middle, oldest)] == [1, 1, 1]
+        assert _ids(newest + middle + oldest) == _ids(runs.list_runs(device_id="ab12cd"))
+        assert beyond == []
+
+    def test_runs_created_in_the_same_instant_still_page_cleanly(self, runs):
+        """Two runs in one microsecond: the tie is broken by id, so paging
+        past one of them does not skip or repeat the other."""
+        x = runs.create("ab12cd", workspace=WORKSPACE, intent="x", now=T0)
+        y = runs.create("ab12cd", workspace=WORKSPACE, intent="y", now=T0)
+
+        [first] = runs.list_runs(limit=1)
+        [second] = runs.list_runs(limit=1, before=(T0, first.id))
+
+        assert {first.id, second.id} == {x.id, y.id}
+
+    def test_a_device_matches_in_any_case_and_trimmed(self, runs):
+        first, second, other_device, other_workspace = _seed(runs)
+
+        assert _ids(runs.list_runs(device_id=" ab12cd ")) == [other_workspace.id, second.id, first.id]
+
+    def test_nothing_for_an_unknown_device_or_workspace(self, runs):
+        _seed(runs)
+
+        assert runs.list_runs(device_id="zzzzzz") == []
+        assert runs.list_runs(workspace=r"C:\nowhere") == []
+
+    def test_a_limit_of_zero_is_no_runs(self, runs):
+        _seed(runs)
+
+        assert runs.list_runs(limit=0) == []

@@ -327,6 +327,46 @@ class RunRepository:
                 _append_event(conn, run_id, "status", {"status": status}, at)
         return changed == 1
 
+    def list_runs(
+        self,
+        *,
+        device_id: str | None = None,
+        workspace: str | None = None,
+        limit: int = 50,
+        before: tuple[datetime, str] | None = None,
+    ) -> list[Run]:
+        """
+        Runs, newest first, at most `limit` of them.
+
+        Filtered to one Device and/or one workspace; unfiltered, it is every
+        run. `before` is the `(created_at, id)` of the last run on the
+        previous page: the page that follows starts strictly older than it,
+        whatever was created or pruned in between. Ties on `created_at` are
+        broken by `id`, so no run is skipped or repeated across pages.
+        """
+        if device_id is not None:
+            device_id = normalize_device_id(device_id)
+        cursor_at = encode_timestamp(before[0]) if before else None
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                _SELECT_RUN
+                + """
+                 WHERE (:device_id IS NULL OR device_id = :device_id)
+                   AND (:workspace IS NULL OR workspace = :workspace)
+                   AND (:cursor_at IS NULL OR (created_at, id) < (:cursor_at, :cursor_id))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT :limit
+                """,
+                {
+                    "device_id": device_id,
+                    "workspace": workspace,
+                    "cursor_at": cursor_at,
+                    "cursor_id": before[1] if before else None,
+                    "limit": max(limit, 0),
+                },
+            ).fetchall()
+        return [_run(row) for row in rows]
+
     def append_event(
         self, run_id: str, event_type: EventType, payload: dict[str, Any], *, now: datetime | None = None
     ) -> RunEvent:
