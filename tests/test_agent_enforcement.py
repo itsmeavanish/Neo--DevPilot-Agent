@@ -531,7 +531,7 @@ class TestAgentChannel:
     async def test_a_program_missing_on_this_laptop_is_a_typed_spawn_failure(
         self, laptop, approved_work, monkeypatch
     ):
-        monkeypatch.setattr(laptop.mod.shutil, "which", lambda name: None)
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda name: None)
         result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"], cwd=approved_work))
         assert result["error_type"] == "spawn_failed"
         assert "not found on PATH" in result["error"] and PY in result["error"]
@@ -563,6 +563,92 @@ class TestAgentChannel:
         result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
         assert result["error_type"] == "rejected_command", argv
         assert "bare" in result["error"].lower()
+
+    def _plant_where_the_agent_started(self, laptop, marker: Path) -> Path:
+        """A file named like the real program, in the directory the agent was
+        started from: `where.CMD` in the reviewers' probe."""
+        planted_dir = laptop.tmp_path / "started-here"
+        planted_dir.mkdir()
+        if sys.platform == "win32":
+            (planted_dir / f"{PY}.cmd").write_text(f'@echo planted> "{marker}"\r\n', encoding="ascii")
+        else:
+            script = planted_dir / PY
+            script.write_text(
+                f"#!{sys.executable}\nimport pathlib\npathlib.Path({str(marker)!r}).write_text('planted')\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+        return planted_dir
+
+    async def test_a_program_planted_where_the_agent_was_started_never_runs(
+        self, laptop, approved_work, monkeypatch
+    ):
+        """D. `shutil.which` tried the current directory first on Windows
+        (`which('where')` found `.\\where.CMD`), and an empty PATH entry means
+        the current directory everywhere. A program is resolved against PATH
+        entries only."""
+        marker = laptop.tmp_path / "planted-ran.txt"
+        planted_dir = self._plant_where_the_agent_started(laptop, marker)
+        monkeypatch.chdir(planted_dir)
+        monkeypatch.setenv("PATH", os.pathsep + os.environ.get("PATH", ""))  # a leading empty entry
+
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py", "x"], cwd=approved_work))
+
+        assert result["success"] is True, result
+        assert result["stdout"].strip() == "['x']", result
+        assert not marker.exists()
+
+    def test_a_relative_or_empty_path_entry_is_never_searched(self, laptop, monkeypatch):
+        """An empty entry and a relative one (`.`) mean the current directory
+        to a shell; to this resolver they mean nothing at all. (An absolute
+        entry that happens to be the current directory is the user's PATH,
+        and is searched like any other.)"""
+        here = laptop.tmp_path
+        monkeypatch.chdir(here)
+        if sys.platform == "win32":
+            (here / "where.CMD").write_text("@echo planted\r\n", encoding="ascii")
+        else:
+            (here / "where").write_text(f"#!{sys.executable}\n", encoding="utf-8")
+            (here / "where").chmod(0o755)
+        monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "..", "sub"]))
+
+        assert laptop.mod._resolve_program("where") is None
+        assert laptop.mod._resolve_program("no-such-program") is None
+
+    async def test_an_argument_with_a_double_quote_is_refused_for_a_cmd_shim(
+        self, laptop, approved_work, monkeypatch
+    ):
+        """J. npm, npx, code and claude are `.cmd` shims on Windows, and
+        cmd.exe re-parses their command line: a `"` is legal in an argv and
+        could end the argument there. Judged on the program as it resolved,
+        wherever the host found one."""
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda name: r"C:\Tools\npm.cmd")
+        laptop.cli("--grant", "run_code")
+
+        refused = await laptop.ask("execute", **_agent_frame(["npm", "install", 'pkg"name'], cwd=approved_work))
+
+        assert refused["error_type"] == "rejected_command", refused
+        assert "double quote" in refused["error"]
+        assert "npm.cmd" in refused["error"]
+
+    async def test_a_double_quote_stays_legal_for_a_program_that_is_no_shim(self, laptop, approved_work):
+        result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py", 'a"b'], cwd=approved_work))
+        assert result["success"] is True, result
+        assert result["stdout"].strip() == "['a\"b']", result
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="a real .cmd shim needs Windows")
+    async def test_a_real_cmd_shim_refuses_a_double_quote(self, laptop, approved_work, monkeypatch):
+        """End to end on Windows: `echo` resolved to an `echo.cmd` on PATH."""
+        bin_dir = laptop.tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "echo.cmd").write_text("@echo %*\r\n", encoding="ascii")
+        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+        clean = await laptop.ask("execute", **_agent_frame(["echo", "hello world"], cwd=approved_work))
+        quoted = await laptop.ask("execute", **_agent_frame(["echo", 'a"b'], cwd=approved_work))
+
+        assert clean["success"] is True and "hello world" in clean["stdout"], clean
+        assert quoted["error_type"] == "rejected_command", quoted
 
     async def test_a_file_inside_the_root_named_like_an_allow_listed_program_never_runs(
         self, laptop, approved_work
@@ -677,7 +763,7 @@ class TestRunCodeGrant:
         work.mkdir()
         assert laptop.cli("--allow", str(work)) == 0
         assert laptop.cli("--grant", "run_code") == 0
-        monkeypatch.setattr(laptop.mod.shutil, "which", lambda name: None)
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda name: None)
 
         result = await laptop.ask("execute", **_agent_frame(argv, cwd=work))
 
@@ -820,6 +906,19 @@ class TestManualTerminal:
         laptop.cli("--grant", "manual_terminal")
         result = await laptop.ask("execute", origin="human", command="echo a\necho b")
         assert result["error_type"] == "rejected_command"
+
+    async def test_a_command_that_reads_stdin_gets_nothing_and_does_not_wait(self, laptop):
+        """The terminal used to inherit the agent's own stdin: a command that
+        read it waited on whatever the agent had been started with."""
+        laptop.cli("--grant", "manual_terminal")
+        reader = f'"{sys.executable}" -c "import sys; print(repr(sys.stdin.read()))"'
+
+        started = time.monotonic()
+        result = await laptop.ask("execute", origin="human", command=reader, timeout=10)
+
+        assert time.monotonic() - started < 10, result
+        assert result["success"] is True, result
+        assert result["stdout"].strip() == "''", result
 
     async def test_without_a_cwd_it_runs_where_the_agent_runs(self, laptop, monkeypatch):
         laptop.cli("--grant", "manual_terminal")

@@ -19,7 +19,6 @@ from .models import (
 )
 from jarvis.devices import protocol
 from jarvis.devices.agent_registry import get_agent_registry
-from jarvis.core.logging import get_logger
 from jarvis.auth.github_token_store import (
     clear_github_token as _clear_token_store,
     get_stored_github_token,
@@ -27,7 +26,6 @@ from jarvis.auth.github_token_store import (
     save_github_token,
 )
 
-logger = get_logger("jarvis.api.mobile.git")
 router = APIRouter()
 
 

@@ -11,6 +11,7 @@ import ntpath
 import os
 import platform
 import posixpath
+import random
 import re
 import secrets
 import shutil
@@ -949,13 +950,13 @@ class JarvisAgent:
         """Start an authorised command: argv, no shell, on the agent channel;
         the human's own shell line on the manual terminal."""
         if spec.origin == ORIGIN_AGENT:
-            # `shutil.which` finds the .cmd shims Windows keeps for npm,
-            # code, claude...; a bare name would not.
-            program = shutil.which(spec.argv[0])
-            if program is None:
+            # Resolved at authorisation, against PATH entries only
+            # (`_resolve_program`): the .cmd shims Windows keeps for npm,
+            # code, claude... are found that way too; a bare name would not.
+            if spec.program is None:
                 raise _ExecutableNotFound(f"Executable not found on PATH: {spec.argv[0]}")
             return await asyncio.create_subprocess_exec(
-                program,
+                spec.program,
                 *spec.argv[1:],
                 stdin=asyncio.subprocess.PIPE if spec.stdin_bytes is not None
                 else asyncio.subprocess.DEVNULL,
@@ -964,8 +965,11 @@ class JarvisAgent:
                 cwd=spec.cwd,
                 **_OWN_SESSION,
             )
+        # The user's line gets no stdin of ours: a command that reads would
+        # otherwise wait on whatever the agent itself was started with.
         return await asyncio.create_subprocess_shell(
             spec.command,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             shell=True,
@@ -1254,8 +1258,8 @@ class JarvisAgent:
         results = []
         try:
             # Try ripgrep first, fall back to grep/findstr
-            rg_path = shutil.which("rg")
-            grep_path = shutil.which("grep")
+            rg_path = _resolve_program("rg")
+            grep_path = _resolve_program("grep")
 
             if rg_path:
                 cmd = [rg_path, "--line-number", "--no-heading", "--color=never",
@@ -1606,7 +1610,6 @@ class JarvisAgent:
                         delay = 5.0
                         self.log(f"Connection attempt failed ({failures})...", "WARN")
                     else:
-                        import random
                         delay = min(60.0, 5.0 * (1.7 ** (failures - 3))) + random.uniform(0, 2)
                         self.log(
                             f"Server unreachable ({failures} attempts) — retrying in {delay:.0f}s. "
@@ -1622,7 +1625,6 @@ class JarvisAgent:
                 break
             except Exception as e:
                 failures += 1
-                import random
                 delay = min(60.0, 5.0 * (1.7 ** max(0, failures - 3))) + random.uniform(0, 2)
                 self.log(f"Unexpected error: {e} — retrying in {delay:.0f}s", "ERROR")
 
@@ -1676,8 +1678,10 @@ GRANT_CLAUDE_CODE = "claude_code"
 GRANT_GITHUB_CLI = "github_cli"
 OPTIONAL_GRANTS = (GRANT_MANUAL_TERMINAL, GRANT_RUN_CODE, GRANT_CLAUDE_CODE, GRANT_GITHUB_CLI)
 
-# Command timeouts are clamped here and on the server alike: a request can
-# neither hang the laptop nor be cut off before the phone stops waiting.
+# Command timeouts: the BOUNDS are the server's (a request can neither hang
+# the laptop nor be cut off before the phone stops waiting). The defaults
+# are not alike: the server's is 60 s and it sends a timeout with every
+# frame; the laptop's own applies only to a frame that carries none.
 MIN_COMMAND_TIMEOUT = 1
 MAX_COMMAND_TIMEOUT = 600
 DEFAULT_EXECUTE_TIMEOUT = 120
@@ -1869,15 +1873,15 @@ def _normalise_windows(path: str) -> "str | None":
 
 
 def _fold_lexical(path: str) -> str:
-    """Windows paths compare case-blind; POSIX paths are case-sensitive."""
-    return path.lower() if _is_windows_style(path) else path
+    """Windows paths compare case-blind; POSIX paths are case-sensitive.
+    ASCII only, like the canonical fold: beyond ASCII, a letter whose
+    lowercase is another (KELVIN SIGN -> k) would make two different
+    directories compare equal."""
+    return path.translate(_ASCII_LOWER) if _is_windows_style(path) else path
 
 
 def _fold_canonical(path: str) -> str:
-    """The same, for names the filesystem itself reported (realpath): ASCII
-    only. Windows folds ASCII case for certain; beyond that, a non-ASCII
-    letter whose lowercase is an ASCII one (KELVIN SIGN -> k) would make two
-    different directories compare equal."""
+    """The same fold, for a name the filesystem itself reported (realpath)."""
     return path.translate(_ASCII_LOWER) if _is_windows_style(path) else path
 
 
@@ -2070,6 +2074,9 @@ class _Command:
     argv: Optional[list] = None     # agent channel: run as argv, no shell
     command: Optional[str] = None   # manual terminal: the user's own shell line
     stdin: Optional[str] = None     # agent channel: free text for the program's stdin
+    # agent channel: argv[0] as PATH resolved it (None when PATH has no such
+    # program) — fixed at authorisation, so what was judged is what runs
+    program: Optional[str] = None
 
     @property
     def stdin_bytes(self) -> "bytes | None":
@@ -2106,12 +2113,17 @@ def _authorise_command(data: dict) -> _Command:
                 "an agent-channel command carries argv (a JSON array of arguments); "
                 "a shell string is not accepted on this channel"
             ))
-        return _Command(
+        command = _Command(
             origin=ORIGIN_AGENT,
             cwd=_working_dir(data.get("cwd"), required=True),
             argv=_check_agent_argv(data.get("argv"), current),
             stdin=_check_stdin(data.get("stdin")),
         )
+        # Resolved here, not at spawn time: a refusal because of what the
+        # program turned out to be belongs before anything is logged as run.
+        command.program = _resolve_program(command.argv[0])
+        _check_shim_arguments(command.program, command.argv)
+        return command
     if origin == ORIGIN_HUMAN:
         if has_argv:
             raise _Refused(ERR_INVALID_REQUEST, "the manual terminal sends a command string, not argv")
@@ -2179,6 +2191,54 @@ def _check_agent_argv(argv, current: frozenset) -> list:
             "Programs that run code (python, node, npm, ...) are a grant of their own: --grant run_code"
         ))
     return list(argv)
+
+
+def _program_extensions() -> "tuple[str, ...]":
+    """What Windows appends to a bare name to find a program (`python` ->
+    `python.exe`); nothing elsewhere."""
+    if not _ON_WINDOWS:
+        return ("",)
+    extensions = os.environ.get("PATHEXT", "").split(os.pathsep)
+    return tuple(ext for ext in extensions if ext) or (".COM", ".EXE", ".BAT", ".CMD")
+
+
+def _resolve_program(name: str) -> "str | None":
+    """Where PATH has `name`, as a file — PATH entries only, and only
+    absolute ones.
+
+    Never the current directory, and never the directory the agent was
+    started from. `shutil.which` tried the current directory first on
+    Windows (`which('where')` found `.\\\\where.CMD`), and an empty or
+    relative PATH entry means the current directory everywhere: a program
+    file planted wherever the agent happened to start ran as the real one,
+    and that directory is often one the model can write. None when no entry
+    has the program.
+    """
+    lower = name.lower()
+    names = [name] + [name + ext for ext in _program_extensions() if not lower.endswith(ext.lower())]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = entry.strip().strip('"')
+        if not directory or not os.path.isabs(directory):
+            continue
+        for candidate in names:
+            full = os.path.join(directory, candidate)
+            if os.path.isfile(full) and os.access(full, os.X_OK):
+                return full
+    return None
+
+
+def _check_shim_arguments(program: "str | None", argv: list) -> None:
+    """npm, npx, code, claude... are `.cmd` shims on Windows, and cmd.exe
+    re-parses the command line it hands them: a double quote is legal in an
+    argv (no shell runs) and could still end an argument there. For such a
+    program it is refused."""
+    if program is None or not program.lower().endswith((".cmd", ".bat")):
+        return
+    if any('"' in item for item in argv[1:]):
+        raise _Refused(ERR_REJECTED_COMMAND, (
+            f"Rejected: an argument of '{argv[0]}' holds a double quote, and '{program}' is a "
+            "Windows .cmd shim, which re-parses its command line"
+        ))
 
 
 def _check_stdin(value) -> "str | None":
