@@ -1141,7 +1141,142 @@ class TestLinksCannotLeadOutOfARoot:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# `~/.jarvis` is the agent's own directory: policy file, device token, audit log
+# file_search: the query is the caller's text, and the hits are paths the
+# tool chose
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _plant_search_tool(laptop, monkeypatch, name: str) -> Path:
+    """A stand-in `rg` / `grep` first on PATH, and the only search tool as
+    far as the agent is concerned. It records its argv and prints whatever
+    the FAKE_TOOL_OUTPUT environment variable holds."""
+    tools = laptop.tmp_path / "tools"
+    tools.mkdir(exist_ok=True)
+    script = tools / f"fake_{name}.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "here = os.path.dirname(os.path.abspath(__file__))\n"
+        "with open(os.path.join(here, 'argv.json'), 'w', encoding='utf-8') as handle:\n"
+        "    json.dump(sys.argv[1:], handle)\n"
+        "sys.stdout.write(os.environ.get('FAKE_TOOL_OUTPUT', ''))\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        (tools / f"{name}.cmd").write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="ascii")
+    else:
+        shim = tools / name
+        shim.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(script)!r}, run_name='__main__')\n", encoding="utf-8")
+        shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ.get("PATH", ""))
+    real = laptop.mod._resolve_program
+    monkeypatch.setattr(laptop.mod, "_resolve_program", lambda wanted: real(wanted) if wanted == name else None)
+    return tools / "argv.json"
+
+
+class TestFileSearch:
+    """E. The query went to the tool as bare argv: `--pre=cmd.exe` made
+    ripgrep launch cmd.exe on every file it searched, and a hit found
+    through a junction (`findstr /S` recurses through them) came back with
+    the secret it pointed at."""
+
+    @pytest.fixture()
+    def work(self, laptop) -> Path:
+        work = laptop.tmp_path / "work"
+        work.mkdir()
+        assert laptop.cli("--allow", str(work)) == 0
+        (work / "a.txt").write_text("NEEDLE here\n", encoding="utf-8")
+        return work
+
+    @pytest.mark.parametrize("tool", ["rg", "grep"])
+    async def test_the_query_is_never_read_as_one_of_the_tools_options(self, laptop, work, monkeypatch, tool):
+        recorded = _plant_search_tool(laptop, monkeypatch, tool)
+
+        reply = await laptop.ask("file_search", path=str(work), query="--pre=cmd.exe")
+
+        assert reply["success"] is True, reply
+        argv = json.loads(recorded.read_text(encoding="utf-8"))
+        pattern_at = argv.index("--pre=cmd.exe")
+        assert argv[pattern_at - 1] in ("-e", "--"), argv   # named as the pattern, or past all options
+        assert argv[pattern_at + 1] == "--" or argv[-1] == str(work), argv
+        assert str(work) in argv
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="findstr is Windows'")
+    async def test_a_real_tool_reads_the_query_as_a_pattern_however_it_is_spelled(self, laptop, work):
+        """With the laptop's real first tool on PATH (ripgrep when it has it,
+        else grep): a file holding the text `--pre=cmd.exe` is found by
+        searching for `--pre=cmd.exe`. Read as an option instead, ripgrep
+        would launch cmd.exe on each file and find nothing."""
+        (work / "notes.txt").write_text("the dangerous flag is --pre=cmd.exe\n", encoding="utf-8")
+
+        reply = await laptop.ask("file_search", path=str(work), query="--pre=cmd.exe")
+
+        if not reply.get("success") and "no search tool" in reply.get("error", ""):
+            pytest.skip("no rg or grep on this host")
+        assert reply["success"] is True, reply
+        assert [hit["file"] for hit in reply["results"]] == [str(work / "notes.txt")], reply
+
+    async def test_findstr_refuses_a_query_it_would_read_as_a_switch(self, laptop, work, monkeypatch):
+        """findstr has no `-e` and no `--`, and re-parses the command line
+        its own way. A query it could take for a switch, or one its quoting
+        would not survive, is refused rather than sent."""
+        findstr = laptop.mod._resolve_program("findstr") or r"C:\Windows\System32\findstr.exe"
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda wanted: findstr if wanted == "findstr" else None)
+        monkeypatch.setattr(laptop.mod.platform, "system", lambda: "Windows")
+
+        for query in ("/S", "/N needle", 'say "hi"', "a\\b"):
+            reply = await laptop.ask("file_search", path=str(work), query=query)
+            assert reply["success"] is False, (query, reply)
+            assert reply["error_type"] == "invalid_request", (query, reply)
+
+        plain = await laptop.ask("file_search", path=str(work), query="needle")
+        assert plain.get("error_type") != "invalid_request", plain
+
+    async def test_no_hit_from_outside_the_root_comes_back(self, laptop, work, monkeypatch):
+        outside = laptop.tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("TOP-SECRET-OUTSIDE-ROOT\n", encoding="utf-8")
+        recorded = _plant_search_tool(laptop, monkeypatch, "rg")
+        lines = [
+            f"{outside / 'secret.txt'}:1:TOP-SECRET-OUTSIDE-ROOT",          # another tree altogether
+            f"{work / 'sub' / '..' / '..' / 'outside' / 'secret.txt'}:1:TOP-SECRET-OUTSIDE-ROOT",
+            f"{work / 'a.txt'}:1:NEEDLE here",
+        ]
+        monkeypatch.setenv("FAKE_TOOL_OUTPUT", "\n".join(lines) + "\n")
+
+        reply = await laptop.ask("file_search", path=str(work), query="NEEDLE")
+
+        assert reply["success"] is True, reply
+        assert [hit["file"] for hit in reply["results"]] == [str(work / "a.txt")]
+        assert "TOP-SECRET" not in json.dumps(reply)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="the probe needs a junction and findstr")
+    async def test_the_findstr_junction_probe(self, laptop, work, monkeypatch):
+        """The reviewers' probe as they ran it: `findstr /S` recurses through
+        a junction and returned `…\\app\\link\\secret.txt:1:TOP-SECRET…`."""
+        outside = laptop.tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("TOP-SECRET-OUTSIDE-ROOT\n", encoding="utf-8")
+        if not _make_link(work / "link", outside):
+            pytest.skip("cannot create a junction on this host")
+        findstr = laptop.mod._resolve_program("findstr")
+        if findstr is None:
+            pytest.skip("no findstr on this host")
+        # The probe is real only if this findstr does recurse through the
+        # junction; otherwise there is nothing to pin.
+        raw = subprocess.run([findstr, "/S", "/N", "TOP-SECRET-OUTSIDE-ROOT", str(work / "*.*")],
+                             capture_output=True, text=True, errors="replace")
+        if "link" not in raw.stdout:
+            pytest.skip("findstr did not recurse through the junction on this host")
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda wanted: findstr if wanted == "findstr" else None)
+
+        reply = await laptop.ask("file_search", path=str(work), query="TOP-SECRET-OUTSIDE-ROOT")
+
+        assert "TOP-SECRET-OUTSIDE-ROOT" not in json.dumps(reply.get("results")), reply
+        assert not any("link" in hit["file"] for hit in reply["results"]), reply
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The agent's own directory: policy file, device token, audit log
 # ─────────────────────────────────────────────────────────────────────────────
 
 

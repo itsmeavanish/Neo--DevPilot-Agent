@@ -1228,7 +1228,10 @@ class JarvisAgent:
     async def _reply_file_search(self, data: dict, request_id: str | None):
         """Search files for a text pattern using subprocess grep/findstr."""
         query = (data.get("query") or "").strip()
-        max_results = int(data.get("max_results") or 50)
+        try:
+            max_results = max(1, min(int(data.get("max_results") or 50), 1000))
+        except (TypeError, ValueError):
+            max_results = 50
         case_sensitive = bool(data.get("case_sensitive", False))
         file_pattern = data.get("file_pattern")  # e.g. "*.py"
 
@@ -1257,35 +1260,16 @@ class JarvisAgent:
 
         results = []
         try:
-            # Try ripgrep first, fall back to grep/findstr
-            rg_path = _resolve_program("rg")
-            grep_path = _resolve_program("grep")
-
-            if rg_path:
-                cmd = [rg_path, "--line-number", "--no-heading", "--color=never",
-                       f"--max-count={max_results}"]
-                if not case_sensitive:
-                    cmd.append("--ignore-case")
-                if file_pattern:
-                    cmd.extend(["--glob", file_pattern])
-                cmd.extend([query, str(path)])
-            elif grep_path:
-                cmd = [grep_path, "-rn", "--color=never",
-                       f"--max-count={max_results}"]
-                if not case_sensitive:
-                    cmd.append("-i")
-                if file_pattern:
-                    cmd.extend(["--include", file_pattern])
-                cmd.extend([query, str(path)])
-            elif platform.system() == "Windows":
-                # Fallback: findstr on Windows — as argv, never through a
-                # shell: the query is the caller's text.
-                cmd = ["findstr", "/S", "/N"]
-                if not case_sensitive:
-                    cmd.append("/I")
-                cmd.extend([query, str(path) + "\\*.*"])
-            else:
-                raise RuntimeError("no search tool on this laptop (rg, grep or findstr)")
+            cmd, unavailable = _search_argv(
+                query, str(path), max_results=max_results,
+                case_sensitive=case_sensitive, file_pattern=file_pattern,
+            )
+            if unavailable:
+                await self._send(_reply_failure(
+                    "search_result", request_id, unavailable[0], unavailable[1],
+                    results=[], total_matches=0,
+                ))
+                return
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -2225,6 +2209,68 @@ def _resolve_program(name: str) -> "str | None":
             if os.path.isfile(full) and os.access(full, os.X_OK):
                 return full
     return None
+
+
+def _findstr_query_error(query: str) -> "str | None":
+    """Why findstr cannot be given this query, or None.
+
+    findstr has no `-e` and no `--`, and re-parses the command line with
+    rules of its own: a `/` starts a switch, a backslash escapes, and a
+    double quote groups. A query it would take for a switch, or one its
+    quoting would not survive, is refused rather than sent.
+    """
+    if query.startswith("/"):
+        return (
+            "Rejected: this laptop's search tool is findstr, which would read a query that "
+            "starts with / as one of its own switches. Install ripgrep, or search for other text."
+        )
+    if '"' in query or "\\" in query:
+        return (
+            "Rejected: this laptop's search tool is findstr, which reads a double quote or a "
+            "backslash in a query as quoting of its own. Install ripgrep, or search for other text."
+        )
+    return None
+
+
+def _search_argv(query: str, path: str, *, max_results: int, case_sensitive: bool, file_pattern):
+    """The search tool's argv for one query — ripgrep, else grep, else
+    findstr — or the typed reason none can run. One argv, never a shell.
+
+    The query is the caller's text and has to reach the tool as one
+    element it cannot mistake for an option of its own: to ripgrep and
+    grep it is the value of `-e`, and `--` ends their options before the
+    path. (`--pre=cmd.exe` as a bare argument made ripgrep launch cmd.exe
+    on every file it searched.)
+    """
+    rg_path = _resolve_program("rg")
+    if rg_path:
+        cmd = [rg_path, "--line-number", "--no-heading", "--color=never", f"--max-count={max_results}"]
+        if not case_sensitive:
+            cmd.append("--ignore-case")
+        if file_pattern:
+            cmd.extend(["--glob", file_pattern])
+        return cmd + ["-e", query, "--", path], None
+
+    grep_path = _resolve_program("grep")
+    if grep_path:
+        cmd = [grep_path, "-rn", "--color=never", f"--max-count={max_results}"]
+        if not case_sensitive:
+            cmd.append("-i")
+        if file_pattern:
+            cmd.extend(["--include", file_pattern])
+        return cmd + ["-e", query, "--", path], None
+
+    findstr_path = _resolve_program("findstr") if platform.system() == "Windows" else None
+    if findstr_path:
+        reason = _findstr_query_error(query)
+        if reason:
+            return None, (ERR_INVALID_REQUEST, reason)
+        cmd = [findstr_path, "/S", "/N"]
+        if not case_sensitive:
+            cmd.append("/I")
+        return cmd + [query, path + "\\*.*"], None
+
+    return None, (ERR_FAILED, "no search tool on this laptop (rg, grep or findstr)")
 
 
 def _check_shim_arguments(program: "str | None", argv: list) -> None:
