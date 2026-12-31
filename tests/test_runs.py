@@ -1044,14 +1044,14 @@ def boot_app(fresh_data_dir, isolated_home):
 
 class TestRetentionPolicy:
     def test_the_policy_is_thirty_days_unless_configured(self, monkeypatch, fresh_data_dir):
-        from jarvis.storage.run_retention import run_retention
+        from jarvis.storage.run_retention import retention_period
 
         _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS="7")
-        assert run_retention() == timedelta(days=7)
+        assert retention_period() == timedelta(days=7)
 
         monkeypatch.delenv("JARVIS_RUN_RETENTION_DAYS")
         _settings(monkeypatch)
-        assert run_retention() == timedelta(days=30)
+        assert retention_period() == timedelta(days=30)
 
     @pytest.mark.parametrize("days", ["0", "-5"])
     def test_a_policy_that_would_delete_everything_is_refused_by_the_setting(self, monkeypatch, fresh_data_dir, days):
@@ -1073,11 +1073,27 @@ class TestRetentionPolicy:
             _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS=days)
 
     def test_the_longest_policy_is_a_hundred_years(self, monkeypatch, fresh_data_dir):
-        from jarvis.storage.run_retention import run_retention
+        from jarvis.storage.run_retention import retention_period
 
         _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS="36500")
 
-        assert run_retention() == timedelta(days=36500)
+        assert retention_period() == timedelta(days=36500)
+
+    def test_nothing_the_package_exports_shadows_one_of_its_modules(self):
+        """`jarvis.storage.run_retention` was the policy function, not the
+        module: one re-export bound the name to two things, and a reader
+        following the attribute never reached the module."""
+        import sys
+
+        import jarvis.storage as package
+
+        shadowed = sorted(
+            name
+            for name, value in vars(package).items()
+            if (module := sys.modules.get(f"{package.__name__}.{name}")) is not None and value is not module
+        )
+
+        assert shadowed == []
 
     def test_the_sweep_prunes_the_configured_store_by_the_configured_policy(
         self, monkeypatch, fresh_data_dir

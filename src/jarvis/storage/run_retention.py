@@ -26,12 +26,17 @@ __all__ = [
     "RUN_RETENTION_INTERVAL",
     "prune_runs",
     "retention_loop",
-    "run_retention",
+    "retention_period",
 ]
 
 
-def run_retention() -> timedelta:
-    """The configured policy: how long a run is kept after it last changed."""
+def retention_period() -> timedelta:
+    """The configured policy: how long a run is kept after it last changed.
+
+    Not named after this module: `jarvis.storage` re-exports what it uses,
+    and a function called `run_retention` there replaced the module under
+    the same name.
+    """
     from jarvis.config import get_settings
 
     return timedelta(days=get_settings().run_retention_days)
@@ -40,7 +45,7 @@ def run_retention() -> timedelta:
 def prune_runs(*, now: datetime | None = None) -> int:
     """One sweep of the configured data dir, by the configured policy.
     Returns how many runs it removed."""
-    return RunRepository(default_database()).prune(older_than=run_retention(), now=now)
+    return RunRepository(default_database()).prune(older_than=retention_period(), now=now)
 
 
 async def _sweep_off_the_loop() -> int:

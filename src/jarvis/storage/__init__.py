@@ -31,7 +31,7 @@ from jarvis.storage.run_retention import (
     RUN_RETENTION_INTERVAL,
     prune_runs,
     retention_loop,
-    run_retention,
+    retention_period,
 )
 from jarvis.storage.runs import (
     AGENT_PATHS,
@@ -77,5 +77,5 @@ __all__ = [
     "RUN_RETENTION_INTERVAL",
     "prune_runs",
     "retention_loop",
-    "run_retention",
+    "retention_period",
 ]
