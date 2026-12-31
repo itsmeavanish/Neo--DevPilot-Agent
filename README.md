@@ -60,6 +60,25 @@ and registers a logon task that keeps it running. The laptop's
 renamed). It connects to the hosted backend by default. To point it
 at a different server, pass the URL: `install.bat http://<host>:8000`.
 
+The agent works only inside folders its user has approved, and only for
+actions they have granted. Nothing is approved after install, so the
+phone's first request is refused with the exact command to run. On the
+laptop, with the agent's own Python:
+
+```bat
+:: Approve a folder: the phone's Files, IDE and coding runs work inside it.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --allow "C:\path\to\project"
+
+:: Allow the phone's Terminal, which runs shell commands as typed.
+"%USERPROFILE%\.jarvis\venv\Scripts\python.exe" "%USERPROFILE%\.jarvis\jarvis_agent.py" --grant manual_terminal
+```
+
+`--list-roots` shows what is approved; `--disallow <dir>` and `--revoke <name>`
+take it back. The Claude Code and GitHub CLIs each need their own grant:
+`--grant claude_code`, `--grant github_cli`. Every command the laptop runs,
+and every refusal, is written to `%USERPROFILE%\.jarvis\audit.log` with its
+origin (`agent` or `human`).
+
 ### 2. Run the Phone App
 
 Node 24 (see [Toolchain](#toolchain); with nvm: `nvm use`).
@@ -119,4 +138,7 @@ The default backend URL is defined once per platform, and
 
 `python -m pytest tests/ -q` runs the suite CI runs. The live smoke
 test is separate, because it boots a real server:
-`python scripts/smoke_phase0.py`.
+`python scripts/smoke_phase0.py`. The suite never touches your real
+`~/.jarvis`; the smoke script is a standalone program and does not get
+that protection, so point `HOME` and `USERPROFILE` at a scratch directory
+before running it.

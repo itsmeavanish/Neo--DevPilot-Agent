@@ -476,54 +476,6 @@ approval UI beyond Mission screen pending; long-command job model (job-id + poll
 current execute path now waits correctly but holds one HTTP request.
 
 
-### Session 7 — #25 On-laptop enforcement: approved roots, grants, argv-only agent channel
-
-**Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
-The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
-user's own policy from `~/.jarvis/approved_roots.json` (`{"roots": [...], "grants": [...]}`),
-edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | --revoke`
-(these touch the file and exit) and re-read on every request.
-
-- **Every command names its origin.** `origin: "agent"` carries `argv` (optional `cwd`,
-  `stdin`); `origin: "human"` carries `command` (the phone's manual terminal line). The
-  laptop refuses a frame that mixes them or omits the origin (`invalid_request`).
-- **Agent channel on the laptop:** argv, no shell (`shutil.which` → `create_subprocess_exec`),
-  after a mirror of the Backend's allow-list / denied interpreters / metachar sets
-  (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). `cd`/`echo`/
-  `dir`/`type` are cmd builtins on Windows and are NOT executables → `spawn_failed`; use the
-  file tools. An agent-channel command needs a cwd inside an approved root.
-- **Manual terminal:** shell string as typed, needs `--grant manual_terminal`
-  (`grant_required` otherwise), logged `origin: human` in `~/.jarvis/audit.log`.
-- **Containment** (`resolve_in_approved_root`): lexical pass (shared grammar with
-  `tools/builtin/paired_path.py`: drive/UNC by shape, `..`-collapsed, Windows
-  case-insensitive, trailing-dot/space and `.. `-style components refused) AND a realpath
-  pass on the laptop (junction/symlink out of a root → `workspace_not_approved`). Every
-  file op and every cwd goes through it. The system-prefix write block-list is gone.
-- **Server:** `AgentRegistry.send_argv_to_agent` / `stream_argv_to_agent` are the only way
-  onto the agent channel and run `assess_agent_argv` themselves. `send_command_to_agent` /
-  `stream_command_from_agent` are the manual terminal only. Free text goes in `stdin`
-  (Claude's prompt, Jules's issue via `gh api --input -`, IDE commit via `git commit -F -`).
-  `canonicalize_for_shell` is deleted — no canonical string reaches a shell.
-- **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
-  the laptop by `--grant github_cli` / `--grant claude_code`.
-- **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
-  agent `_clamp_timeout`).
-
-**Gotchas learned:** `@dataclass` in the agent file needs real (non-string) annotations — the
-test loader imports it under a name absent from `sys.modules`. The app lifespan
-(`set_runtime_ai_provider`) writes the session home's `llm_runtime.json`, so
-`test_home_isolation`'s "file absent" assertion is order-dependent — keep app-starting
-tests in files that sort after it. Python 3.14 `ntpath.isabs(r"\foo")` is False; Win32
-strips trailing dots/spaces per component; `os.path.realpath` resolves junctions and 8.3
-names but may return a `\\?\` prefix.
-
-**Open:** the allow-list still admits `python`/`node` (an LLM can run arbitrary code through
-them — pre-existing policy, not changed here); argv arguments are not root-contained (only
-`cwd` is); `GET /github/auth/status` has no workspace so its `gh` sync is refused by the
-laptop until the app passes one.
-
----
-
 ### Session 7 — v1 plan → tickets → sub-agent implementation (waves 1–2); deploys made manual
 
 **Mandate:** turn the v1 implementation plan into tickets with the Matt Pocock skills
@@ -579,7 +531,8 @@ What matters when resuming, per area:
   emits an SSE `error` and never saves an error as the answer; verified models carry
   `verified_at` (in-Router probe, ≤ 12 requests/day, `MODEL_VERIFY_*`); `GET /project/ai/models`
   + IDE picker. **Deploy the Router BEFORE or with the backend.**
-- **Protocol 3** (#52): `devices/protocol.py` — the version gate runs BEFORE enrollment (a
+- **Protocol handshake** (#52, at protocol 3 then — **protocol 4 since PR #56**):
+  `devices/protocol.py` — the version gate runs BEFORE enrollment (a
   refused agent is never issued a token), declared capabilities are stored and echoed, an
   undeclared type is refused (`unsupported_capability`), `cwd` is absolute, re-register is
   atomic per device (old waiters settled with `agent_replaced`, old socket closed after the
@@ -590,8 +543,8 @@ What matters when resuming, per area:
   signature → sequence → clock; `hmac_strict` defaults ON; the agent's `_verify_inbound`
   mirrors it and keeps a 256-id request ledger (a repeated `execute` never runs twice);
   `websocket_url` refuses clear-text to any non-loopback host; the Admin key travels in the
-  `X-API-Key` header. **Transitional: a signed frame without `seq` is still accepted — #57.**
-  `AGENT_VERSION` 3.1.0.
+  `X-API-Key` header. ~~Transitional: a signed frame without `seq` is still accepted — #57.~~
+  **Closed in PR #56: protocol 4 refuses it on both sides, with no setting** (see below).
 - **Redaction** (#53): `security/redact.py` — `redact(text)` (anchored shapes + registered
   secrets via `register_secret`), `redact_obj(value)` (walks parsed structures, masks values
   under credential-named keys), ONE `logging.Filter`, ONE `sse_frame` builder for every
@@ -604,12 +557,84 @@ What matters when resuming, per area:
   `Frontend/.nvmrc` 24. **The next deploy is a PRODUCTION upgrade** (starlette 0.x → 1.x,
   openai 2.x → 3.x, Python 3.11 → 3.12): smoke-test LLM/SSE paths after deploying.
 
+#### #25 + #57 — On-laptop enforcement and the required sequence (PR #56, ready for review; NOT merged)
+
+Finished after a usage-limit cut-off: the first agent's seven commits, its WIP refactor
+(kept — verified behaviour-preserving: 670/0 on its base with it, the same count as without),
+a merge of `main` (#53/#54/#55) and the protocol-4 sequence rule. **Suite on the branch:
+976 passed / 0 failed** (`main`: 747).
+
+**Protocol 4** (both sides; a protocol-3 agent is denied at register and told to update).
+The Laptop Agent no longer trusts the Backend's classification; it enforces the laptop
+user's own policy from `~/.jarvis/approved_roots.json` (`{"roots": [...], "grants": [...]}`),
+edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | --revoke`
+(these touch the file and exit) and re-read on every request.
+
+- **Every command names its origin.** `origin: "agent"` carries `argv` (optional `cwd`,
+  `stdin`); `origin: "human"` carries `command` (the phone's manual terminal line). The
+  laptop refuses a frame that mixes them or omits the origin (`invalid_request`).
+- **Agent channel on the laptop:** argv, no shell (`shutil.which` → `create_subprocess_exec`),
+  after a mirror of the Backend's allow-list / denied interpreters / metachar sets
+  (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). `cd`/`echo`/
+  `dir`/`type` are cmd builtins on Windows and are NOT executables → `spawn_failed`; use the
+  file tools. An agent-channel command needs a cwd inside an approved root.
+- **Manual terminal:** shell string as typed, needs `--grant manual_terminal`
+  (`grant_required` otherwise), logged `origin: human` in `~/.jarvis/audit.log`.
+- **Containment** (`resolve_in_approved_root`): lexical pass (shared grammar with
+  `tools/builtin/paired_path.py`: drive/UNC by shape, `..`-collapsed, Windows
+  case-insensitive, trailing-dot/space and `.. `-style components refused) AND a realpath
+  pass on the laptop (junction/symlink out of a root → `workspace_not_approved`). Every
+  file op and every cwd goes through it. The system-prefix write block-list is gone.
+- **Server:** `AgentRegistry._command_frame` builds every command frame (both channels,
+  plain and streaming) and is where the command policy meets the wire;
+  `send_argv_to_agent` / `stream_argv_to_agent` are the only way onto the agent channel,
+  `send_command_to_agent` / `stream_command_from_agent` the manual terminal only. Every frame
+  leaves through `send_frame` — never a raw `send_text` (the AST guard in
+  `test_message_signing.py` pins one writer per module). Free text goes in `stdin`
+  (Claude's prompt, Jules's issue via `gh api --input -`, IDE commit via `git commit -F -`).
+  `canonicalize_for_shell` is deleted — no canonical string reaches a shell.
+- **`gh` and `claude`** pass the Backend's allow-list (`LAPTOP_GRANT_GATED`) and are gated on
+  the laptop by `--grant github_cli` / `--grant claude_code`.
+- **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
+  agent `_clamp_timeout`).
+- **The sequence is required (#57).** Protocol 4 carries signing, the two channels AND this
+  rule; nothing was ever deployed, so there was no transition to keep. `verify_frame` and the
+  agent's `_verify_inbound` refuse a signed frame with no `seq` as `bad_sequence`,
+  unconditionally — there is no setting on either side. Counted per reason and logged by
+  type and reason, never by payload; like a replay, it gets no reply. `sign_message` takes a
+  required integer `seq` and raises on anything else, so the Backend cannot build one. In a
+  test, `tests/wire.signed(secret, None, …)` builds that frame by hand.
+- **Agent tests sign their frames and use one request id per request** (#55's note). A test
+  that types a shell line sends `origin: "human"` and grants the terminal
+  (`mod.main(["--grant", "manual_terminal"])`); a repeated request id is answered from the
+  ledger instead of running.
+
+**Gotchas learned:** `@dataclass` in the agent file needs real (non-string) annotations — the
+test loader imports it under a name absent from `sys.modules`. The app lifespan
+(`set_runtime_ai_provider`) writes the session home's `llm_runtime.json`, so
+`test_home_isolation`'s "file absent" assertion is order-dependent — keep app-starting
+tests in files that sort after it. Python 3.14 `ntpath.isabs(r"\foo")` is False; Win32
+strips trailing dots/spaces per component; `os.path.realpath` resolves junctions and 8.3
+names but may return a `\\?\` prefix. **A merge auto-resolves into semantic breaks:** git
+took the branch's `_sse(...)` call in `external_agents.py` after #53 had deleted the
+helper — a `NameError` at runtime, in a hunk nobody had to resolve. After any merge, grep
+the auto-merged files for symbols the other side removed, and run the whole suite before
+committing the merge. Line endings are per-file here (CRLF and LF both committed): edit on
+bytes or with a tool that preserves them. `scripts/smoke_phase0.py` boots the real app —
+run it with HOME/USERPROFILE at a scratch dir (verified 2026-12-31: it writes a 32-byte
+`llm_runtime.json` wherever HOME points).
+
+**Open:** the allow-list still admits `python`/`node` (an LLM can run arbitrary code through
+them — pre-existing policy, not changed here); argv arguments are not root-contained (only
+`cwd` is); `GET /github/auth/status` has no workspace so its `gh` sync is refused by the
+laptop until the app passes one.
+
 #### Open / paused
-- **#25 on-laptop enforcement — draft PR #56, unfinished.** Seven commits pass (670/0 on
-  their base `cae4fb9`) plus one labelled WIP commit that is untested. Needs: merge `main` +
-  #55 (conflicts in the agent file, `external_agents.py`, `agent_registry.py`,
-  `protocol.py`, `test_protocol_handshake.py`), reconcile **protocol 4** (this branch) with
-  3 (#55), the full suite on the merged tree, the two-axis review.
+- **Awaiting the owner's review: PR #56** (#25 + #57) — ready for review, CI green, NOT
+  merged. It is a protocol break on purpose: once deployed, every older agent is refused at
+  `register` and told to update. Deploy the Backend first, then replace
+  `agent-installer/jarvis_agent.py` on each laptop and restart the agent. An `http://`
+  server URL to any non-loopback host is refused (#55) — `JARVIS_SERVER` must be `https://`.
 - Not started: #26 cancel, #27 pairing, #28 session-authz, #29 installer, #30 runs,
   #31 worktree, #32 app-session, #33 web-session, #34 approval, #35 resume, #36 claude-path,
   #37 repair, #38 release-ci, #39 deploy-verify, #40 release, #41 rename.
