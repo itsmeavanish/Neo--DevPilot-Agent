@@ -577,7 +577,9 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
   `stdin`); `origin: "human"` carries `command` (the phone's manual terminal line). The
   laptop refuses a frame that mixes them or omits the origin (`invalid_request`).
 - **Agent channel on the laptop:** argv, no shell (`_resolve_program`, over absolute PATH
-  entries only, → `create_subprocess_exec`), after a mirror of the Backend's allow-list /
+  entries only, the PATHEXT forms before the bare name — `code` and `npm` are POSIX shell
+  scripts without their extension, which Windows cannot run — → `create_subprocess_exec`),
+  after a mirror of the Backend's allow-list /
   grant-gated set / denied interpreters / metachar sets / git rules
   (`tests/test_agent_enforcement.py::TestCommandPolicyMirror` fails on drift). A program is
   matched by its **bare name only** — an `argv[0]` holding `/`, `\` or `:` is refused (a
@@ -623,11 +625,37 @@ edited ONLY by `jarvis_agent.py --allow | --disallow | --list-roots | --grant | 
   base list is neither data-only nor a runner, and if a runner has no test row.
 - **Timeouts** clamped to 1..600 s on both sides (`protocol.clamp_timeout`,
   agent `_clamp_timeout`); the defaults differ (server 60 s, laptop 120 s).
-- **git** refuses the arguments through which it runs a program or goes elsewhere
-  (`-c`, `--config-env`, `-C`, `--git-dir`, `--work-tree`, `--exec-path`, `--upload-pack`,
-  `--receive-pack`; `difftool`/`mergetool`/`filter-branch`; a `config` key starting `alias.`
-  or naming a `*command`/`fsmonitor`/`pager`… setting; `bisect run`, `rebase --exec`; an
-  `ext::` URL). One table (`GIT_*` in `command_policy.py`), mirrored, run through both.
+- **git** refuses the arguments through which it runs a program, goes elsewhere, or reads a
+  file of the model's as its own (`GIT_*` in `command_policy.py`, mirrored, run through
+  both): global options before the subcommand (`-c`, `--config-env`, `-C`, `--git-dir`,
+  `--work-tree`, `--exec-path`); `--upload-pack`, `--receive-pack`, `--exec`, `--template`,
+  `--separate-git-dir` and `--unsafe-paths` wherever they appear; `clone -c|--config|-u` and
+  `ls-remote -u` after the subcommand; `difftool`/`mergetool`/`filter-branch`; any
+  `credential*` subcommand; `bisect run`, `rebase --exec|-x`, `submodule update|foreach`,
+  `grep -O|--open-files-in-pager`; an `ext::` URL. **`git config` only reads**: every option
+  must be in `GIT_CONFIG_READ_OPTIONS` with at most one key after it (two with `--get*`).
+  A short option's value may be attached (`-xwhoami`) and a long option may be given by its
+  unambiguous start (`push --exe=`) — `_option_named` matches both.
+- **The other allow-listed programs** get the same question (`PROGRAM_REFUSED_OPTIONS` +
+  `PROGRAM_REFUSED_BECAUSE`, mirrored): `find` `-exec|-execdir|-ok|-okdir` (a program) and
+  `-delete`; `curl -K|--config` and `wget -e|--execute` (settings of the model's, an output
+  path among them); `code`/`cursor` `--install-extension`, `--extensions-dir`,
+  `--user-data-dir`, `--extensionDevelopmentPath` (an extension is a program).
+- **Git's own directory is protected (micro-round, closes the `.git` gap).** `git` is
+  allow-listed and runs what it finds in `.git/`, so `file_write .git/hooks/pre-commit` and
+  a later `git commit` was code execution with no grant — for the laptop user too. The
+  laptop refuses every write into it with `protected_path` (`protocol.PROTECTED_PATH`,
+  relayed like the laptop's other refusals) and an audit row: by **name** — any path with a
+  `.git` component, at any depth, case-blind, judged on the spelling asked for and on the
+  real path (a link into it, Windows' 8.3 name `GIT~1`); by **contents** — nothing is
+  written below a directory holding git's HEAD, objects and refs, whatever it is called
+  (`--separate-git-dir`; `is_git_directory` is git's own test). `.git/config` is not read
+  either (a remote URL can carry a credential; `file_search` returns no line of it); other
+  reads are. An agent-channel command's **cwd and every argument** are judged the same way
+  (`curl -o .git/hooks/x`, `git log --output=.git/x`, an attached `-o.git/x`, a relative
+  `../gitdata/hooks/x`) — the name rule on the Backend too (one table, `GIT_NAMES`). The
+  manual terminal is untouched. The agent has no rename/move/delete: `file_write` is its
+  only mutating operation.
 - **The audit trail holds no secret.** Everything the agent writes about a command — console
   line, `command` row, `command_refused` row — goes through `_redact_text`: URL credentials,
   a value assigned to a credential-bearing name or passed to such a flag, an authorization
@@ -661,6 +689,34 @@ named as a pattern now); a junction reached through a POSIX-spelled root; `realp
 command frame on the wire; both channels in one frame (argv won by silence); `platform:
 "Windows"` read as POSIX; a `TypeError` on `cwd=123`; two gates with drifted copies; a socket
 guard that saw one method. Suite 989 → 1237.
+
+**Micro-round (2026-12-31, after 1237): the `.git` gap and a sweep of the same shape.**
+The `.git` gap was flagged here before anyone had to find it; the rule for the round was
+that its class — a file the model can write inside an approved root, and an allow-listed
+program that executes, sources or copies it — cannot ship as a follow-up. Closed, each
+test-first, each its own commit: (1) git's own directory, protected (the bullet above);
+(2) `git config include.path <file in the work tree>`, which passed the key block-list and
+had git read the model's file as configuration on every later command — `git config` only
+reads now, and the key lists (`GIT_CONFIG_REFUSED_PREFIXES/SUFFIXES`) are gone, since a
+list of "the keys that run a program" is a list of what one happened to think of
+(`filter.*.process`, `diff.*.textconv` were not on it either, and `-f <file> alias.x cmd`
+hid the key from it); (3) `git init|clone --template=<dir>` copied hooks of the model's
+into a new repository's `.git/hooks`; (4) `git rebase -xwhoami` ran — the pair rule
+matched the option exactly, and a short option takes its value attached; the program-
+naming options were only looked for before the subcommand (`clone -c`, `fetch
+--upload-pack`), and long options take their unambiguous start (`push --exe=`);
+(5) `find -exec`/`-delete`, `curl -K`, `wget -e`, `code|cursor --install-extension`
+`--extensions-dir` `--user-data-dir` `--extensionDevelopmentPath`. What the sweep found
+and did NOT close is recorded in PR #56's Follow-ups under #64, one line per program
+(the hooks, aliases and editor the laptop USER installed run on model-issued git commands;
+argv-named writes outside the roots; reads anywhere, `printenv` first; network egress;
+`git daemon`/`serve`/`instaweb`; `code --inspect-brk`; what VS Code does with an untrusted
+folder, with the docs as the source). Two fixes fell out of the new pins: a URL argument
+taken as a path made Windows answer "invalid name", which the contents rule took for
+"cannot tell" and refused `curl -o out.txt https://h/x`; and `_resolve_program` tried the
+bare name before PATHEXT, so on Windows it handed the POSIX shim (`code`, `npm`) to
+CreateProcess — "not a valid Win32 application" for every `code` and `npm` on the agent
+channel. Suite 1237 → 1432.
 
 **Gotchas learned:** `@dataclass` in the agent file needs real (non-string) annotations — the
 test loader imports it under a name absent from `sys.modules`. The app lifespan
@@ -700,13 +756,22 @@ scripts with a file, never a heredoc regex. The tree-scanning helpers see tracke
 only — stage a new module before trusting a guard that should name it. Several `realpath`
 forms are best checked against the file's bytes (`AUDIT_FILE.read_bytes()`), not a parser.
 
+**Lessons from the micro-round:** the target of a git directory is found by what git
+itself requires of one (`is_git_directory`: HEAD, objects, refs), not by following a
+`.git` file — the file's target can be anywhere, and only the common directory holds what
+runs. A name rule on the string is not enough where the filesystem has a second name for a
+directory: Windows gives `.git` the 8.3 name `GIT~1`, and only the real path says so. When
+every argument is taken as a path, decide what "nothing by that name" means on the host
+(WinError 123/161/206) before deciding to fail closed, or the first URL refuses the
+command. A red run reaches the spawn: `code --install-extension` ran (and failed only
+because of the shim bug) — harmless arguments first, always.
+
 **Open:** argv arguments are not root-contained (only `cwd` is), so a data-only program can
-still read or write outside the roots (`cat`, `curl -o`, `git clone <dir>`); `GET
+still read or write outside the roots (`cat`, `curl -o`, `git clone <dir>`), `printenv`
+prints the environment, and the hooks, aliases and editor the laptop user installed run on
+model-issued git commands — the sweep's list is in PR #56's Follow-ups under #64. `GET
 /github/auth/status` has no workspace so its `gh` sync is refused by the laptop until the
-app passes one. `file_write` still reaches `.git/` inside an approved root, so the model can
-plant a hook or an alias in `.git/config` and have a later `git commit` run it — closing that
-(make `.git/` unreachable for file operations, or neutralise hooks on the agent channel) is
-the next item on this list. Output capture is unbounded; `curl`/`wget` can exfiltrate;
+app passes one. Output capture is unbounded; `curl`/`wget` can exfiltrate;
 `docker run` mounts are unchecked — filed as follow-ups, not this PR's.
 
 #### Open / paused

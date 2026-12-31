@@ -72,7 +72,8 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
 - **Typed error** — how the Backend and the Laptop Agent refuse each other: a value with
   `success: false`, a machine-readable `error_type` (`reason` on a `registration_denied`)
   and a human-readable `error`. Never a bare string, and never a timeout standing in for a
-  refusal. The laptop's own refusals include `workspace_not_approved` and `grant_required`.
+  refusal. The laptop's own refusals include `workspace_not_approved`, `grant_required` and
+  `protected_path`.
 - **Manual terminal** (human channel) — commands typed by the phone user in the IDE
   terminal. Shell semantics, typo-guarded, granted separately on the laptop. On the wire:
   `command` (the user's line, as typed) + `origin: "human"`; logged on the laptop as
@@ -88,9 +89,20 @@ here, use it rather than a synonym. Add terms when a decision resolves one.
   treat their arguments as data, and **code runners** (interpreters, package managers,
   build tools, containers, test runners, config-loading tools, `env`) that execute code or
   commands through theirs — refused with `grant_required` until the laptop user grants
-  `run_code`. For `git` it also refuses the arguments through which git runs a program or
-  goes to another repository (command-line configuration, `alias.*` and the settings that
-  name one, `bisect run`, `rebase --exec`, an `ext::` URL).
+  `run_code`. For `git` it also refuses the arguments through which git runs a program, goes
+  to another repository, or reads a file of the model's as its own (`git config` only reads;
+  `--template`, `--upload-pack`, `submodule update`, `bisect run`, `rebase --exec`, an
+  `ext::` URL); for the other programs, the options that make them run code or take their
+  settings from a file (`find -exec`, `curl -K`, `code --install-extension`). And no command
+  on the agent channel names a path in **Git's directory** — as an argument or as its cwd.
+- **Git's directory** — `.git`, at any depth, and the `.git` file of a linked work tree;
+  inside an approved root, and still not the agent's to change: `git` is allow-listed and
+  runs what it finds there (a hook on the next commit, an alias, a filter — for the laptop
+  user as well). A write is refused with `protected_path`, by the name and by where the path
+  really leads (a link into it, Windows' 8.3 name `GIT~1`), and so is a write below any
+  directory that holds git's HEAD, objects and refs, whatever it is called. `.git/config` is
+  not read either (a remote URL can carry a credential); other reads are. The manual terminal
+  is not affected.
 - **Audit trail** — `~/.jarvis/audit.log` on the laptop: one JSON line for every command
   run, every command refused and every file operation refused, a command with its origin
   (`agent` or `human`). It says what ran and never a credential: every value is masked on

@@ -89,7 +89,14 @@ run no command. On the laptop, with the agent's own Python:
 `--allow` takes an existing folder and fails (exit 1) on one that is missing
 or is a file; `--list-roots` shows what is approved; `--disallow <dir>` and
 `--revoke <name>` take it back. The Claude Code and GitHub CLIs each need their own grant:
-`--grant claude_code`, `--grant github_cli`. Every command the laptop runs,
+`--grant claude_code`, `--grant github_cli`. Inside an approved root, one
+place stays closed to the agent whatever the roots say: git's own directory
+(`.git`), where `git` — allow-listed — finds the hooks and settings it runs.
+A write there is refused with `protected_path`, and so is a command that
+names it (`curl -o .git/hooks/x`). Nor is a file of the model's taken as a
+program's own settings: `git config` only reads, and `git init
+--template=<dir>`, `find -exec`, `curl -K` and `code --install-extension`
+are refused. Every command the laptop runs,
 and every refusal — of a command or of a file operation — is written to
 `%USERPROFILE%\.jarvis\audit.log`: commands with their origin (`agent` or
 `human`), and any credential in them masked.
