@@ -74,10 +74,15 @@ async def lifespan(app: FastAPI):
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
+    # Run retention: what the policy says is old is pruned now, and daily.
+    from jarvis.storage.run_retention import retention_loop
+    retention_task = asyncio.create_task(retention_loop())
+
     yield
 
     # Shutdown
     heartbeat_task.cancel()
+    retention_task.cancel()
     logger.info("Shutting down JARVIS")
 
 

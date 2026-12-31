@@ -10,6 +10,7 @@ disk", "a pruned run left no orphans") they read the raw tables.
 Every secret is a fake, low-entropy placeholder (tests/redaction_fixtures.py).
 """
 
+import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -790,3 +791,147 @@ class TestRedactionAtWriteTime:
         assert event.payload == {
             "output": "line1\nline2 é — \ttab \"quoted\" back\\slash", "token_count": 12, "counts": [1, 2, 3],
         }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The policy and the sweep: what the server does with `prune`, on its own clock.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _settings(monkeypatch, **env):
+    """Drive settings through the environment (pydantic-settings reads env,
+    not monkeypatched attributes) and hand back the refreshed object."""
+    from jarvis.config import get_settings
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    get_settings.cache_clear()
+    return get_settings()
+
+
+@pytest.fixture()
+def boot_app(fresh_data_dir, isolated_home):
+    """Boot the real app against an isolated home, on demand — so a test can
+    seed the store before the lifespan runs (logging, migrations, tools,
+    heartbeat — and the retention sweep)."""
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from jarvis.devices.agent_registry import get_agent_registry
+    from jarvis.main import app
+
+    @contextmanager
+    def _boot():
+        # setup_logging() reconfigures the process-wide `jarvis` logger, which
+        # would blind caplog for every test that runs after this one. Put it back.
+        jarvis_root = logging.getLogger("jarvis")
+        logging_before = (jarvis_root.handlers[:], jarvis_root.level, jarvis_root.propagate)
+        # The heartbeat pings and sweeps whatever other suites left in the
+        # singleton registry; those agents are theirs, not this test's.
+        registry = get_agent_registry()
+        agents_before = dict(registry.agents)
+        try:
+            with TestClient(app) as client:
+                yield client
+        finally:
+            registry.agents.clear()
+            registry.agents.update(agents_before)
+            jarvis_root.handlers[:] = logging_before[0]
+            jarvis_root.setLevel(logging_before[1])
+            jarvis_root.propagate = logging_before[2]
+
+    return _boot
+
+
+class TestRetentionPolicy:
+    def test_the_policy_is_thirty_days_unless_configured(self, monkeypatch, fresh_data_dir):
+        from jarvis.storage.run_retention import run_retention
+
+        _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS="7")
+        assert run_retention() == timedelta(days=7)
+
+        monkeypatch.delenv("JARVIS_RUN_RETENTION_DAYS")
+        _settings(monkeypatch)
+        assert run_retention() == timedelta(days=30)
+
+    @pytest.mark.parametrize("days", ["0", "-5"])
+    def test_a_policy_that_would_delete_everything_is_refused_by_the_setting(self, monkeypatch, fresh_data_dir, days):
+        """pydantic validates the env var before any sweep can read it."""
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="run_retention_days"):
+            _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS=days)
+
+    def test_the_sweep_prunes_the_configured_store_by_the_configured_policy(
+        self, monkeypatch, fresh_data_dir
+    ):
+        """Through the default handle: the data dir the server is configured
+        with, not a test's own database."""
+        from jarvis.storage.run_retention import prune_runs
+
+        _settings(monkeypatch, JARVIS_RUN_RETENTION_DAYS="30")
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        old = store.create("ab12cd", workspace=WORKSPACE, intent="old", now=NOW - RETENTION - DAY)
+        young = store.create("ab12cd", workspace=WORKSPACE, intent="young", now=NOW - DAY)
+
+        assert prune_runs(now=NOW) == 1
+
+        assert store.get(old.id) is None
+        assert store.get(young.id) == young
+
+
+class TestRetentionSweep:
+    async def test_the_sweep_runs_at_startup_and_again_after_each_interval(self):
+        from jarvis.storage.run_retention import retention_loop
+
+        sweeps = []
+
+        async def sweep():
+            sweeps.append(len(sweeps))
+
+        task = asyncio.create_task(retention_loop(interval=timedelta(0), sweep=sweep))
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert len(sweeps) >= 3  # once at startup, then again and again
+
+    async def test_a_failing_sweep_does_not_stop_the_next_one(self):
+        from jarvis.storage.run_retention import retention_loop
+
+        outcomes = iter([RuntimeError("database is locked"), 0, 0])
+        swept = []
+
+        async def sweep():
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            swept.append(outcome)
+
+        task = asyncio.create_task(retention_loop(interval=timedelta(0), sweep=sweep))
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            task.cancel()
+
+        assert len(swept) == 2  # the error was logged and the loop went on
+
+    def test_starting_the_app_prunes_what_is_old_by_the_real_clock(self, boot_app, fresh_data_dir):
+        from jarvis.storage.columns import utcnow
+
+        # Seeded in the file the app will open, before its lifespan runs.
+        store = RunRepository(Database(fresh_data_dir / "jarvis.db"))
+        old = store.create("ab12cd", workspace=WORKSPACE, intent="old", now=utcnow() - RETENTION - DAY)
+        young = store.create("ab12cd", workspace=WORKSPACE, intent="young", now=utcnow())
+
+        with boot_app() as client:
+            client.get("/health")  # lets the event loop run what startup scheduled
+
+        assert store.get(old.id) is None
+        assert store.get(young.id) == young

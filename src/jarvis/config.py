@@ -89,6 +89,16 @@ class Settings(BaseSettings):
     agent_max_steps: int = Field(default=10, description="Max ReAct loop iterations per turn")
     agent_step_timeout: int = Field(default=60, description="Timeout per tool execution in agent loop")
 
+    # Coding runs
+    run_retention_days: int = Field(
+        default=30,
+        ge=1,
+        description=(
+            "How long a Run is kept after nothing last happened to it. Pruned at "
+            "startup and daily. Zero would delete every run and is refused."
+        ),
+    )
+
     # Model Router
     model_router_enabled: bool = Field(default=True, description="Enable automatic model tier routing")
 
