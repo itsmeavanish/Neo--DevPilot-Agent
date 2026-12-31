@@ -120,7 +120,7 @@ class TestApprovedRoots:
         assert reply["error_type"] == "workspace_not_approved"
         assert reply["files"] == []
         # The exact command to run on this laptop.
-        assert f'python "{AGENT_FILE}" --allow "{work}"' in reply["error"]
+        assert f'python "{AGENT_FILE}" {_allow_command(laptop.mod, work)}' in reply["error"]
 
     async def test_allow_makes_it_work_and_disallow_refuses_it_again(self, laptop):
         work = laptop.tmp_path / "proj"
@@ -220,11 +220,22 @@ class TestPathEscapes:
             assert failure[0] == "workspace_not_approved", (path, failure)
 
     @pytest.mark.parametrize(("path", "inside"), WIN_ESCAPE_OR_INSIDE)
-    async def test_the_file_handlers_refuse_them_on_any_host(self, laptop, path, inside):
+    async def test_the_file_handlers_refuse_them_on_any_host(
+        self, laptop, monkeypatch, tmp_path, path, inside
+    ):
         """Each handler judges the path before touching the filesystem, so
         the refusal is the same on a Linux test host as on the Windows
         laptop the path belongs to."""
         _write_policy(laptop.mod, [WIN_ROOT])
+        # A contained path is then the filesystem's business — and to a POSIX
+        # host `C:\\…\\x` is one relative file name, so `file_write` would
+        # create it in the current directory. Keep that under scratch, and
+        # prove nothing was written next to the repository's own files.
+        here = Path.cwd()
+        outside_before = set(here.iterdir())
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        monkeypatch.chdir(scratch)
         requests = {
             "directory_list": {"path": path},
             "file_read": {"path": path},
@@ -241,6 +252,8 @@ class TestPathEscapes:
             else:
                 assert reply["success"] is False, (msg_type, path)
                 assert reply["error_type"] == "workspace_not_approved", (msg_type, path)
+        # Whatever a handler wrote went under scratch, never next to the repo.
+        assert set(here.iterdir()) == outside_before
 
     def test_a_unc_root_contains_its_own_share_only(self, laptop):
         _write_policy(laptop.mod, [WIN_UNC_ROOT])
@@ -344,6 +357,14 @@ def _agent_frame(argv, cwd=None, **extra) -> dict:
     return frame
 
 
+def _allow_command(mod, path) -> str:
+    """The exact `--allow` command the agent prints for `path`, quoted the way
+    it quotes: a POSIX path with nothing to escape stays bare, a Windows one
+    carries backslashes and is quoted. Built from the agent's own rule so the
+    assertion means the same thing on any host."""
+    return f"--allow {mod._quote(str(path))}"
+
+
 @pytest.fixture()
 def approved_work(laptop) -> Path:
     """An approved root with the helper scripts in it."""
@@ -372,6 +393,8 @@ class TestAgentChannel:
             assert result["error_type"] == "invalid_request", fields
             assert result["exit_code"] == -1
 
+    # Shell syntax on every platform the agent runs on: the part the two
+    # metacharacter sets share.
     @pytest.mark.parametrize(
         "argv",
         [
@@ -383,9 +406,6 @@ class TestAgentChannel:
             pytest.param(["echo", "a;b"], id="separator"),
             pytest.param(["echo", "a\nb"], id="newline"),
             pytest.param(["echo", "a\x00b"], id="nul"),
-            pytest.param(["echo", "%PATH%"], id="windows-expansion"),
-            pytest.param(["echo", "!v!"], id="windows-delayed-expansion"),
-            pytest.param(["echo", "a^b"], id="windows-escape"),
         ],
     )
     async def test_shell_syntax_is_refused_in_any_argument(self, laptop, approved_work, argv):
@@ -393,6 +413,49 @@ class TestAgentChannel:
         assert result["success"] is False
         assert result["error_type"] == "rejected_command", argv
         assert "shell syntax" in result["error"]
+
+    # What each platform adds to that shared part. A laptop uses the set for
+    # the platform it runs on, chosen at import — so these are exercised
+    # against the set by name, whichever host runs the test (CI is Linux).
+    @pytest.mark.parametrize(
+        ("metachars", "argv"),
+        [
+            pytest.param("_METACHARS_WINDOWS", ["echo", "%PATH%"], id="windows-expansion"),
+            pytest.param("_METACHARS_WINDOWS", ["echo", "!v!"], id="windows-delayed-expansion"),
+            pytest.param("_METACHARS_WINDOWS", ["echo", "a^b"], id="windows-escape"),
+            pytest.param("_METACHARS_POSIX", ["echo", "$HOME"], id="posix-variable"),
+            pytest.param("_METACHARS_POSIX", ["echo", "a`id`b"], id="posix-substitution"),
+        ],
+    )
+    def test_each_platforms_own_shell_syntax_is_refused(self, laptop, monkeypatch, metachars, argv):
+        """`%`, `!` and `^` are cmd.exe's; `$` and a backtick are sh's."""
+        monkeypatch.setattr(laptop.mod, "METACHARS", getattr(laptop.mod, metachars))
+
+        with pytest.raises(laptop.mod._Refused) as refused:
+            laptop.mod._check_agent_argv(argv, laptop.mod.grants())
+
+        assert refused.value.error_type == "rejected_command"
+        assert "shell syntax" in refused.value.message
+
+    @pytest.mark.parametrize(
+        ("metachars", "argv"),
+        [
+            pytest.param("_METACHARS_POSIX", ["echo", "%PATH%"], id="posix-laptop,-cmd-syntax"),
+            pytest.param("_METACHARS_POSIX", ["echo", "a^b"], id="posix-laptop,-caret"),
+            pytest.param("_METACHARS_WINDOWS", ["echo", "$HOME"], id="windows-laptop,-dollar"),
+            pytest.param("_METACHARS_WINDOWS", ["echo", "a`id`b"], id="windows-laptop,-backtick"),
+        ],
+    )
+    def test_the_other_platforms_syntax_is_just_characters(
+        self, laptop, monkeypatch, metachars, argv
+    ):
+        """Only its own platform's set: to a POSIX laptop `%PATH%` is an
+        ordinary argument, to a Windows one so is `$HOME`. Refusing them
+        would be refusing file names, not shell syntax. (This is the case the
+        Windows-only examples used to fail on a Linux host: `echo` runs.)"""
+        monkeypatch.setattr(laptop.mod, "METACHARS", getattr(laptop.mod, metachars))
+
+        assert laptop.mod._check_agent_argv(argv, laptop.mod.grants()) == argv
 
     @pytest.mark.parametrize(
         "program",
@@ -511,7 +574,7 @@ class TestCommandCwd:
         for cwd in (str(outside), str(escape)):
             result = await laptop.ask("execute", **_agent_frame([PY, "print_args.py"], cwd=cwd))
             assert result["error_type"] == "workspace_not_approved", cwd
-            assert f'--allow "{outside}"' in result["error"]
+            assert _allow_command(laptop.mod, outside) in result["error"]
 
     async def test_a_cwd_inside_the_root_that_is_not_a_directory_is_invalid_cwd(self, laptop, approved_work):
         result = await laptop.ask("execute", **_agent_frame(
