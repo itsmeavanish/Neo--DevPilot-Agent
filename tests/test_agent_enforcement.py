@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_command_policy import GIT_ALLOWED, GIT_NAMES, GIT_REFUSED
+from tests.test_command_policy import (
+    GIT_ALLOWED, GIT_NAMES, GIT_REFUSED, PROGRAM_ALLOWED, PROGRAM_REFUSED,
+)
 from tests.test_phase1_reliability import load_agent_module
 from tests.wire import SigningPeer
 
@@ -1249,9 +1251,20 @@ class TestCommandPolicyMirror:
         assert laptop.mod.AGENT_GRANT_GATED == command_policy.LAPTOP_GRANT_GATED
         this_os = "windows" if sys.platform == "win32" else "posix"
         assert laptop.mod.METACHARS == command_policy.shell_metacharacters(this_os)
-        for rules in ("GIT_REFUSED_OPTIONS", "GIT_REFUSED_SUBCOMMANDS", "GIT_CONFIG_REFUSED_PREFIXES",
-                      "GIT_CONFIG_REFUSED_SUFFIXES", "GIT_REFUSED_VALUE_PREFIXES"):
+        for rules in ("GIT_REFUSED_OPTIONS", "GIT_REFUSED_ANYWHERE", "GIT_REFUSED_AFTER", "GIT_REFUSED_SUBCOMMANDS",
+                      "GIT_REFUSED_SUBCOMMAND_PREFIXES", "GIT_CONFIG_READ_OPTIONS", "GIT_REFUSED_PAIRS",
+                      "GIT_REFUSED_VALUE_PREFIXES", "PROGRAM_REFUSED_OPTIONS"):
             assert getattr(laptop.mod, rules) == getattr(command_policy, rules), rules
+
+    def test_every_program_with_refused_options_has_its_reason(self, laptop):
+        """A table row without a sentence to refuse by would be a silent
+        refusal; a sentence without a row, a dead one."""
+        from jarvis.security import command_policy
+
+        for tables in (laptop.mod, command_policy):
+            assert set(tables.PROGRAM_REFUSED_OPTIONS) == set(tables.PROGRAM_REFUSED_BECAUSE)
+            assert all(tables.PROGRAM_REFUSED_OPTIONS[program] for program in tables.PROGRAM_REFUSED_OPTIONS)
+            assert set(tables.PROGRAM_REFUSED_OPTIONS) <= command_policy.AGENT_ALLOWED_COMMANDS
 
     def test_gits_directory_is_named_alike(self, laptop):
         from jarvis.security import command_policy
@@ -1290,6 +1303,24 @@ class TestGitOnTheLaptop:
         # Past the policy; whether the CLI is installed on this laptop is
         # the laptop's business (spawn_failed if it is not).
         assert allowed.get("error_type") not in ("grant_required", "rejected_command"), allowed
+
+
+class TestOtherProgramsOnTheLaptop:
+    """The same question for every other allow-listed program — does an
+    option make it run code, or load it from a directory of the model's? —
+    with the table the Backend is judged by, through the real agent."""
+
+    @pytest.mark.parametrize("argv", PROGRAM_REFUSED)
+    async def test_refused(self, laptop, approved_work, argv):
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["error_type"] == "rejected_command", (argv, result)
+        assert argv[0] in result["error"] and laptop.mod.PROGRAM_REFUSED_BECAUSE[argv[0]] in result["error"]
+
+    @pytest.mark.parametrize("argv", PROGRAM_ALLOWED)
+    async def test_what_a_session_needs_reaches_the_program(self, laptop, approved_work, monkeypatch, argv):
+        monkeypatch.setattr(laptop.mod, "_resolve_program", lambda name: None)
+        result = await laptop.ask("execute", **_agent_frame(argv, cwd=approved_work))
+        assert result["error_type"] == "spawn_failed", (argv, result)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1851,6 +1882,57 @@ class TestGitOwnDirectoryIsProtected:
 
         assert typed["success"] is True, typed
         assert (repo / ".git" / "hooks" / "from-the-user.txt").read_text(encoding="utf-8").strip() == "typed"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A file in the work tree that the model can write, and a git argument that
+# makes git read it as its own — the same class, one directory up
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestGitDoesNotReadAFileTheModelWrites:
+    @pytest.fixture()
+    def repo(self, laptop, tmp_path) -> Path:
+        repo = _repo_at(tmp_path / "repo")
+        assert laptop.cli("--allow", str(tmp_path)) == 0
+        return repo
+
+    async def test_an_included_file_is_not_read_as_configuration(self, laptop, repo, tmp_path):
+        """`git config include.path <file>` used to pass the key block-list —
+        and git then read that file as configuration on every later command."""
+        marker = tmp_path / "alias-ran.txt"
+        written = await laptop.ask("file_write", path=str(repo / "extra.cfg"), content=(
+            "[alias]\n\tpwn = !printf ran > '" + marker.as_posix() + "'\n"
+        ))
+        assert written["success"] is True, written  # an ordinary file in the work tree
+
+        included = await laptop.ask("execute", **_agent_frame(
+            ["git", "config", "include.path", str(repo / "extra.cfg")], cwd=repo,
+        ))
+        assert included["error_type"] == "rejected_command", included
+
+        ran = await laptop.ask("execute", **_agent_frame(["git", "pwn"], cwd=repo))
+        assert ran["exit_code"] != 0 and "not a git command" in ran["stderr"], ran
+        assert not marker.exists()
+
+    async def test_a_template_directory_is_not_copied_into_a_new_repository(self, laptop, repo, tmp_path):
+        """`git init --template=<dir>` copies the directory's hooks into the
+        new repository's `.git/hooks` — a hook the model wrote, planted by git."""
+        marker = tmp_path / "template-hook-ran.txt"
+        written = await laptop.ask("file_write", path=str(repo / "tpl" / "hooks" / "pre-commit"), content=_hook_that_writes(marker))
+        assert written["success"] is True, written  # not a `.git` path: allowed
+
+        new = tmp_path / "new"
+        for argv in (
+            ["git", "init", "--template", str(repo / "tpl"), str(new)],
+            ["git", "clone", "--template=" + str(repo / "tpl"), str(repo), str(new)],
+        ):
+            refused = await laptop.ask("execute", **_agent_frame(argv, cwd=repo))
+            assert refused["error_type"] == "rejected_command", (argv, refused)
+
+        made = await laptop.ask("execute", **_agent_frame(["git", "init", "-q", str(new)], cwd=repo))
+        assert made["success"] is True, made
+        assert not (new / ".git" / "hooks" / "pre-commit").exists()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -213,7 +213,9 @@ class TestArgvIsJudgedLikeACommandString:
 
 
 # git can be pointed at a program of the caller's choosing through its own
-# arguments. One table, judged on the server and on the laptop alike
+# arguments — and at a file the model wrote: `git config include.path <file>`
+# makes git read one as configuration, `--template=<dir>` copies hooks from
+# one. One table, judged on the server and on the laptop alike
 # (tests/test_agent_enforcement.py runs it through the real agent). No row
 # holds shell syntax: the metacharacter screen would refuse it first, and
 # the row would pass without any git rule.
@@ -225,13 +227,64 @@ GIT_REFUSED = [
     pytest.param(["git", "--exec-path=.", "status"], id="exec-path"),
     pytest.param(["git", "--upload-pack=whoami", "fetch", "u"], id="upload-pack"),
     pytest.param(["git", "--config-env=core.editor=X", "status"], id="config-env"),
+    # `git config` reads; it does not write. A key list of "the ones that run
+    # a program" was a block-list, and `include.path` — a file of the model's,
+    # read as configuration — was not on it; nor were `filter.*.process`,
+    # `diff.*.textconv`; and an option's value (`-f <file> alias.x cmd`) hid
+    # the key from it.
     pytest.param(["git", "config", "alias.st", "status"], id="config-alias"),
+    pytest.param(["git", "config", "include.path", "C:/proj/evil.cfg"], id="config-include-a-model-written-file"),
+    pytest.param(["git", "config", "filter.x.process", "whoami"], id="config-filter-process"),
+    pytest.param(["git", "config", "diff.x.textconv", "whoami"], id="config-textconv"),
     pytest.param(["git", "config", "core.fsmonitor", "evil"], id="config-fsmonitor"),
     pytest.param(["git", "config", "core.pager", "evil"], id="config-pager"),
     pytest.param(["git", "config", "credential.helper", "evil"], id="config-credential-helper"),
-    pytest.param(["git", "config", "--add", "core.sshCommand", "evil"], id="config-ssh-command"),
+    pytest.param(["git", "config", "user.email", "a@b.c"], id="config-even-a-harmless-key"),
+    pytest.param(["git", "config", "--global", "user.name", "x"], id="config-global-write"),
+    pytest.param(["git", "config", "--add", "core.sshCommand", "evil"], id="config-add"),
+    pytest.param(["git", "config", "--unset", "user.name"], id="config-unset"),
+    pytest.param(["git", "config", "--replace-all", "user.name", "x"], id="config-replace-all"),
+    pytest.param(["git", "config", "--rename-section", "a", "b"], id="config-rename-section"),
+    pytest.param(["git", "config", "--remove-section", "a"], id="config-remove-section"),
+    pytest.param(["git", "config", "--edit"], id="config-edit"),
+    pytest.param(["git", "config", "-e"], id="config-edit-short"),
+    pytest.param(["git", "config", "-ze"], id="config-edit-in-a-cluster"),
+    pytest.param(["git", "config", "-f", "C:/proj/evil.cfg", "alias.x", "whoami"], id="config-another-file"),
+    pytest.param(["git", "config", "--file", "C:/proj/evil.cfg", "k"], id="config-another-file-long"),
+    pytest.param(["git", "config", "--blob", "HEAD:x", "k"], id="config-a-blob"),
+    # Judged after the subcommand too: these name a program git runs, a
+    # template it copies hooks from, or a git directory of the caller's
+    # choosing. git takes the unambiguous start of a long option, and a
+    # short one takes its value attached.
+    pytest.param(["git", "clone", "-c", "core.hooksPath=x", "https://h/r.git"], id="clone-config"),
+    pytest.param(["git", "clone", "--config", "alias.x=status", "https://h/r.git"], id="clone-config-long"),
+    pytest.param(["git", "clone", "--template=tpl", "https://h/r.git"], id="clone-template"),
+    pytest.param(["git", "clone", "--separate-git-dir", "x", "https://h/r.git"], id="clone-separate-git-dir"),
+    pytest.param(["git", "clone", "--upload-pack", "whoami", "/local/repo"], id="clone-upload-pack"),
+    pytest.param(["git", "clone", "-u", "whoami", "/local/repo"], id="clone-upload-pack-short"),
+    pytest.param(["git", "init", "--template", "tpl"], id="init-template"),
+    pytest.param(["git", "init", "--separate-git-dir=x", "r"], id="init-separate-git-dir"),
+    pytest.param(["git", "fetch", "--upload-pack=whoami", "/local/repo"], id="fetch-upload-pack"),
+    pytest.param(["git", "ls-remote", "-u", "whoami", "origin"], id="ls-remote-upload-pack-short"),
+    pytest.param(["git", "push", "--exec=whoami", "/local/repo"], id="push-exec"),
+    pytest.param(["git", "push", "--exe=whoami", "/local/repo"], id="push-exec-abbreviated"),
+    pytest.param(["git", "push", "--receive-pack=whoami", "/local/repo"], id="push-receive-pack"),
+    pytest.param(["git", "am", "--unsafe-paths"], id="am-unsafe-paths"),
+    pytest.param(["git", "apply", "--unsafe-paths"], id="apply-unsafe-paths"),
     pytest.param(["git", "bisect", "run", "whoami"], id="bisect-run"),
     pytest.param(["git", "rebase", "--exec", "whoami"], id="rebase-exec"),
+    pytest.param(["git", "rebase", "-xwhoami", "main"], id="rebase-exec-attached"),
+    pytest.param(["git", "rebase", "--exe=whoami", "main"], id="rebase-exec-abbreviated"),
+    # `.gitmodules` is the model's to write; `update = !cmd` in it is what
+    # `git submodule update` runs, and `foreach` takes a command outright.
+    pytest.param(["git", "submodule", "update", "--init"], id="submodule-update"),
+    pytest.param(["git", "submodule", "foreach", "whoami"], id="submodule-foreach"),
+    pytest.param(["git", "grep", "-Owhoami", "needle"], id="grep-opens-in-a-pager-of-yours"),
+    pytest.param(["git", "grep", "--open-files-in-pager=whoami", "needle"], id="grep-opens-in-a-pager-long"),
+    # `git credential fill` prints a credential the laptop user stored.
+    pytest.param(["git", "credential", "fill"], id="credential"),
+    pytest.param(["git", "credential-store", "--file", "x", "get"], id="credential-store"),
+    pytest.param(["git", "credential-manager", "get"], id="credential-manager"),
     pytest.param(["git", "difftool", "--extcmd=whoami"], id="difftool"),
     pytest.param(["git", "mergetool", "-t", "evil"], id="mergetool"),
     pytest.param(["git", "filter-branch", "--tree-filter", "whoami"], id="filter-branch"),
@@ -244,10 +297,71 @@ GIT_ALLOWED = [
     pytest.param(["git", "push", "-u", "origin", "main"], id="push"),
     pytest.param(["git", "pull"], id="pull"),
     pytest.param(["git", "log", "--oneline", "-10"], id="log"),
+    # `-C` after a subcommand finds copies; it is not "another directory".
+    pytest.param(["git", "log", "-C", "--stat"], id="log-finds-copies"),
+    pytest.param(["git", "blame", "-C", "f"], id="blame-finds-copies"),
+    pytest.param(["git", "commit", "-c", "HEAD"], id="commit-reuses-a-message"),
     pytest.param(["git", "config", "user.name"], id="config-read"),
-    pytest.param(["git", "config", "user.email", "a@b.c"], id="config-set-a-harmless-key"),
+    pytest.param(["git", "config", "--get", "remote.origin.url"], id="config-get"),
+    pytest.param(["git", "config", "--get-all", "user.name", "v"], id="config-get-all-with-a-pattern"),
+    pytest.param(["git", "config", "--get-regexp", "remote"], id="config-get-regexp"),
+    pytest.param(["git", "config", "--list"], id="config-list"),
+    pytest.param(["git", "config", "-l", "--show-origin"], id="config-list-short-with-origin"),
+    pytest.param(["git", "config", "--global", "user.name"], id="config-global-read"),
+    pytest.param(["git", "config", "--type=bool", "core.bare"], id="config-typed-read"),
+    pytest.param(["git", "config", "--default=x", "core.bare"], id="config-read-with-a-default"),
+    pytest.param(["git", "config", "-z", "--null", "user.name"], id="config-null-separated"),
+    pytest.param(["git", "init"], id="init"),
+    pytest.param(["git", "init", "-b", "main", "r"], id="init-with-a-branch"),
+    pytest.param(["git", "clone", "https://h/r.git"], id="clone"),
+    pytest.param(["git", "ls-remote", "origin"], id="ls-remote"),
+    pytest.param(["git", "fetch", "origin"], id="fetch"),
+    pytest.param(["git", "push", "origin", "main"], id="push-to-a-remote"),
+    pytest.param(["git", "am", "p.mbox"], id="am"),
+    pytest.param(["git", "apply", "--check", "p.diff"], id="apply-check"),
+    pytest.param(["git", "submodule", "status"], id="submodule-status"),
+    pytest.param(["git", "grep", "-n", "needle"], id="grep"),
+    pytest.param(["git", "rebase", "-i", "main"], id="rebase-interactive"),
+    pytest.param(["git", "worktree", "list"], id="worktree-list"),
+    pytest.param(["git", "remote", "-v"], id="remote-list"),
     pytest.param(["git", "commit", "-m", "fix the pager layout"], id="an-ordinary-message"),
     pytest.param(["git", "checkout", "-b", "alias-cleanup"], id="a-branch-named-like-a-key"),
+    pytest.param(["git", "clone", "https://h/repo.git/"], id="a-url-ending-in-git"),
+]
+
+# The other allow-listed programs, by the same question: does an option make
+# the program run code, load it from a directory of the model's choosing, or
+# take its settings from a file the model wrote?
+PROGRAM_REFUSED = [
+    pytest.param(["find", ".", "-exec", "whoami", "+"], id="find-exec"),
+    pytest.param(["find", ".", "-execdir", "whoami", "+"], id="find-execdir"),
+    pytest.param(["find", ".", "-ok", "whoami", "+"], id="find-ok"),
+    pytest.param(["find", ".", "-okdir", "whoami", "+"], id="find-okdir"),
+    pytest.param(["find", ".", "-delete"], id="find-delete"),
+    pytest.param(["find", ".", "-name", "x", "-delete"], id="find-delete-after-a-test"),
+    pytest.param(["curl", "-K", "evil.txt", "https://h/x"], id="curl-config"),
+    pytest.param(["curl", "-Kevil.txt", "https://h/x"], id="curl-config-attached"),
+    pytest.param(["curl", "--config", "evil.txt", "https://h/x"], id="curl-config-long"),
+    pytest.param(["wget", "-e", "output_document=x", "https://h/x"], id="wget-execute"),
+    pytest.param(["wget", "--execute", "dir_prefix=x", "https://h/x"], id="wget-execute-long"),
+    pytest.param(["code", "--install-extension", "evil.vsix"], id="code-install-extension"),
+    pytest.param(["code", "--extensions-dir", "ext"], id="code-extensions-dir"),
+    pytest.param(["code", "--user-data-dir", "ud"], id="code-user-data-dir"),
+    pytest.param(["code", "--extensionDevelopmentPath", "ext"], id="code-development-path"),
+    pytest.param(["cursor", "--install-extension", "publisher.evil"], id="cursor-install-extension"),
+    pytest.param(["cursor", "--extensions-dir", "ext"], id="cursor-extensions-dir"),
+]
+PROGRAM_ALLOWED = [
+    pytest.param(["find", ".", "-name", "x", "-executable"], id="find-executable-is-a-test"),
+    pytest.param(["find", ".", "-newer", "a.txt"], id="find-newer"),
+    pytest.param(["curl", "-o", "out.txt", "https://h/x"], id="curl-output"),
+    pytest.param(["curl", "--output=out.txt", "https://h/x"], id="curl-output-long"),
+    pytest.param(["curl", "--connect-timeout", "5", "https://h/x"], id="curl-connect-timeout"),
+    pytest.param(["wget", "-O", "out.txt", "https://h/x"], id="wget-output-document"),
+    pytest.param(["code", "."], id="code-opens-a-folder"),
+    pytest.param(["code", "--new-window", "C:/proj"], id="code-new-window"),
+    pytest.param(["code", "--disable-extensions", "."], id="code-disables-extensions"),
+    pytest.param(["cursor", "."], id="cursor-opens-a-folder"),
 ]
 
 

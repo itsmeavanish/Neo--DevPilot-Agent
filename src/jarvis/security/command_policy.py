@@ -52,11 +52,14 @@ __all__ = [
     "AGENT_DENIED_INTERPRETERS",
     "LAPTOP_GRANT_GATED",
     "GIT_REFUSED_OPTIONS",
+    "GIT_REFUSED_ANYWHERE",
+    "GIT_REFUSED_AFTER",
     "GIT_REFUSED_SUBCOMMANDS",
-    "GIT_CONFIG_REFUSED_PREFIXES",
-    "GIT_CONFIG_REFUSED_SUFFIXES",
+    "GIT_REFUSED_SUBCOMMAND_PREFIXES",
+    "GIT_CONFIG_READ_OPTIONS",
     "GIT_REFUSED_PAIRS",
     "GIT_REFUSED_VALUE_PREFIXES",
+    "PROGRAM_REFUSED_OPTIONS",
     "names_git_internals",
     "assess_agent_command",
     "assess_agent_argv",
@@ -373,6 +376,14 @@ def assess_agent_argv(
         reason = git_refusal(argv)
         if reason:
             return CommandDecision(False, "high", reason), None
+    else:
+        named = next((hit for hit in (_option_named(item, PROGRAM_REFUSED_OPTIONS.get(base, ())) for item in argv[1:]) if hit), None)
+        if named:
+            return CommandDecision(
+                False, "high",
+                f"Rejected: '{base} {named}' {PROGRAM_REFUSED_BECAUSE[base]}. "
+                "An approved root runs no code.",
+            ), None
 
     # Judged after the program-specific rules, so each reason is its own.
     if cwd and names_git_internals(cwd):
@@ -423,48 +434,112 @@ def _git_directory_reason(named: str, *, is_cwd: bool = False) -> str:
 
 # ── git ──────────────────────────────────────────────────────────────────────
 # git can be pointed at a program of the caller's choosing through its own
-# arguments: configuration on the command line, a setting through which it
-# runs a program, a command run on every step, a transport that is one. The
-# smallest set that closes each of those, judged here and again on the
-# laptop (which carries the same tables).
+# arguments — and at a file the model wrote: `git config include.path <file>`
+# has git read one as its configuration, `--template=<dir>` copies hooks from
+# one. The tables here are the laptop's own (jarvis_agent.py carries them;
+# tests run one table through both), judged in the order git reads arguments.
+#: Global options, before the subcommand only: after one, `-C` and `-c` mean
+#: something else (`git log -C` finds copies, `git commit -c` reuses a message).
 GIT_REFUSED_OPTIONS: tuple[str, ...] = (
     "-c", "--config-env",               # configuration on the command line
     "-C", "--git-dir", "--work-tree",   # another directory, another repository
-    "--exec-path", "--upload-pack", "--receive-pack",
+    "--exec-path",
 )
+#: Wherever they appear: a program git runs, a template it copies hooks from,
+#: a git directory of the caller's choosing, or a patch allowed to write
+#: outside the work tree — into another repository's hooks, through stdin.
+GIT_REFUSED_ANYWHERE: tuple[str, ...] = (
+    "--upload-pack", "--receive-pack", "--exec",
+    "--template", "--separate-git-dir",
+    "--unsafe-paths",
+)
+#: After one subcommand only, where each has its meaning: `clone -c` sets
+#: configuration in the new repository, and `-u` names the program git runs
+#: on the far side (`push -u` only sets the upstream).
+GIT_REFUSED_AFTER: dict[str, tuple[str, ...]] = {
+    "clone": ("-c", "--config", "-u"),
+    "ls-remote": ("-u",),
+}
 GIT_REFUSED_SUBCOMMANDS: frozenset[str] = frozenset({
     "difftool", "mergetool", "filter-branch",
 })
-GIT_CONFIG_REFUSED_PREFIXES: tuple[str, ...] = ("alias.",)
-GIT_CONFIG_REFUSED_SUFFIXES: tuple[str, ...] = (
-    "command", "fsmonitor", "pager", "editor", "helper", "external",
-    "driver", "smudge", "clean", "hookspath", "askpass", "gitproxy",
+#: A subcommand that starts with one of these hands out a credential the
+#: laptop user stored: `git credential fill` prints one, and so does
+#: `git credential-manager get`.
+GIT_REFUSED_SUBCOMMAND_PREFIXES: tuple[str, ...] = ("credential",)
+#: `git config` reads and does not write on the agent channel. Every option
+#: it takes is one of these — a read, a scope — and one key may follow it
+#: (two with `--get*`; the second is a value pattern). `--type=` and
+#: `--default=` read only with the value attached. A list of "the keys that
+#: run a program" was a block-list: `include.path`, `filter.*.process` and
+#: `diff.*.textconv` were not on it, and an option's value (`-f <file>
+#: alias.x cmd`) hid the key from it. What git is set to run is the laptop
+#: user's to set.
+GIT_CONFIG_READ_OPTIONS: frozenset[str] = frozenset({
+    "--get", "--get-all", "--get-regexp",
+    "--global", "--system", "--local", "--worktree",
+    "--list", "-l", "--name-only", "--show-origin", "--show-scope",
+    "--bool", "--int", "--bool-or-int", "--path", "--expiry-date", "--no-type",
+    "--fixed-value", "--null", "-z", "--includes", "--no-includes",
+})
+_GIT_CONFIG_WITH_PATTERN = ("--get", "--get-all", "--get-regexp")
+_GIT_CONFIG_ATTACHED = ("--type=", "--default=")
+_GIT_CONFIG_WRITES = (
+    "'git config' only reads on the agent channel (git config --get <name>, "
+    "git config --list). What git is set to run — an alias, a hook path, a "
+    "filter, an included file — is the laptop user's to set."
 )
-#: `git bisect run <cmd>` and `git rebase --exec <cmd>` run a command.
+#: A subcommand with an option or a word that runs a command of the caller's
+#: — or one from a file the model can write: `git submodule update` runs what
+#: `.gitmodules` says.
 GIT_REFUSED_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("bisect", "run"), ("rebase", "--exec"), ("rebase", "-x"),
+    ("submodule", "update"), ("submodule", "foreach"),
+    ("grep", "--open-files-in-pager"), ("grep", "-O"),
 })
 #: An `ext::` URL is a command: git runs what follows it.
 GIT_REFUSED_VALUE_PREFIXES: tuple[str, ...] = ("ext::",)
 
 
-def _git_option_refused(argument: str) -> bool:
-    for option in GIT_REFUSED_OPTIONS:
-        if argument == option or argument.startswith(option + "="):
-            return True
-        # The short ones take their value attached too: `-cx=y`, `-Cdir`.
-        if len(option) == 2 and argument.startswith(option) and not argument.startswith("--"):
-            return True
-    return False
+def _option_named(argument: str, options) -> "str | None":
+    """Which of `options` this argument is, or None. Exactly, with a value
+    after `=` or attached to a short one (`-Kfile`, `-xwhoami`), or as the
+    unambiguous start of a long one (`--exe`): git and the GNU tools take
+    those, and which starts they take is their own business."""
+    name = argument.partition("=")[0]
+    for option in options:
+        if name == option:
+            return option
+        if name.startswith("-") and option.startswith("--") == name.startswith("--"):
+            if len(option) == 2 and name.startswith(option):
+                return option
+            if len(option) > 2 and len(name) > 2 and option.startswith(name):
+                return option
+    return None
+
+
+def _git_config_refusal(after: list) -> str | None:
+    with_pattern = any(item in _GIT_CONFIG_WITH_PATTERN for item in after)
+    keys = 0
+    for item in after:
+        if item.startswith("-"):
+            if item not in GIT_CONFIG_READ_OPTIONS and not item.startswith(_GIT_CONFIG_ATTACHED):
+                return _GIT_CONFIG_WRITES
+        else:
+            keys += 1
+    if keys > (2 if with_pattern else 1):
+        return _GIT_CONFIG_WRITES
+    return None
 
 
 def git_refusal(argv: object) -> str | None:
-    """Why this git argv is refused on the agent channel, or None. Judge the
-    arguments before the subcommand as global options, then the subcommand."""
+    """Why this git argv is refused on the agent channel, or None. Judged in
+    the order git reads its arguments: the global options, the subcommand,
+    then the subcommand's own options."""
     args = [item for item in argv[1:] if isinstance(item, str)]
     index = 0
     while index < len(args) and args[index].startswith("-"):
-        if _git_option_refused(args[index]):
+        if _option_named(args[index], GIT_REFUSED_OPTIONS):
             return (
                 f"git's '{args[index].split('=', 1)[0][:24]}' names configuration, a program "
                 "or another repository, and git runs whatever it is pointed at. "
@@ -478,19 +553,67 @@ def git_refusal(argv: object) -> str | None:
             f"'git {subcommand}' runs whatever tool, command or filter it is "
             "configured with. It is not run on the agent channel."
         )
+    if subcommand.startswith(GIT_REFUSED_SUBCOMMAND_PREFIXES):
+        return (
+            f"'git {subcommand}' hands out a credential the laptop user stored. "
+            "It is not run on the agent channel."
+        )
     if subcommand == "config":
-        key = next((item for item in after if not item.startswith("-")), "")
-        folded = key.lower().replace("_", "-")
-        if folded.startswith(GIT_CONFIG_REFUSED_PREFIXES) or folded.endswith(GIT_CONFIG_REFUSED_SUFFIXES):
+        reason = _git_config_refusal(after)
+        if reason:
+            return reason
+    for item in args:
+        named = _option_named(item, GIT_REFUSED_ANYWHERE)
+        if named == "--unsafe-paths":
             return (
-                f"'git config {key[:40]}' names a setting through which git runs a program. "
-                "Only the laptop user sets those."
+                "git's '--unsafe-paths' lets a patch write outside the work tree — into another "
+                "repository's hooks. It is not given on the agent channel."
             )
-    if any(subcommand == first and item.split("=", 1)[0] == second for first, second in GIT_REFUSED_PAIRS for item in after):
-        return f"'git {subcommand} …' runs a command of yours on every step. It is not run on the agent channel."
+        if named:
+            return (
+                f"git's '{named}' names a program, a template or a repository directory of yours, "
+                "and git runs or copies whatever it is pointed at. Use the laptop's own configuration."
+            )
+    for item in after:
+        named = _option_named(item, GIT_REFUSED_AFTER.get(subcommand, ()))
+        if named:
+            return (
+                f"git's '{named}' names a program or a setting, and git runs whatever it is "
+                "pointed at. Use the laptop's own configuration."
+            )
+    for first, second in GIT_REFUSED_PAIRS:
+        if subcommand != first:
+            continue
+        named = [item for item in after if item == second or _option_named(item, (second,))]
+        if named:
+            return (
+                f"'git {first} {second}' runs a command — one of yours, or one from a file the "
+                "model can write. It is not run on the agent channel."
+            )
     if any(item.startswith(GIT_REFUSED_VALUE_PREFIXES) for item in args):
         return "An 'ext::' URL is a command: git runs what follows it. Clone, fetch and push a real URL."
     return None
+
+
+# ── The other allow-listed programs ──────────────────────────────────────────
+# The same question for each: does an option make the program run code, load
+# it from a directory of the model's choosing, or take its settings from a
+# file the model wrote? (An output path those settings name is a write of
+# their own — into `.git`, past the argument rule.)
+PROGRAM_REFUSED_OPTIONS: dict[str, tuple[str, ...]] = {
+    "find": ("-exec", "-execdir", "-ok", "-okdir", "-delete"),
+    "curl": ("-K", "--config"),
+    "wget": ("-e", "--execute"),
+    "code": ("--install-extension", "--extensions-dir", "--user-data-dir", "--extensionDevelopmentPath"),
+    "cursor": ("--install-extension", "--extensions-dir", "--user-data-dir", "--extensionDevelopmentPath"),
+}
+PROGRAM_REFUSED_BECAUSE: dict[str, str] = {
+    "find": "runs a program, or deletes what it finds",
+    "curl": "reads its settings from a file — an output path among them, wherever it says",
+    "wget": "takes a setting on the command line — an output path among them, wherever it says",
+    "code": "loads code of the model's into the editor: an extension is a program",
+    "cursor": "loads code of the model's into the editor: an extension is a program",
+}
 
 
 def _looks_mutating(parsed: AgentCommand) -> bool:
