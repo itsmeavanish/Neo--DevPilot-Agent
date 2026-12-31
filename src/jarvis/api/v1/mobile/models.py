@@ -129,6 +129,10 @@ class AgentStreamRequest(BaseModel):
     # (it still fails over if the model cannot serve the request); omitted or
     # None lets the Router pick.
     model: Optional[str] = Field(default=None, max_length=200)
+    # A Run opened with POST /api/v1/runs. Given, the stream records its steps
+    # into that run's event log and opens with a `run` frame; omitted, nothing
+    # is recorded.
+    run_id: Optional[str] = Field(default=None, max_length=64)
 
 class AIKeysRequest(BaseModel):
     freellm_api_key: Optional[str] = None

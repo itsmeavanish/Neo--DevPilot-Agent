@@ -6,10 +6,14 @@ for real-time tool-calling feedback on the mobile app.
 
 Automatically detects complex tasks and routes them through the multi-model
 pipeline (understand → plan → implement) for better results.
+
+Given a `run_id` (a Run opened with `POST /api/v1/runs`), the stream records
+what it shows into that run's event log and opens with one additive `run`
+frame. Every other frame is the same with or without a run (#30).
 """
 
 import asyncio
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -17,6 +21,7 @@ from pydantic import ValidationError
 
 from .models import AgentStreamRequest
 from jarvis.api.sse import sse_frame
+from jarvis.core.identifiers import normalize_device_id
 from jarvis.core.logging import get_logger
 from jarvis.core.exceptions import (
     LLMConnectionError,
@@ -25,6 +30,8 @@ from jarvis.core.exceptions import (
     ToolTimeoutError,
     AgentError,
 )
+from jarvis.storage.database import default_database
+from jarvis.storage.runs import Run, RunRepository
 
 router = APIRouter()
 logger = get_logger("jarvis.api.mobile.agent_stream")
@@ -42,6 +49,121 @@ def _agent_timeout_budget(max_steps: int, step_timeout: int) -> int:
     return max(MIN_AGENT_TIMEOUT, min(MAX_AGENT_TIMEOUT, 60 + max_steps * (step_timeout + STEP_OVERHEAD_S)))
 
 
+# ── Recording a stream into a Run ───────────────────────────────────────────
+# What the phone sees is the log, minus its transport frames (`session`,
+# `done`, `run`). A tool call and its result keep their names as event types;
+# everything the agent said is a `step`, told apart by `kind` — reasoning, an
+# answer, a phase, a failure. The wire name `token` is the agent's final
+# answer, so that is what the log calls it.
+
+_STEP_EVENTS: dict[str, tuple[str, str | None]] = {
+    # frame type      -> (event type, kind)
+    "thinking": ("step", "thinking"),
+    "token": ("step", "final_answer"),
+    "error": ("step", "error"),
+    "pipeline_start": ("step", "pipeline_start"),
+    "phase_start": ("step", "phase_start"),
+    "phase_result": ("step", "phase_result"),
+    "tool_call": ("tool_call", None),
+    "tool_result": ("tool_result", None),
+}
+
+
+def _as_event(frame: dict[str, Any]) -> tuple[str, str | None, dict[str, Any]]:
+    """The event a frame is recorded as — `(event type, kind, payload)` — or
+    `(None, None, None)` for a transport frame."""
+    mapped = _STEP_EVENTS.get(frame["type"])
+    if mapped is None:
+        return None, None, None
+    event_type, kind = mapped
+    body = {key: value for key, value in frame.items() if key != "type"}
+    if kind is not None:
+        body = {"kind": kind, **body}
+    return event_type, kind, body
+
+
+class _StepLog:
+    """
+    What the stream shows, written into one Run's event log — or nowhere.
+
+    Every frame goes through `frame()`: a step is recorded before it is
+    sent, so the log and the stream cannot disagree about what happened.
+    Without a run (`nowhere`) every method does nothing but build the frame,
+    so the stream needs no `if run` at its call sites.
+    """
+
+    def __init__(self, runs: RunRepository | None, run_id: str | None = None) -> None:
+        self._runs = runs
+        self._run_id = run_id
+        self._last_kind: str | None = None  # `kind` of the last step recorded
+
+    @classmethod
+    def nowhere(cls) -> "_StepLog":
+        return cls(None)
+
+    @classmethod
+    def for_run(cls, run_id: str) -> "_StepLog":
+        return cls(RunRepository(default_database()), run_id)
+
+    def frame(self, payload: dict[str, Any]) -> str:
+        """Record `payload` if it is a step, and return its SSE frame."""
+        event_type, kind, body = _as_event(payload)
+        if event_type is not None and self._runs is not None:
+            self._runs.append_event(self._run_id, event_type, body)
+            if kind is not None:
+                self._last_kind = kind
+        return sse_frame(payload)
+
+    def start(self, *, provider: str | None, model: str | None) -> bool:
+        """The one atomic step into `running`. False if the run was no longer
+        waiting — a stream that lost the race must not write into the log."""
+        return self._runs.start(self._run_id, provider=provider, model=model)
+
+    def record(self) -> dict[str, Any]:
+        return self._runs.get(self._run_id).to_dict()
+
+    def complete(self) -> None:
+        """The stream reached its `done` frame: the run ended as it did."""
+        self._finish("failed" if self._last_kind == "error" else "completed")
+
+    def abandon(self) -> None:
+        """The stream ended without a `done` frame — the loop raised, timed
+        out, or the phone went away. A run left `running` would claim a
+        recorder that no longer exists."""
+        if self._runs is None or self._runs.get(self._run_id).status != "running":
+            return
+        if self._last_kind != "error":  # an error already in the log says enough
+            self._runs.append_event(
+                self._run_id, "step", {"kind": "error", "content": "Stream closed before the run finished"}
+            )
+        self._finish("failed")
+
+    def _finish(self, status: str) -> None:
+        if self._runs is not None:
+            self._runs.finish(self._run_id, status)
+
+
+def _run_to_record(request: AgentStreamRequest) -> Run:
+    """
+    The run the stream will record into — or an HTTP error before the stream
+    starts, where it is still an HTTP error and not a frame.
+
+    Unknown: 404. Already recorded, or being recorded: 409 — a run's log is
+    written once, by the stream that started it. For another Device than the
+    one this stream drives: 409 — the log must not say laptop B did laptop
+    A's work.
+    """
+    runs = RunRepository(default_database())
+    run = runs.get(request.run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="No such run")
+    if request.pairing_code and normalize_device_id(request.pairing_code) != run.device_id:
+        raise HTTPException(status_code=409, detail=f"Run {run.id} belongs to device {run.device_id}")
+    if run.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Run {run.id} is already {run.status}; it is recorded once")
+    return run
+
+
 @router.post("/project/ai/agent-stream")
 async def agent_stream(request: AgentStreamRequest):
     """
@@ -55,6 +177,7 @@ async def agent_stream(request: AgentStreamRequest):
       - token: streaming text chunk (final answer)
       - done: final assembled response (includes usage stats)
       - error: error occurred
+      - run: (only with a run_id, and then first) the Run being recorded
     """
     # Validate request
     if not request.message or not request.message.strip():
@@ -62,6 +185,8 @@ async def agent_stream(request: AgentStreamRequest):
 
     if request.max_steps < 1 or request.max_steps > 30:
         raise HTTPException(status_code=400, detail="max_steps must be between 1 and 30")
+
+    run = _run_to_record(request) if request.run_id else None
 
     async def event_generator() -> AsyncIterator[str]:
         from jarvis.chat.history import get_or_create_session, get_session_history, add_messages
@@ -73,6 +198,7 @@ async def agent_stream(request: AgentStreamRequest):
 
         pairing_tokens = None
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        steps = _StepLog.for_run(run.id) if run else _StepLog.nowhere()
 
         try:
             # Wrap the entire agent loop in a DERIVED timeout that can
@@ -83,13 +209,20 @@ async def agent_stream(request: AgentStreamRequest):
                 request.max_steps, settings.agent_step_timeout
             )
             async with asyncio.timeout(budget):
-                sid = get_or_create_session(request.session_id)
-                yield sse_frame({"type": "session", "session_id": sid})
-
-                history = get_session_history(sid, limit=20) if request.session_id else []
-
                 router = get_model_router()
                 route = router.route(request.message, has_code_context=False)
+
+                if run is not None:
+                    if not steps.start(provider=route.provider, model=request.model or route.model):
+                        yield steps.frame({"type": "error", "content": f"Run {run.id} is no longer waiting to start."})
+                        yield "data: [DONE]\n\n"
+                        return
+                    yield sse_frame({"type": "run", "run_id": run.id, "run": steps.record()})
+
+                sid = get_or_create_session(request.session_id)
+                yield steps.frame({"type": "session", "session_id": sid})
+
+                history = get_session_history(sid, limit=20) if request.session_id else []
 
                 # A model the phone picked wins over the tier's default.
                 llm = await get_streaming_llm_client(
@@ -97,7 +230,7 @@ async def agent_stream(request: AgentStreamRequest):
                     model=request.model or route.model,
                 )
                 if not llm:
-                    yield sse_frame({"type": "error", "content": "No AI provider available. Configure FreeLLM or Ollama in Settings."})
+                    yield steps.frame({"type": "error", "content": "No AI provider available. Configure FreeLLM or Ollama in Settings."})
                     yield "data: [DONE]\n\n"
                     return
 
@@ -133,16 +266,16 @@ async def agent_stream(request: AgentStreamRequest):
                             context["folder_context"] = format_context_for_prompt(ws_ctx)
                         elif ws_ctx and ws_ctx.get("error"):
                             logger.warning(f"Workspace context gathering failed: {ws_ctx.get('error')}")
-                            yield sse_frame({"type": "thinking", "content": f"Note: Could not load full workspace context - {ws_ctx.get('error')}"})
+                            yield steps.frame({"type": "thinking", "content": f"Note: Could not load full workspace context - {ws_ctx.get('error')}"})
                     except Exception as ctx_error:
                         logger.warning(f"Failed to gather workspace context: {ctx_error}")
-                        yield sse_frame({"type": "thinking", "content": "Note: Could not load full workspace context"})
+                        yield steps.frame({"type": "thinking", "content": "Note: Could not load full workspace context"})
 
                 use_pipeline = should_use_pipeline(request.message)
 
                 if use_pipeline:
                     # Multi-model pipeline: understand → plan → implement
-                    yield sse_frame({"type": "pipeline_start", "content": "Using multi-model pipeline: Understand → Plan → Implement"})
+                    yield steps.frame({"type": "pipeline_start", "content": "Using multi-model pipeline: Understand → Plan → Implement"})
 
                     pipeline = PipelineOrchestrator(
                         llm_client=llm,
@@ -162,25 +295,25 @@ async def agent_stream(request: AgentStreamRequest):
                             pipeline_step += 1
 
                         if step.type == "phase_start":
-                            yield sse_frame({"type": "phase_start", "phase": step.phase, "content": step.content})
+                            yield steps.frame({"type": "phase_start", "phase": step.phase, "content": step.content})
                         elif step.type == "phase_result":
-                            yield sse_frame({"type": "phase_result", "phase": step.phase, "content": step.content, "model": step.model_used})
+                            yield steps.frame({"type": "phase_result", "phase": step.phase, "content": step.content, "model": step.model_used})
                         elif step.type == "thinking":
-                            yield sse_frame({"type": "thinking", "content": step.content, "phase": step.phase, "step": pipeline_step})
+                            yield steps.frame({"type": "thinking", "content": step.content, "phase": step.phase, "step": pipeline_step})
                         elif step.type == "tool_call":
-                            yield sse_frame({"type": "tool_call", "tool": step.tool_name, "args": step.tool_args, "phase": step.phase, "step": pipeline_step})
+                            yield steps.frame({"type": "tool_call", "tool": step.tool_name, "args": step.tool_args, "phase": step.phase, "step": pipeline_step})
                         elif step.type == "tool_result":
                             result_preview = step.tool_result
                             if isinstance(result_preview, dict):
                                 output = result_preview.get("output", "")
                                 if isinstance(output, str) and len(output) > 2000:
                                     result_preview = {**result_preview, "output": output[:2000] + "... (truncated)"}
-                            yield sse_frame({"type": "tool_result", "tool": step.tool_name, "result": result_preview, "duration_ms": step.duration_ms, "phase": step.phase, "step": pipeline_step})
+                            yield steps.frame({"type": "tool_result", "tool": step.tool_name, "result": result_preview, "duration_ms": step.duration_ms, "phase": step.phase, "step": pipeline_step})
                         elif step.type == "final_answer":
                             final_answer = step.content
-                            yield sse_frame({"type": "token", "content": step.content})
+                            yield steps.frame({"type": "token", "content": step.content})
                         elif step.type == "error":
-                            yield sse_frame({"type": "error", "content": step.content, "phase": step.phase})
+                            yield steps.frame({"type": "error", "content": step.content, "phase": step.phase})
 
                 else:
                     # Simple agent loop for straightforward queries
@@ -193,9 +326,9 @@ async def agent_stream(request: AgentStreamRequest):
                     final_answer = ""
                     async for step in agent.run(request.message, history=history, context=context):
                         if step.type == "thinking":
-                            yield sse_frame({"type": "thinking", "content": step.content, "step": step.step_number})
+                            yield steps.frame({"type": "thinking", "content": step.content, "step": step.step_number})
                         elif step.type == "tool_call":
-                            yield sse_frame({
+                            yield steps.frame({
                                 "type": "tool_call",
                                 "tool": step.tool_name,
                                 "args": step.tool_args,
@@ -207,7 +340,7 @@ async def agent_stream(request: AgentStreamRequest):
                                 output = result_preview.get("output", "")
                                 if isinstance(output, str) and len(output) > 2000:
                                     result_preview = {**result_preview, "output": output[:2000] + "... (truncated)"}
-                            yield sse_frame({
+                            yield steps.frame({
                                 "type": "tool_result",
                                 "tool": step.tool_name,
                                 "result": result_preview,
@@ -216,9 +349,9 @@ async def agent_stream(request: AgentStreamRequest):
                             })
                         elif step.type == "final_answer":
                             final_answer = step.content
-                            yield sse_frame({"type": "token", "content": step.content})
+                            yield steps.frame({"type": "token", "content": step.content})
                         elif step.type == "error":
-                            yield sse_frame({"type": "error", "content": step.content})
+                            yield steps.frame({"type": "error", "content": step.content})
 
                 if final_answer:
                     add_messages(sid, [
@@ -226,42 +359,44 @@ async def agent_stream(request: AgentStreamRequest):
                         {"role": "assistant", "content": final_answer},
                     ])
 
-                yield sse_frame({"type": "done", "content": final_answer, "usage": total_usage})
+                steps.complete()
+                yield steps.frame({"type": "done", "content": final_answer, "usage": total_usage})
                 yield "data: [DONE]\n\n"
 
         except asyncio.TimeoutError:
             logger.error("Agent loop timed out (derived budget exceeded)")
-            yield sse_frame({"type": "error", "content": "Request timed out. Please try a simpler task or fewer steps."})
+            yield steps.frame({"type": "error", "content": "Request timed out. Please try a simpler task or fewer steps."})
             yield "data: [DONE]\n\n"
         except LLMConnectionError as e:
             logger.error(f"LLM connection error: {e}")
-            yield sse_frame({"type": "error", "content": f"Cannot connect to AI provider: {e.message}"})
+            yield steps.frame({"type": "error", "content": f"Cannot connect to AI provider: {e.message}"})
             yield "data: [DONE]\n\n"
         except LLMError as e:
             logger.error(f"LLM error: {e}")
-            yield sse_frame({"type": "error", "content": f"AI provider error: {e.message}"})
+            yield steps.frame({"type": "error", "content": f"AI provider error: {e.message}"})
             yield "data: [DONE]\n\n"
         except ToolTimeoutError as e:
             logger.error(f"Tool timeout: {e}")
-            yield sse_frame({"type": "error", "content": f"Tool '{e.tool_name}' timed out after {e.timeout}s"})
+            yield steps.frame({"type": "error", "content": f"Tool '{e.tool_name}' timed out after {e.timeout}s"})
             yield "data: [DONE]\n\n"
         except ToolExecutionError as e:
             logger.error(f"Tool execution error: {e}")
-            yield sse_frame({"type": "error", "content": f"Tool error: {e.message}"})
+            yield steps.frame({"type": "error", "content": f"Tool error: {e.message}"})
             yield "data: [DONE]\n\n"
         except AgentError as e:
             logger.error(f"Agent error: {e}")
-            yield sse_frame({"type": "error", "content": f"Agent error: {e.message}"})
+            yield steps.frame({"type": "error", "content": f"Agent error: {e.message}"})
             yield "data: [DONE]\n\n"
         except ValidationError as e:
             logger.error(f"Validation error: {e}")
-            yield sse_frame({"type": "error", "content": f"Invalid request: {str(e)}"})
+            yield steps.frame({"type": "error", "content": f"Invalid request: {str(e)}"})
             yield "data: [DONE]\n\n"
         except Exception as e:
             logger.exception("Unexpected agent stream error")
-            yield sse_frame({"type": "error", "content": f"Unexpected error: {str(e)}"})
+            yield steps.frame({"type": "error", "content": f"Unexpected error: {str(e)}"})
             yield "data: [DONE]\n\n"
         finally:
+            steps.abandon()
             if pairing_tokens:
                 clear_pairing_context(pairing_tokens)
 
